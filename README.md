@@ -7,11 +7,17 @@ MQTT, HTTP POST, and a Prometheus `/metrics` endpoint.
 Built for the LYWSD03MMC (Mi Temperature and Humidity Monitor 2) on stock
 firmware. The unencrypted LYWSDCGQ works too.
 
+## Hardware
+
+VCC-GND YD-ESP32-23 V1.3 board with an ESP32-S3 N16R8 module. No wiring: the
+hub uses only the radio. Connect the USB-C port marked `COM` on the back of
+the board. That port carries both upload and the serial log.
+
 ## Quick start
 
 1. `cp include/config.example.h include/config.h`
 2. Edit `include/config.h`: Wi-Fi, MQTT URI, POST URL, and one line per sensor.
-3. `pio run -t upload`
+3. Plug in the `COM` port, then `pio run -t upload`
 4. `pio device monitor` and note the address in the `Wi-Fi up` line.
 5. Open `http://<address>/metrics`.
 
@@ -60,7 +66,7 @@ Metrics, each labelled with `name` and `mac`:
 | Command | What it does |
 | --- | --- |
 | `pio test -e native` | Host tests for the decoder, config parsing and output formats |
-| `pio run` | Build the firmware for `nodemcu-32s` |
+| `pio run` | Build the firmware for the YD-ESP32-S3 board |
 | `pio run -t upload` | Build and flash |
 | `pio device monitor` | Serial log at 115200 baud |
 
