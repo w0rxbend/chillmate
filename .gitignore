@@ -1,3 +1,3 @@
 .pio
 .vscode
-include/config.h
+firmware/include/config.h
