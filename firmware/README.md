@@ -1,4 +1,4 @@
-# chillmate
+# chillmate firmware
 
 ESP32 hub for Xiaomi Mijia BLE temperature and humidity sensors. It listens
 passively to the sensors' advertisements and forwards every reading three ways:
@@ -10,11 +10,13 @@ from a Xiaomi Body Composition Scale S400 (MJTZC01YM).
 
 ## Hardware
 
-VCC-GND YD-ESP32-23 V1.3 board with an ESP32-S3 N16R8 module. No wiring: the
-hub uses only the radio. Connect the USB-C port marked `COM` on the back of
-the board. That port carries both upload and the serial log.
+The board is described in the [repo overview](../README.md#hardware). Connect
+the USB-C port marked `COM` on the back of the board. That port carries both
+upload and the serial log.
 
 ## Quick start
+
+Run every command from this `firmware/` folder.
 
 1. `cp include/config.example.h include/config.h`
 2. Edit `include/config.h`: Wi-Fi, MQTT URI, POST URL.
