@@ -42,6 +42,10 @@ const MetricFamily kMetricFamilies[] = {
      [](const SensorReading& reading) {
        return toText(reading.measurement.batteryPercent);
      }},
+    {"mijia_weight_kilograms", "Last reported body weight.",
+     [](const SensorReading& reading) {
+       return toText(reading.measurement.weightKilograms);
+     }},
     {"mijia_rssi_dbm", "Signal strength of the last advertisement.",
      [](const SensorReading& reading) { return toText(reading.rssiDbm); }},
     {"mijia_reading_age_seconds", "Seconds since the last valid frame.",
@@ -59,6 +63,7 @@ std::string toJson(const SensorReading& reading) {
   json += "\",\"temperature\":" + toJsonNumber(measurement.temperatureCelsius);
   json += ",\"humidity\":" + toJsonNumber(measurement.humidityPercent);
   json += ",\"battery\":" + toJsonNumber(measurement.batteryPercent);
+  json += ",\"weight\":" + toJsonNumber(measurement.weightKilograms);
   json += ",\"rssi\":" + toJsonNumber(reading.rssiDbm);
   json += "}";
   return json;

@@ -8,9 +8,11 @@ struct Measurement {
   std::optional<float> temperatureCelsius;
   std::optional<float> humidityPercent;
   std::optional<uint8_t> batteryPercent;
+  std::optional<float> weightKilograms;  // from a scale
 
   bool empty() const {
-    return !temperatureCelsius && !humidityPercent && !batteryPercent;
+    return !temperatureCelsius && !humidityPercent && !batteryPercent &&
+           !weightKilograms;
   }
 
   // A frame usually carries one quantity; the others keep their last value.
@@ -18,5 +20,6 @@ struct Measurement {
     if (newer.temperatureCelsius) temperatureCelsius = newer.temperatureCelsius;
     if (newer.humidityPercent) humidityPercent = newer.humidityPercent;
     if (newer.batteryPercent) batteryPercent = newer.batteryPercent;
+    if (newer.weightKilograms) weightKilograms = newer.weightKilograms;
   }
 };

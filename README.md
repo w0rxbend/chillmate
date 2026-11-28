@@ -5,7 +5,8 @@ passively to the sensors' advertisements and forwards every reading three ways:
 MQTT, HTTP POST, and a Prometheus `/metrics` endpoint.
 
 Built for the LYWSD03MMC (Mi Temperature and Humidity Monitor 2) on stock
-firmware. The unencrypted LYWSDCGQ works too.
+firmware. The unencrypted LYWSDCGQ works too. The hub also reads the weight
+from a Xiaomi Body Composition Scale S400 (MJTZC01YM).
 
 ## Hardware
 
@@ -45,13 +46,25 @@ sensor is paired in Mi Home.
 
 Pairing a sensor again creates a new bindkey. The old one stops working.
 
+## Scale
+
+The Body Composition Scale S400 goes into `SENSORS` like a thermometer: its
+MAC and its `BLE KEY`. It sends a weight only after a weigh-in, so its reading
+age grows in between. The last weight stays in `/metrics` and in the retained
+MQTT message.
+
+Not decoded: heart rate, impedance and the Mi Home profile. Everyone who uses
+the scale lands in the same `weight` series.
+
 ## Outputs
 
 One JSON document per new reading. A quantity the sensor has not sent yet is
-`null`: stock firmware sends temperature and humidity in separate frames.
+`null`: stock firmware sends temperature and humidity in separate frames. A
+quantity the device never sends stays `null`, such as `weight` for a
+thermometer.
 
 ```json
-{"name":"living-room","mac":"A4:C1:38:02:83:F4","temperature":23.4,"humidity":46.7,"battery":87,"rssi":-70}
+{"name":"living-room","mac":"A4:C1:38:02:83:F4","temperature":23.4,"humidity":46.7,"battery":87,"weight":null,"rssi":-70}
 ```
 
 | Output | Where | Off when |
@@ -60,16 +73,21 @@ One JSON document per new reading. A quantity the sensor has not sent yet is
 | HTTP POST | `POST_URL`, `Content-Type: application/json` | `POST_URL` is `""` |
 | Prometheus | `GET /metrics` on port 80 | always on |
 
-Units: temperature in °C, humidity and battery in %, rssi in dBm.
+Units: temperature in °C, humidity and battery in %, weight in kg, rssi in dBm.
 
 Metrics, each labelled with `name` and `mac`:
 
-- `mijia_temperature_celsius`
-- `mijia_humidity_percent`
-- `mijia_battery_percent`
-- `mijia_rssi_dbm`
-- `mijia_reading_age_seconds`: alert on this to catch a dead sensor. The other
-  gauges keep their last value.
+| Metric | Value |
+| --- | --- |
+| `mijia_temperature_celsius` | last temperature |
+| `mijia_humidity_percent` | last relative humidity |
+| `mijia_battery_percent` | last battery level |
+| `mijia_weight_kilograms` | last weight from a scale |
+| `mijia_rssi_dbm` | signal strength of the last valid frame |
+| `mijia_reading_age_seconds` | seconds since the last valid frame |
+
+Alert on `mijia_reading_age_seconds` to catch a dead sensor. The other gauges
+keep their last value.
 
 ## Commands
 

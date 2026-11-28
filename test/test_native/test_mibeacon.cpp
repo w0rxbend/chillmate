@@ -38,6 +38,21 @@ const uint8_t kEncryptedFrame[] = {
     0x58, 0x58, 0x5b, 0x05, 0x50, 0xf4, 0x83, 0x02, 0x38, 0xc1, 0xa4, 0x95,
     0xef, 0x58, 0x76, 0x3c, 0x26, 0x00, 0x00, 0x97, 0xe2, 0xab, 0xb5};
 
+// Reference: Body Composition Scale S400 (MJTZC01YM) 8C:D0:B2:F6:BE:EF,
+// MiBeacon v5 encrypted with bindkey 0728974d657a4b60964c1b1677f35f7c. Its
+// frames carry no MAC: the address comes from the advertisement.
+const Device kScale{{0xef, 0xbe, 0xf6, 0xb2, 0xd0, 0x8c},
+                    std::array<uint8_t, mibeacon::kBindkeyLength>{
+                        0x07, 0x28, 0x97, 0x4d, 0x65, 0x7a, 0x4b, 0x60, 0x96,
+                        0x4c, 0x1b, 0x16, 0x77, 0xf3, 0x5f, 0x7c}};
+const uint8_t kScaleWeightFrame[] = {
+    0x48, 0x59, 0xd5, 0x3b, 0x0a, 0xbc, 0x07, 0x8f, 0xf2, 0x34, 0x8c, 0x84,
+    0x41, 0x38, 0xe9, 0x30, 0x22, 0x00, 0x00, 0x00, 0x9e, 0x53, 0x85, 0x99};
+// Reference: the frame the scale sends next. Impedance only, the mass is zero.
+const uint8_t kScaleImpedanceFrame[] = {
+    0x48, 0x59, 0xd5, 0x3b, 0x0b, 0xd6, 0xef, 0x0b, 0x25, 0xdb, 0x72, 0x78,
+    0x5e, 0x7e, 0x2f, 0x46, 0xd6, 0x00, 0x00, 0x00, 0xd8, 0x64, 0x2d, 0xf6};
+
 void test_clear_frame_yields_temperature_humidity_and_battery() {
   const Frame frame = mibeacon::decode(kRoundSensorFrame,
                                        sizeof(kRoundSensorFrame), kRoundSensor);
@@ -79,6 +94,31 @@ void test_encrypted_frame_is_opened_with_the_bindkey() {
   TEST_ASSERT_EQUAL_UINT8(0x50, frame.counter);
   TEST_ASSERT_EQUAL_FLOAT(46.7f, *frame.measurement.humidityPercent);
   TEST_ASSERT_FALSE(frame.measurement.temperatureCelsius.has_value());
+}
+
+void test_scale_frame_yields_weight() {
+  const Frame frame =
+      mibeacon::decode(kScaleWeightFrame, sizeof(kScaleWeightFrame), kScale);
+
+  TEST_ASSERT_TRUE(frame.status == Status::Ok);
+  TEST_ASSERT_EQUAL_UINT8(0x0a, frame.counter);
+  TEST_ASSERT_EQUAL_FLOAT(69.9f, *frame.measurement.weightKilograms);
+  TEST_ASSERT_FALSE(frame.measurement.temperatureCelsius.has_value());
+}
+
+void test_scale_frame_without_mass_has_no_measurement() {
+  const Frame frame = mibeacon::decode(kScaleImpedanceFrame,
+                                       sizeof(kScaleImpedanceFrame), kScale);
+
+  TEST_ASSERT_TRUE(frame.status == Status::NoMeasurement);
+}
+
+void test_inspect_names_the_scale() {
+  const std::optional<mibeacon::Announcement> heard =
+      mibeacon::inspect(kScaleWeightFrame, sizeof(kScaleWeightFrame));
+
+  TEST_ASSERT_TRUE(heard.has_value());
+  TEST_ASSERT_EQUAL_STRING("MJTZC01YM", mibeacon::modelName(heard->productId));
 }
 
 void test_encrypted_frame_with_wrong_bindkey_fails_authentication() {
@@ -219,6 +259,9 @@ void runMiBeaconTests() {
   RUN_TEST(test_clear_square_sensor_frame_yields_temperature_and_humidity);
   RUN_TEST(test_temperature_below_zero_keeps_its_sign);
   RUN_TEST(test_encrypted_frame_is_opened_with_the_bindkey);
+  RUN_TEST(test_scale_frame_yields_weight);
+  RUN_TEST(test_scale_frame_without_mass_has_no_measurement);
+  RUN_TEST(test_inspect_names_the_scale);
   RUN_TEST(test_encrypted_frame_with_wrong_bindkey_fails_authentication);
   RUN_TEST(test_encrypted_frame_from_another_mac_fails_authentication);
   RUN_TEST(test_encrypted_frame_without_bindkey_asks_for_one);

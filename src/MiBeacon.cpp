@@ -52,6 +52,18 @@ float humidityAt(const uint8_t* tenthsOfPercent) {
   return readUint16(tenthsOfPercent) / 10.0f;
 }
 
+// Scale object: profile id (1), then a 32-bit word whose low 11 bits hold the
+// mass. Its other bits are heart rate and impedance, which the hub ignores.
+// Empty for the frames a scale sends with a zero mass: impedance, stepped off.
+std::optional<float> weightAt(const uint8_t* scaleObject) {
+  constexpr size_t kMassWordOffset = 1;
+  constexpr uint16_t kMassMask = 0x07FF;
+  const uint16_t tenthsOfKilogram =
+      readUint16(scaleObject + kMassWordOffset) & kMassMask;
+  if (tenthsOfKilogram == 0) return std::nullopt;
+  return tenthsOfKilogram / 10.0f;
+}
+
 struct ObjectType {
   uint16_t id;
   size_t valueLength;
@@ -75,6 +87,10 @@ const ObjectType kObjectTypes[] = {
      [](Measurement& measurement, const uint8_t* value) {
        measurement.temperatureCelsius = temperatureAt(value);
        measurement.humidityPercent = humidityAt(value + 2);
+     }},
+    {0x6E16, 9,
+     [](Measurement& measurement, const uint8_t* value) {
+       measurement.weightKilograms = weightAt(value);
      }},
 };
 
@@ -184,6 +200,8 @@ const char* modelName(uint16_t productId) {
       return "LYWSDCGQ";
     case 0x055B:
       return "LYWSD03MMC";
+    case 0x3BD5:
+      return "MJTZC01YM";
     default:
       return "unknown model";
   }

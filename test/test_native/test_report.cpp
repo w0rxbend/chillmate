@@ -7,15 +7,19 @@
 
 namespace {
 
-const SensorReading kHeardSensor{
-    "living-room", "A4:C1:38:02:83:F4", {23.4f, 46.7f, uint8_t{87}}, -70, 12};
+const SensorReading kHeardSensor{"living-room",
+                                 "A4:C1:38:02:83:F4",
+                                 {23.4f, 46.7f, uint8_t{87}, 71.5f},
+                                 -70,
+                                 12};
 const SensorReading kSilentSensor{
     "attic", "A4:C1:38:00:00:01", {}, std::nullopt, std::nullopt};
 
 void test_json_carries_every_known_quantity() {
   TEST_ASSERT_EQUAL_STRING(
       "{\"name\":\"living-room\",\"mac\":\"A4:C1:38:02:83:F4\","
-      "\"temperature\":23.4,\"humidity\":46.7,\"battery\":87,\"rssi\":-70}",
+      "\"temperature\":23.4,\"humidity\":46.7,\"battery\":87,"
+      "\"weight\":71.5,\"rssi\":-70}",
       toJson(kHeardSensor).c_str());
 }
 
@@ -23,10 +27,12 @@ void test_json_marks_unknown_quantities_null() {
   SensorReading humidityOnly = kHeardSensor;
   humidityOnly.measurement.temperatureCelsius.reset();
   humidityOnly.measurement.batteryPercent.reset();
+  humidityOnly.measurement.weightKilograms.reset();
 
   TEST_ASSERT_EQUAL_STRING(
       "{\"name\":\"living-room\",\"mac\":\"A4:C1:38:02:83:F4\","
-      "\"temperature\":null,\"humidity\":46.7,\"battery\":null,\"rssi\":-70}",
+      "\"temperature\":null,\"humidity\":46.7,\"battery\":null,"
+      "\"weight\":null,\"rssi\":-70}",
       toJson(humidityOnly).c_str());
 }
 
@@ -57,6 +63,11 @@ void test_prometheus_lists_one_sample_per_known_quantity() {
       "mijia_battery_percent" +
       labels +
       " 87\n"
+      "# HELP mijia_weight_kilograms Last reported body weight.\n"
+      "# TYPE mijia_weight_kilograms gauge\n"
+      "mijia_weight_kilograms" +
+      labels +
+      " 71.5\n"
       "# HELP mijia_rssi_dbm Signal strength of the last advertisement.\n"
       "# TYPE mijia_rssi_dbm gauge\n"
       "mijia_rssi_dbm" +
