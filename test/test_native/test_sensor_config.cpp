@@ -1,0 +1,100 @@
+#include <unity.h>
+
+#include "SensorConfig.h"
+#include "suites.h"
+
+namespace {
+
+const char kMac[] = "A4:C1:38:02:83:F4";
+const char kBindkey[] = "e9ea895fac7cca6d30532432a516f3a8";
+
+void test_mac_is_stored_in_on_air_byte_order() {
+  const ParsedSensor parsed = parseSensor({"living-room", kMac, ""});
+
+  const std::array<uint8_t, mibeacon::kMacLength> onAir = {0xf4, 0x83, 0x02,
+                                                           0x38, 0xc1, 0xa4};
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::None);
+  TEST_ASSERT_TRUE(parsed.device.macLittleEndian == onAir);
+}
+
+void test_lowercase_mac_is_accepted() {
+  const ParsedSensor parsed = parseSensor({"hall", "a4:c1:38:02:83:f4", ""});
+
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::None);
+  TEST_ASSERT_EQUAL_UINT8(0xa4, parsed.device.macLittleEndian[5]);
+}
+
+void test_mac_with_dashes_is_rejected() {
+  const ParsedSensor parsed = parseSensor({"hall", "A4-C1-38-02-83-F4", ""});
+
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::Mac);
+}
+
+void test_mac_missing_a_byte_is_rejected() {
+  const ParsedSensor parsed = parseSensor({"hall", "A4:C1:38:02:83", ""});
+
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::Mac);
+}
+
+void test_mac_with_a_non_hex_digit_is_rejected() {
+  const ParsedSensor parsed = parseSensor({"hall", "A4:C1:38:02:83:G4", ""});
+
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::Mac);
+}
+
+void test_empty_bindkey_means_unencrypted_sensor() {
+  const ParsedSensor parsed = parseSensor({"hall", kMac, ""});
+
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::None);
+  TEST_ASSERT_FALSE(parsed.device.bindkey.has_value());
+}
+
+void test_bindkey_hex_is_parsed_in_text_order() {
+  const ParsedSensor parsed = parseSensor({"hall", kMac, kBindkey});
+
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::None);
+  TEST_ASSERT_EQUAL_UINT8(0xe9, (*parsed.device.bindkey)[0]);
+  TEST_ASSERT_EQUAL_UINT8(0xa8, (*parsed.device.bindkey)[15]);
+}
+
+void test_bindkey_one_digit_short_is_rejected() {
+  const ParsedSensor parsed =
+      parseSensor({"hall", kMac, "e9ea895fac7cca6d30532432a516f3a"});
+
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::Bindkey);
+}
+
+void test_bindkey_with_a_non_hex_digit_is_rejected() {
+  const ParsedSensor parsed =
+      parseSensor({"hall", kMac, "e9ea895fac7cca6d30532432a516f3zz"});
+
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::Bindkey);
+}
+
+void test_name_that_would_break_a_topic_is_rejected() {
+  const ParsedSensor parsed = parseSensor({"living/room", kMac, ""});
+
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::Name);
+}
+
+void test_empty_name_is_rejected() {
+  const ParsedSensor parsed = parseSensor({"", kMac, ""});
+
+  TEST_ASSERT_TRUE(parsed.error == ConfigError::Name);
+}
+
+}  // namespace
+
+void runSensorConfigTests() {
+  RUN_TEST(test_mac_is_stored_in_on_air_byte_order);
+  RUN_TEST(test_lowercase_mac_is_accepted);
+  RUN_TEST(test_mac_with_dashes_is_rejected);
+  RUN_TEST(test_mac_missing_a_byte_is_rejected);
+  RUN_TEST(test_mac_with_a_non_hex_digit_is_rejected);
+  RUN_TEST(test_empty_bindkey_means_unencrypted_sensor);
+  RUN_TEST(test_bindkey_hex_is_parsed_in_text_order);
+  RUN_TEST(test_bindkey_one_digit_short_is_rejected);
+  RUN_TEST(test_bindkey_with_a_non_hex_digit_is_rejected);
+  RUN_TEST(test_name_that_would_break_a_topic_is_rejected);
+  RUN_TEST(test_empty_name_is_rejected);
+}
