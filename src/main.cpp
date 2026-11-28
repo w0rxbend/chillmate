@@ -7,6 +7,7 @@
 #include <mqtt_client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <iterator>
 #include <optional>
@@ -34,6 +35,7 @@ constexpr size_t kMaxStrangers = 16;
 constexpr uint16_t kMetricsPort = 80;
 constexpr uint16_t kPostTimeoutMs = 3000;
 constexpr uint32_t kConfigErrorRepeatMs = 5000;
+constexpr uint32_t kWifiRetryMs = 15000;
 
 // One advertisement on its way from the BLE task to loop().
 struct Advert {
@@ -57,7 +59,8 @@ static_assert(kSensorCount <= UINT8_MAX, "Advert::sensorIndex is one byte");
 // changes once setup() has started the scan.
 Sensor sensors[kSensorCount];
 QueueHandle_t adverts;
-esp_mqtt_client_handle_t mqtt;  // null while MQTT is off
+esp_mqtt_client_handle_t mqtt;           // null while MQTT is off
+std::atomic<bool> mqttConnected{false};  // written by the MQTT client task
 WebServer metricsServer(kMetricsPort);
 
 uint32_t uptimeSeconds() {
@@ -89,6 +92,11 @@ void publishToMqtt(const SensorReading& reading, const std::string& json) {
   constexpr int kAtMostOnce = 0;
   constexpr int kRetained = 1;  // a late subscriber still gets the last reading
   if (mqtt == nullptr) return;
+  // The client reports a QoS 0 message it drops while offline as sent.
+  if (!mqttConnected) {
+    log_w("MQTT is not connected, reading not published");
+    return;
+  }
   const std::string topic = std::string(MQTT_TOPIC_PREFIX) + "/" + reading.name;
   const int messageId = esp_mqtt_client_publish(
       mqtt, topic.c_str(), json.c_str(), static_cast<int>(json.size()),
@@ -236,6 +244,28 @@ void startWifi() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
+// The core stops retrying after some disconnect reasons. AUTH_FAIL is one, and
+// it shows up at boot on the YD-ESP32-S3 with a correct password.
+void keepWifiConnected() {
+  static uint32_t lastAttemptMs = 0;
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (millis() - lastAttemptMs < kWifiRetryMs) return;
+  lastAttemptMs = millis();
+  log_w("Wi-Fi is down, reconnecting");
+  WiFi.reconnect();
+}
+
+// Runs on the MQTT client task. A failed connection attempt also raises the
+// disconnected event, so only a real change of state is logged.
+void trackMqttConnection(void*, esp_event_base_t, int32_t eventId, void*) {
+  if (eventId == MQTT_EVENT_CONNECTED) {
+    mqttConnected = true;
+    log_i("MQTT connected");
+  } else if (eventId == MQTT_EVENT_DISCONNECTED) {
+    if (mqttConnected.exchange(false)) log_w("MQTT disconnected");
+  }
+}
+
 void startMqtt() {
   if (MQTT_URI[0] == '\0') return;
   esp_mqtt_client_config_t config = {};
@@ -245,6 +275,8 @@ void startMqtt() {
     log_e("MQTT_URI was rejected, MQTT is off");
     return;
   }
+  esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, trackMqttConnection,
+                                 nullptr);
   if (esp_mqtt_client_start(mqtt) != ESP_OK) log_e("MQTT client did not start");
 }
 
@@ -302,6 +334,7 @@ void setup() {
 }
 
 void loop() {
+  keepWifiConnected();
   metricsServer.handleClient();  // sleeps 1 ms when no client is waiting
   Advert advert;
   while (xQueueReceive(adverts, &advert, 0) == pdTRUE) recordAdvert(advert);

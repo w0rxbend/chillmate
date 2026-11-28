@@ -109,6 +109,8 @@ The decoder is checked against frames from the
 - A sensor with a bindkey must send encrypted frames. Clear frames under its
   MAC are refused, because anyone in radio range can send them.
 - A recorded encrypted frame can be replayed. The hub does not detect that.
+- MQTT readings are not queued. While the broker is unreachable the hub logs
+  each reading it drops. `/metrics` still serves the latest values.
 - `/metrics` has no authentication. Keep the hub on a trusted network.
 - An `https://` `POST_URL` works, but the server certificate is not verified.
 - A bad `SENSORS` line stops the hub at boot and repeats the reason on serial.
