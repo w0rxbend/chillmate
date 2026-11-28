@@ -42,4 +42,16 @@ Frame decode(const uint8_t* serviceData, size_t length, const Device& device);
 
 const char* describe(Status status);
 
+// What a frame tells about its sender to anyone, bindkey or not.
+struct Announcement {
+  uint16_t productId;
+  bool encrypted;
+  bool carriesObjects;  // false: this frame holds no readings or events
+};
+
+// Empty when the frame is shorter than a MiBeacon header.
+std::optional<Announcement> inspect(const uint8_t* serviceData, size_t length);
+
+const char* modelName(uint16_t productId);
+
 }  // namespace mibeacon

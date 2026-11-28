@@ -30,6 +30,7 @@ constexpr uint16_t kMiBeaconServiceUuid = 0xFE95;
 constexpr uint16_t kScanIntervalMs = 100;
 constexpr uint16_t kScanWindowMs = 50;
 constexpr size_t kAdvertQueueLength = 16;
+constexpr size_t kMaxStrangers = 16;
 constexpr uint16_t kMetricsPort = 80;
 constexpr uint16_t kPostTimeoutMs = 3000;
 constexpr uint32_t kConfigErrorRepeatMs = 5000;
@@ -149,15 +150,67 @@ std::optional<uint8_t> findSensor(const uint8_t* macLittleEndian) {
   return std::nullopt;
 }
 
+const char* describeReadings(const mibeacon::Announcement& heard) {
+  if (!heard.carriesObjects) return "no readings in its frames so far";
+  if (heard.encrypted) return "encrypted readings, needs its bindkey";
+  return "unencrypted readings, use bindkey \"\"";
+}
+
+// Lists each nearby Xiaomi device that is not in SENSORS once on serial, so its
+// MAC can be copied into config.h. Used from the NimBLE host task only.
+class StrangerLog {
+ public:
+  void note(const NimBLEAddress& address, const mibeacon::Announcement& heard) {
+    Stranger* stranger = find(address.getNative());
+    const bool hasNews = stranger == nullptr ||
+                         (heard.carriesObjects && !stranger->carriedObjects);
+    if (!hasNews) return;
+    if (stranger == nullptr) {
+      if (count_ == strangers_.size()) return;  // enough listed, more is noise
+      stranger = &strangers_[count_++];
+      std::copy_n(address.getNative(), mibeacon::kMacLength,
+                  stranger->macLittleEndian.begin());
+    }
+    stranger->carriedObjects = heard.carriesObjects;
+    log_i("not in SENSORS: %s (product 0x%04X) %s, %s",
+          mibeacon::modelName(heard.productId), heard.productId,
+          address.toString().c_str(), describeReadings(heard));
+  }
+
+ private:
+  struct Stranger {
+    std::array<uint8_t, mibeacon::kMacLength> macLittleEndian;
+    bool carriedObjects;
+  };
+
+  Stranger* find(const uint8_t* macLittleEndian) {
+    const auto end = strangers_.begin() + count_;
+    const auto found = std::find_if(
+        strangers_.begin(), end, [macLittleEndian](const Stranger& stranger) {
+          return std::equal(stranger.macLittleEndian.begin(),
+                            stranger.macLittleEndian.end(), macLittleEndian);
+        });
+    return found == end ? nullptr : &*found;
+  }
+
+  std::array<Stranger, kMaxStrangers> strangers_;
+  size_t count_ = 0;
+};
+
 class MiBeaconListener : public NimBLEAdvertisedDeviceCallbacks {
   // Runs on the NimBLE host task: copy the frame out and return.
   void onResult(NimBLEAdvertisedDevice* advertised) override {
     const std::string frame =
         advertised->getServiceData(NimBLEUUID(kMiBeaconServiceUuid));
     if (frame.empty() || frame.size() > mibeacon::kMaxFrameLength) return;
-    const std::optional<uint8_t> sensorIndex =
-        findSensor(advertised->getAddress().getNative());
-    if (!sensorIndex) return;
+    const NimBLEAddress address = advertised->getAddress();
+    const std::optional<uint8_t> sensorIndex = findSensor(address.getNative());
+    if (!sensorIndex) {
+      const auto heard = mibeacon::inspect(
+          reinterpret_cast<const uint8_t*>(frame.data()), frame.size());
+      if (heard) strangers_.note(address, *heard);
+      return;
+    }
 
     Advert advert{*sensorIndex,
                   static_cast<int8_t>(advertised->getRSSI()),
@@ -168,6 +221,8 @@ class MiBeaconListener : public NimBLEAdvertisedDeviceCallbacks {
       log_w("advert queue full, frame dropped");
     }
   }
+
+  StrangerLog strangers_;
 };
 
 void startWifi() {

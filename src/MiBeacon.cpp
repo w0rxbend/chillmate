@@ -170,6 +170,25 @@ Frame decode(const uint8_t* serviceData, size_t length, const Device& device) {
   return frameFrom(view, readObjects(view.objects, view.objectsLength));
 }
 
+std::optional<Announcement> inspect(const uint8_t* serviceData, size_t length) {
+  if (length < kFixedHeaderLength) return std::nullopt;
+  const uint16_t control = readUint16(serviceData);
+  return Announcement{readUint16(serviceData + kProductIdOffset),
+                      (control & kEncrypted) != 0,
+                      (control & kHasObjects) != 0};
+}
+
+const char* modelName(uint16_t productId) {
+  switch (productId) {
+    case 0x01AA:
+      return "LYWSDCGQ";
+    case 0x055B:
+      return "LYWSD03MMC";
+    default:
+      return "unknown model";
+  }
+}
+
 const char* describe(Status status) {
   switch (status) {
     case Status::Ok:

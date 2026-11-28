@@ -168,9 +168,53 @@ void test_encrypted_frame_too_short_for_its_trailer_is_malformed() {
   TEST_ASSERT_TRUE(frame.status == Status::Malformed);
 }
 
+void test_inspect_reads_model_and_encryption_without_a_bindkey() {
+  const std::optional<mibeacon::Announcement> heard =
+      mibeacon::inspect(kEncryptedFrame, sizeof(kEncryptedFrame));
+
+  TEST_ASSERT_TRUE(heard.has_value());
+  TEST_ASSERT_EQUAL_STRING("LYWSD03MMC", mibeacon::modelName(heard->productId));
+  TEST_ASSERT_TRUE(heard->encrypted);
+  TEST_ASSERT_TRUE(heard->carriesObjects);
+}
+
+void test_inspect_tells_a_clear_frame_from_an_encrypted_one() {
+  const std::optional<mibeacon::Announcement> heard =
+      mibeacon::inspect(kRoundSensorFrame, sizeof(kRoundSensorFrame));
+
+  TEST_ASSERT_TRUE(heard.has_value());
+  TEST_ASSERT_EQUAL_STRING("LYWSDCGQ", mibeacon::modelName(heard->productId));
+  TEST_ASSERT_FALSE(heard->encrypted);
+}
+
+void test_inspect_sees_that_a_frame_carries_no_objects() {
+  // Synthetic: the header of the clear frame with the object flag cleared.
+  const uint8_t idleFrame[] = {0x10, 0x30, 0x5b, 0x05, 0x03, 0x4c,
+                               0x94, 0xb4, 0x38, 0xc1, 0xa4};
+
+  const std::optional<mibeacon::Announcement> heard =
+      mibeacon::inspect(idleFrame, sizeof(idleFrame));
+
+  TEST_ASSERT_TRUE(heard.has_value());
+  TEST_ASSERT_FALSE(heard->carriesObjects);
+}
+
+void test_inspect_rejects_a_frame_shorter_than_its_header() {
+  TEST_ASSERT_FALSE(mibeacon::inspect(kEncryptedFrame, 4).has_value());
+}
+
+void test_unlisted_product_has_a_placeholder_model_name() {
+  TEST_ASSERT_EQUAL_STRING("unknown model", mibeacon::modelName(0xffff));
+}
+
 }  // namespace
 
 void runMiBeaconTests() {
+  RUN_TEST(test_inspect_reads_model_and_encryption_without_a_bindkey);
+  RUN_TEST(test_inspect_tells_a_clear_frame_from_an_encrypted_one);
+  RUN_TEST(test_inspect_sees_that_a_frame_carries_no_objects);
+  RUN_TEST(test_inspect_rejects_a_frame_shorter_than_its_header);
+  RUN_TEST(test_unlisted_product_has_a_placeholder_model_name);
   RUN_TEST(test_clear_frame_yields_temperature_humidity_and_battery);
   RUN_TEST(test_clear_square_sensor_frame_yields_temperature_and_humidity);
   RUN_TEST(test_temperature_below_zero_keeps_its_sign);

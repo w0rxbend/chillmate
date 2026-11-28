@@ -18,8 +18,9 @@ constexpr char MQTT_TOPIC_PREFIX[] = "mijia";
 constexpr char POST_URL[] = "";
 
 // name: A-Z a-z 0-9 - _ (used in the MQTT topic and as a metric label)
-// mac and bindkey: see "Get the MAC and bindkey" in README.md.
-// Use "" as bindkey for a sensor that does not encrypt its frames.
+// mac: the hub prints it on serial, see "Find your sensors" in README.md.
+// bindkey: see "Get the bindkey" in README.md. Use "" for a sensor that does
+// not encrypt its frames.
 constexpr SensorConfig SENSORS[] = {
     {"living-room", "A4:C1:38:00:00:01", "00000000000000000000000000000000"},
     {"bedroom", "A4:C1:38:00:00:02", "00000000000000000000000000000000"},

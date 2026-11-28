@@ -16,22 +16,32 @@ the board. That port carries both upload and the serial log.
 ## Quick start
 
 1. `cp include/config.example.h include/config.h`
-2. Edit `include/config.h`: Wi-Fi, MQTT URI, POST URL, and one line per sensor.
-3. Plug in the `COM` port, then `pio run -t upload`
-4. `pio device monitor` and note the address in the `Wi-Fi up` line.
-5. Open `http://<address>/metrics`.
+2. Edit `include/config.h`: Wi-Fi, MQTT URI, POST URL.
+3. Plug in the `COM` port, then `pio run -t upload && pio device monitor`.
+4. Add each sensor from the `not in SENSORS` log lines to `SENSORS`, with its
+   bindkey (see below). Upload again.
+5. Open the `http://<address>/metrics` URL from the `Wi-Fi up` log line.
 
 `config.h` is git-ignored. It holds the Wi-Fi password and the bindkeys.
 
-## Get the MAC and bindkey
+## Find your sensors
 
-Stock LYWSD03MMC firmware encrypts its readings. Each sensor has its own
-16-byte bindkey, created when the sensor is paired in Mi Home.
+The hub prints every Xiaomi device it hears that is not in `SENSORS`, once:
+
+```
+not in SENSORS: LYWSD03MMC (product 0x055B) a4:c1:38:12:34:56, encrypted readings, needs its bindkey
+```
+
+## Get the bindkey
+
+A stock LYWSD03MMC broadcasts to everyone, but it encrypts the readings inside
+its broadcasts. Each sensor has its own 16-byte bindkey, created when the
+sensor is paired in Mi Home.
 
 1. Pair the sensor in the Mi Home app.
 2. Run [Xiaomi Cloud Tokens Extractor](https://github.com/PiotrMachowski/Xiaomi-cloud-tokens-extractor)
    and log in with the same Mi account.
-3. Copy the sensor's `MAC` and `BLE KEY` into the `SENSORS` table.
+3. Copy the sensor's `BLE KEY` into its `SENSORS` line.
 
 Pairing a sensor again creates a new bindkey. The old one stops working.
 
