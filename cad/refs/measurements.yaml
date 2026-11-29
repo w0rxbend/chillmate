@@ -1,0 +1,98 @@
+# Caliper readings of the real hardware. All values in millimetres.
+#
+# For each thing you measured:
+#   value:      the reading, with a decimal point (57.2, not 57,2)
+#   source:     how you measured it, for example: calipers, 2026-12-01
+#   tolerance:  optional. The +/- band you trust. Without it 0.1 mm is used: a careful
+#               caliper reading on a hard part. State more for a cable or a soft sleeve.
+# Leave `value:` empty for anything not measured yet.
+#
+# A reading replaces the nominal value and marks the dimension as measured.
+# Enter each name once: the same name twice is an error.
+# The numbers before each block are the eleven requested measurements.
+# More dimensions can be added the same way. List what is still open with:
+#   uv run --frozen chillmate-case unmeasured
+schema_version: 1
+units: mm
+measurements:
+  # 1  PCB length and width. Bare PCB only, not the module end that sticks out.
+  board.pcb_length:
+    value:
+    source:
+  board.pcb_width:
+    value:
+    source:
+
+  # 2  PCB thickness, on a bare edge.
+  board.pcb_thickness:
+    value:
+    source:
+
+  # 3  Tallest part above the component face of the PCB (PCB thickness subtracted).
+  board.component_height:
+    value:
+    source:
+
+  # 4  Pin length below the PCB, plastic strip included.
+  board.pin_length_below_pcb:
+    value:
+    source:
+
+  # 5  USB-C: outside span across both sockets, socket height above the PCB,
+  #    overhang of the socket mouth past the PCB edge (negative if it sits back).
+  board.usb_span:
+    value:
+    source:
+  board.usb_socket_height:
+    value:
+    source:
+  board.usb_overhang:
+    value:
+    source:
+
+  # 6  Antenna sleeve length and diameter.
+  antenna.sleeve_length:
+    value:
+    source:
+  antenna.sleeve_diameter:
+    value:
+    source:
+
+  # 7  Bare tip length, from the end of the sleeve.
+  antenna.tip_length:
+    value:
+    source:
+
+  # 8  Antenna cable: length from the plug centre to the sleeve, and diameter.
+  antenna.cable_length:
+    value:
+    source:
+  antenna.cable_diameter:
+    value:
+    source:
+
+  # 9  Antenna plug height above the component face of the PCB, plug seated.
+  board.antenna_plug_height:
+    value:
+    source:
+
+  # 10 Antenna plug centre. from_end: distance to the PCB edge opposite the USB end
+  #    (negative if the plug sits beyond that edge, on the overhanging module).
+  #    from_left_edge: component face up, USB sockets toward you, from the left long edge.
+  board.antenna_plug_from_end:
+    value:
+    source:
+  board.antenna_plug_from_left_edge:
+    value:
+    source:
+
+  # 11 USB-C cable plug body: length, width, thickness.
+  usb_plug.body_length:
+    value:
+    source:
+  usb_plug.body_width:
+    value:
+    source:
+  usb_plug.body_thickness:
+    value:
+    source:
