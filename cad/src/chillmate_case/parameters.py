@@ -496,6 +496,7 @@ class UsbPlugParameters:
         ),
         measure="USB cable, across the jacket.",
     )
+
     def __post_init__(self) -> None:
         _require_positive(self)
         if self.cable_diameter.value > self.body_thickness.value:

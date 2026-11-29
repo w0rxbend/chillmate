@@ -81,7 +81,9 @@ def _front_stop(place: Layout) -> Part:
     reach = place.board_half_width + gap + rib
     back_face = place.pcb_front_y - gap
     return box(
-        (place.board_x - reach, place.board_x + reach), (back_face - rib, back_face), _hanging(place)
+        (place.board_x - reach, place.board_x + reach),
+        (back_face - rib, back_face),
+        _hanging(place),
     )
 
 

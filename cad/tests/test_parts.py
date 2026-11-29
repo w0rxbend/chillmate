@@ -1,17 +1,11 @@
 from dataclasses import replace
-from math import hypot
 
 import pytest
 
 from chillmate_case._shapes import prism
 from chillmate_case.assembly import PRINTED_PARTS, build_model
-from chillmate_case.layout import Layout
-from chillmate_case.parameters import (
-    BackParameters,
-    CaseParameters,
-    HubParameters,
-    StandParameters,
-)
+from chillmate_case.layout import BARB_CREST, Layout
+from chillmate_case.parameters import BaseParameters, HubParameters
 from chillmate_case.printing import print_oriented
 
 # OCCT pads a bounding box by about 1e-7 mm; rounded edges add a little more.
@@ -58,150 +52,113 @@ def test_prism_runs_along_its_axis_over_the_span(axis, expected):
     assert_spans(prism(axis, [(0, 0), (2, 0), (2, 3), (0, 3)], (10, 14)), *expected)
 
 
-def test_body_fills_its_envelope_and_stands_on_the_stand_floor(model):
-    case, floor = model.params.case, model.params.stand.floor
-    assert_spans(
-        model.printed["body"],
-        x=(-case.width / 2, case.width / 2),
-        y=(-case.depth / 2, case.depth / 2),
-        z=(floor, floor + model.layout.height),
-    )
+def test_shell_fills_its_square_and_stands_on_the_table(model):
+    half, height = model.layout.side / 2, model.layout.height
+    assert_spans(model.printed["shell"], (-half, half), (-half, half), (0, height))
 
 
-def test_back_plate_is_flush_with_the_back_face_and_inside_the_seam(model):
-    back, body = model.printed["back"].bounding_box(), model.printed["body"].bounding_box()
-    gap = model.params.manufacturing.printed_part_gap
-    assert back.max.Y == pytest.approx(body.max.Y, abs=BOX_TOLERANCE)
-    assert back.max.X == pytest.approx(model.layout.window_half_width - gap, abs=BOX_TOLERANCE)
-    assert back.max.Z < body.max.Z - model.params.case.top_radius
+def test_base_closes_the_bottom_and_stays_inside_the_shell(model):
+    base = model.printed["base"].bounding_box()
+    shell = model.printed["shell"].bounding_box()
+    assert base.min.Z == pytest.approx(0, abs=BOX_TOLERANCE)
+    assert base.max.Z < shell.max.Z
+    assert base.max.X < shell.max.X
+    assert base.max.Y <= shell.max.Y
 
 
-def test_stand_reaches_its_margin_beyond_the_body_on_every_side(model):
-    case, stand = model.params.case, model.params.stand
-    reach = stand.margin + model.params.manufacturing.printed_part_gap
-    assert_spans(
-        model.printed["stand"],
-        x=(-case.width / 2 - reach, case.width / 2 + reach),
-        y=(-case.depth / 2 - reach, case.depth / 2 + reach),
-        z=(0, stand.floor + stand.pocket_depth),
-    )
-
-
-def test_height_is_the_sum_of_what_stands_in_the_body():
+def test_height_is_the_stack_from_the_base_to_the_roof():
     params = HubParameters()
     place = Layout(params)
-    hardware = (
-        params.usb_plug.drop_below_mouth
-        + params.board.overall_length
-        + params.antenna.sleeve_length.value
-        + params.antenna.tip_length.value
+    board, gap, case = params.board, params.manufacturing.board_gap, params.case
+    stack = (
+        params.base.thickness
+        + gap
+        + place.tallest_component
+        + board.pcb_thickness.value
+        + board.pin_length_below_pcb.value
+        + gap
+        + case.roof
     )
-    case_adds = (
-        2 * params.manufacturing.board_gap
-        + params.case.antenna_standoff
-        + params.back.seat_width
-        + params.case.seam_margin
-        + params.case.top_radius
-    )
-    assert place.height == pytest.approx(hardware + case_adds)
+    assert place.height == pytest.approx(stack)
+    assert place.side == 80.5
 
 
-def test_a_longer_usb_plug_raises_the_board_and_the_body_by_the_same_amount():
+def test_longer_header_pins_raise_the_roof_by_the_same_amount():
     params = HubParameters()
-    longer = replace(params, usb_plug=with_value(params.usb_plug, "body_length", 30.0))
-    assert Layout(longer).board_z - Layout(params).board_z == pytest.approx(5.0)
-    assert Layout(longer).height - Layout(params).height == pytest.approx(5.0)
+    longer = replace(params, board=with_value(params.board, "pin_length_below_pcb", 9.5))
+    assert Layout(longer).height - Layout(params).height == pytest.approx(1.0)
+    same_plug = replace(params, usb_plug=with_value(params.usb_plug, "body_length", 30.0))
+    assert Layout(same_plug).height == pytest.approx(Layout(params).height)
 
 
-def test_antenna_stands_above_the_board_on_the_centre_line(model):
+def test_antenna_lies_along_the_front_inside_the_shell(model):
     place = model.layout
-    x, _, sleeve_z = place.antenna_origin
-    assert x == 0
-    assert sleeve_z - place.board_top_z == pytest.approx(model.params.case.antenna_standoff)
+    _, antenna_y, antenna_z = place.antenna_origin
+    # +Y runs front to back, so the antenna axis sits in front of the PCB.
+    assert antenna_y < place.pcb_front_y
+    assert place.base_top_z < antenna_z < place.height
 
 
-def test_keyhole_screws_stay_below_the_antenna_keepout():
-    params = HubParameters()
-    place = Layout(params)
-    upper, lower = place.keyhole_seat_zs
-    head_top = upper + params.back.keyhole_head / 2
-    assert head_top == pytest.approx(place.sleeve_z - params.back.antenna_keepout)
-    assert upper - lower == pytest.approx(params.back.keyhole_spacing)
+def test_two_keyholes_sit_on_the_base_with_the_derived_spacing():
+    place = Layout(HubParameters())
+    front, back = place.keyhole_seat_ys
+    assert place.keyhole_spacing == pytest.approx(back - front)
+    assert place.keyhole_spacing > 0
 
 
 def test_plug_stops_at_the_pcb_edge_when_the_socket_sits_far_back():
     params = HubParameters()
     recessed = replace(params, board=with_value(params.board, "usb_overhang", -0.4))
     place = Layout(recessed)
-    assert place.plug_origin_z - place.board_z == pytest.approx(params.usb_plug.mouth_gap.value)
+    assert place.plug_origin[1] - place.pcb_back_y == pytest.approx(
+        -params.usb_plug.mouth_gap.value
+    )
 
 
-def test_envelope_behind_the_board_follows_the_tallest_part_whichever_it_is():
+def test_the_roof_follows_the_tallest_part_whichever_it_is():
     params = HubParameters()
-    low_reading = replace(params, board=with_value(params.board, "component_height", 3.0))
-    tall_module = replace(params, board=with_value(params.board, "module_height", 4.0))
-    assert Layout(low_reading).component_top_y == pytest.approx(Layout(params).component_top_y)
-    raised = Layout(tall_module).component_top_y - Layout(params).component_top_y
-    assert raised == pytest.approx(4.0 - params.board.usb_socket_height.value)
+    low_reading = replace(params, board=with_value(params.board, "component_height", 1.0))
+    tall_module = replace(params, board=with_value(params.board, "module_height", 5.0))
+    nominal = Layout(params).tallest_component
+    assert Layout(low_reading).tallest_component == pytest.approx(nominal)
+    assert Layout(tall_module).height - Layout(params).height == pytest.approx(5.0 - nominal)
 
 
-def test_pins_that_reach_into_a_front_corner_keep_the_board_gap_to_the_arc():
-    params = HubParameters()
-    wide = replace(params, board=with_value(params.board, "header_row_spacing", 25.5))
-    place, case, gap = Layout(wide), params.case, params.manufacturing.board_gap
-    inner_radius = case.front_radius - case.shell_wall
-    arc_center = (case.width / 2 - case.front_radius, place.front_inner_y + inner_radius)
-    tip_y = place.pin_face_y - wide.board.pin_length_below_pcb.value
-    from_center = hypot(place.board_half_width - arc_center[0], tip_y - arc_center[1])
-    assert place.board_half_width > arc_center[0]
-    assert inner_radius - from_center == pytest.approx(gap)
-
-
-def test_snap_strains_stay_below_one_percent_and_follow_the_beam_formula():
+def test_hook_strain_follows_the_beam_formula_and_stays_under_the_limit():
     params = HubParameters()
     place = Layout(params)
-    barb = params.back.hook_undercut + params.manufacturing.printed_part_gap
-    lever = params.back.hook_length - params.back.hook_root_gusset - barb - 0.6
-    assert place.hook_strain == pytest.approx(1.5 * barb * params.back.hook_thickness / lever**2)
-    finger = params.case.antenna_offset + place.clip_lip_y
-    assert place.clip_strain == pytest.approx(
-        1.5 * params.case.clip_snap * params.case.rib / finger**2
-    )
-    assert max(place.hook_strain, place.clip_strain) < 0.01
+    base = params.base
+    lever = place.hook_length - base.hook_root_gusset - place.barb_height - BARB_CREST
+    expected = 1.5 * place.barb_height * base.hook_thickness / lever**2
+    assert place.hook_strain == pytest.approx(expected)
+    assert place.hook_strain < params.manufacturing.maximum_snap_strain
 
 
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
-        ({"case": CaseParameters(width=46.0)}, "plate seats"),
-        ({"case": CaseParameters(depth=24.0)}, "keyhole pockets"),
-        ({"case": CaseParameters(antenna_offset=2.0)}, "front wall"),
-        ({"back": BackParameters(keyhole_spacing=110.0)}, "keyhole_spacing"),
-        ({"back": BackParameters(hook_length=8.0)}, "hook strain"),
-        ({"back": BackParameters(hook_length=2.0)}, "hook strain"),
-        ({"case": CaseParameters(clip_snap=0.4)}, "clip strain"),
+        ({"base": BaseParameters(hook_undercut=0.6)}, "hook strain"),
+        ({"antenna_cable_length": 40.0}, "cable_length"),
     ],
 )
-def test_layout_names_the_design_value_that_no_longer_fits(changes, message):
+def test_layout_names_the_value_that_no_longer_fits(changes, message):
+    params = HubParameters()
+    if "antenna_cable_length" in changes:
+        short = with_value(params.antenna, "cable_length", changes["antenna_cable_length"])
+        params = replace(params, antenna=short)
+    else:
+        params = replace(params, **changes)
     with pytest.raises(ValueError, match=message):
-        Layout(replace(HubParameters(), **changes))
+        Layout(params)
 
 
 def test_printed_parts_lie_on_the_bed_in_their_print_orientation(model):
-    case, back, stand = model.params.case, model.params.back, model.params.stand
-    heights = {
-        "body": model.layout.height,
-        "back": case.shell_wall + back.hook_length,
-        "stand": stand.floor + stand.pocket_depth,
-    }
     for name in PRINTED_PARTS:
         on_bed = print_oriented(name, model.printed[name])
         box = on_bed.bounding_box()
         assert box.min.Z == pytest.approx(0, abs=BOX_TOLERANCE), name
-        assert box.max.Z == pytest.approx(heights[name], abs=BOX_TOLERANCE), name
         assert on_bed.volume == pytest.approx(model.printed[name].volume, rel=1e-9), name
-
-
-def test_stand_design_values_are_checked():
-    with pytest.raises(ValueError, match="top_radius"):
-        StandParameters(top_radius=20.0)
+    shell_on_bed = print_oriented("shell", model.printed["shell"])
+    assert shell_on_bed.bounding_box().max.Z == pytest.approx(
+        model.layout.height, abs=BOX_TOLERANCE
+    )

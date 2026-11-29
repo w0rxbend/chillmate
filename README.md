@@ -9,7 +9,7 @@ POST, and a Prometheus `/metrics` endpoint.
 | Folder | What it holds | Status |
 | --- | --- | --- |
 | [`firmware/`](firmware/README.md) | PlatformIO project for the hub | working |
-| [`cad/`](cad/README.md) | 3D model of the case for the board and its antenna | design proposal, not printed |
+| [`cad/`](cad/README.md) | Flat puck case for the board and its antenna | design proposal, not printed |
 
 To flash a hub, follow [`firmware/README.md`](firmware/README.md).
 

@@ -507,9 +507,7 @@ def check_port(model: Model) -> Measured:
         raise GateFailure(f"the port axis lies at X {bounds.center().X:.3f} mm, not at X = 0")
     table = params.case.table_clearance
     if bounds.min.Z < table - DISTANCE_TOLERANCE:
-        raise GateFailure(
-            f"the plug is {bounds.min.Z:.3f} mm above the table, required {table} mm"
-        )
+        raise GateFailure(f"the plug is {bounds.min.Z:.3f} mm above the table, required {table} mm")
     _require_nail_room(model)
     return {
         "socket": params.case.port_socket,
@@ -525,7 +523,9 @@ def _require_nail_room(model: Model) -> None:
     """A fingernail comes in through the port and gets under the edge of the base."""
     edge_y = model.layout.base_notch_y
     behind = model.printed["shell"].bounding_box().max.Y + NEAR
-    nail = box((-NAIL_WIDTH / 2, NAIL_WIDTH / 2), (edge_y - NAIL_REACH, behind), (0, NAIL_THICKNESS))
+    nail = box(
+        (-NAIL_WIDTH / 2, NAIL_WIDTH / 2), (edge_y - NAIL_REACH, behind), (0, NAIL_THICKNESS)
+    )
     for name, part in model.printed.items():
         shared = overlap_volume(nail, part)
         if shared > VOLUME_TOLERANCE:

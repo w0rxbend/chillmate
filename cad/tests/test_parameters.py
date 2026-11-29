@@ -5,12 +5,11 @@ import pytest
 
 from chillmate_case.parameters import (
     AntennaParameters,
-    BackParameters,
+    BaseParameters,
     BoardParameters,
     CaseParameters,
     HubParameters,
     ManufacturingParameters,
-    StandParameters,
     UsbPlugParameters,
     at_tolerance_limit,
     hardware_dimensions,
@@ -155,12 +154,10 @@ def test_shell_wall_thinner_than_the_minimum_wall_is_rejected():
 
 
 def test_derived_values_follow_their_dimensions():
-    board, plug = BoardParameters(), UsbPlugParameters()
+    board = BoardParameters()
     assert board.usb_socket_pitch == pytest.approx(11.94)
     assert board.overall_length == pytest.approx(63.39)
-    assert plug.drop_below_mouth == pytest.approx(74.31)
     assert with_value(board, "usb_span", 21.0).usb_socket_pitch == pytest.approx(12.06)
-    assert with_value(plug, "body_length", 20.0).drop_below_mouth == pytest.approx(69.31)
 
 
 @pytest.mark.parametrize(("direction", "expected"), [(-1, 56.95), (1, 57.35)])
@@ -195,31 +192,29 @@ def test_no_guess_or_typical_value_is_tagged_as_manufacturer_data():
 
 
 def test_design_values_must_be_positive_and_name_the_field():
-    with pytest.raises(ValueError, match="width must be positive"):
-        CaseParameters(width=0)
-    with pytest.raises(ValueError, match="hook_length must be positive"):
-        BackParameters(hook_length=-1)
+    with pytest.raises(ValueError, match="shell_wall must be positive"):
+        CaseParameters(shell_wall=0)
+    with pytest.raises(ValueError, match="thickness must be positive"):
+        BaseParameters(thickness=-1)
 
 
-@pytest.mark.parametrize(
-    ("changes", "message"),
-    [
-        ({"top_radius": 7.0}, "top_radius"),
-        ({"shell_wall": 6.5}, "shell_wall"),
-        ({"front_radius": 20.0, "back_radius": 12.0}, "depth"),
-    ],
-)
-def test_case_radii_that_cannot_be_built_are_rejected(changes, message):
-    with pytest.raises(ValueError, match=message):
-        CaseParameters(**changes)
+def test_a_corner_ratio_of_one_half_leaves_no_flat_wall():
+    with pytest.raises(ValueError, match="corner_ratio"):
+        CaseParameters(corner_ratio=0.5)
+
+
+def test_a_keyhole_slot_as_wide_as_the_head_is_rejected():
+    with pytest.raises(ValueError, match="keyhole_slot"):
+        BaseParameters(keyhole_slot=9.0)
 
 
 @pytest.mark.parametrize(
     "thin",
     [
         {"case": CaseParameters(rib=1.2)},
-        {"back": BackParameters(hook_thickness=1.2)},
-        {"stand": StandParameters(floor=1.0)},
+        {"case": CaseParameters(roof=1.2)},
+        {"base": BaseParameters(hook_thickness=1.2)},
+        {"base": BaseParameters(thickness=1.2)},
     ],
 )
 def test_every_printed_wall_respects_the_minimum_wall(thin):

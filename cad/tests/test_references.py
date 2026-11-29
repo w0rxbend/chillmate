@@ -1,15 +1,17 @@
 from dataclasses import replace
-from math import pi, sqrt
+from math import pi
 
 import pytest
 
+from chillmate_case.layout import Layout
 from chillmate_case.parameters import (
     AntennaParameters,
     BoardParameters,
+    HubParameters,
     UsbPlugParameters,
     at_tolerance_limit,
 )
-from chillmate_case.references import build_antenna, build_board, build_usb_plug
+from chillmate_case.references import USB_CABLE_STUB, build_antenna, build_board, build_usb_plug
 
 # OCCT pads a bounding box by about 1e-7 mm.
 BOX_TOLERANCE = 1e-5
@@ -22,6 +24,12 @@ def at_limit(group, limit):
 
 def with_value(group, name, value):
     return replace(group, **{name: replace(getattr(group, name), value=value)})
+
+
+def build_routed_antenna(antenna):
+    """The antenna solid follows the cable route of a hub that uses this antenna."""
+    params = replace(HubParameters(), antenna=antenna)
+    return build_antenna(antenna, Layout(params).cable_route)
 
 
 def spans(solid):
@@ -39,7 +47,7 @@ def assert_spans(solid, x, y, z):
     ("label", "build", "group"),
     [
         ("board", build_board, BoardParameters()),
-        ("antenna", build_antenna, AntennaParameters()),
+        ("antenna", build_routed_antenna, AntennaParameters()),
         ("usb_plug", build_usb_plug, UsbPlugParameters()),
     ],
 )
@@ -109,45 +117,50 @@ def test_usb_sockets_sit_one_pitch_apart_at_the_usb_end():
 @TOLERANCE_LIMITS
 def test_antenna_box_follows_its_parameters(limit):
     antenna = at_limit(AntennaParameters(), limit)
-    radius, cable = antenna.cable_bend_radius.value, antenna.cable_diameter.value
-    leg = (antenna.cable_length.value - 5 * pi * radius / 3) / 2
-    reach = radius + cable / 2
-    thickest = max(antenna.sleeve_diameter.value, cable) / 2
-    assert_spans(
-        build_antenna(antenna),
-        x=(-reach, reach),
-        y=(-thickest, thickest),
-        z=(
-            -(sqrt(3) * radius + leg + reach),
-            antenna.sleeve_length.value + antenna.tip_length.value,
-        ),
-    )
+    solid = build_routed_antenna(antenna)
+    tip_end = antenna.sleeve_length.value + antenna.tip_length.value
+    # Sleeve and tip run along +X from the feed point. The cable leaves toward -X.
+    assert solid.is_inside((antenna.sleeve_length.value / 2, 0, 0))
+    assert solid.is_inside((antenna.sleeve_length.value + antenna.tip_length.value / 2, 0, 0))
+    assert solid.bounding_box().max.X == pytest.approx(tip_end, abs=BOX_TOLERANCE)
 
 
-def test_stowed_cable_is_exactly_as_long_as_the_cable():
+def test_routed_cable_is_as_long_as_the_cable():
     antenna = AntennaParameters()
+    route = Layout(HubParameters()).cable_route
     cable_area = pi * antenna.cable_diameter.value**2 / 4
     sleeve_area = pi * antenna.sleeve_diameter.value**2 / 4
-    expected = (
-        cable_area * (antenna.cable_length.value + antenna.tip_length.value)
+    separate = (
+        cable_area * (route.length + antenna.tip_length.value)
         + sleeve_area * antenna.sleeve_length.value
     )
-    assert build_antenna(antenna).volume == pytest.approx(expected, rel=1e-6)
+    solid = build_antenna(antenna, route)
+    assert route.length == pytest.approx(antenna.cable_length.value)
+    # The fuse drops the overlap where the cable meets the sleeve.
+    assert sleeve_area * antenna.sleeve_length.value < solid.volume <= separate * 1.001
 
 
 def test_cable_too_short_for_the_loop_is_rejected():
+    params = HubParameters()
+    short = replace(params, antenna=with_value(params.antenna, "cable_length", 30.0))
     with pytest.raises(ValueError, match="cable_length"):
-        build_antenna(with_value(AntennaParameters(), "cable_length", 30.0))
+        Layout(short)
 
 
 @TOLERANCE_LIMITS
 def test_usb_plug_box_follows_its_parameters(limit):
     plug = at_limit(UsbPlugParameters(), limit)
     half_width, half_thickness = plug.body_width.value / 2, plug.body_thickness.value / 2
-    solid = build_usb_plug(plug)
+    # Body, strain relief, then the drawn cable stub, all along +Y from the socket mouth.
+    end = (
+        plug.mouth_gap.value
+        + plug.body_length.value
+        + plug.strain_relief_length.value
+        + USB_CABLE_STUB
+    )
     assert_spans(
-        solid,
+        build_usb_plug(plug),
         x=(-half_width, half_width),
-        y=(-half_thickness, plug.cable_bend_radius.value + plug.cable_diameter.value / 2),
-        z=(-plug.drop_below_mouth, -plug.mouth_gap.value),
+        y=(plug.mouth_gap.value, end),
+        z=(-half_thickness, half_thickness),
     )

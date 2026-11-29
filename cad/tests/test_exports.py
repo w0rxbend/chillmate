@@ -91,7 +91,8 @@ def test_manifest_states_units_hashes_and_print_orientation(exported):
     assert manifest["metadata"]["parameters_hash"] == "abc"
     assert len(manifest["metadata"]["source_sha256"]) == 64
     assert set(manifest["printed_parts"]) == set(PRINTED_PARTS)
-    assert manifest["printed_parts"]["back"]["rotation_deg_xyz"] == [-90, 0, 0]
+    assert manifest["printed_parts"]["shell"]["rotation_deg_xyz"] == [180, 0, 0]
+    assert manifest["printed_parts"]["base"]["rotation_deg_xyz"] == [0, 0, 0]
     assert manifest["reference_solids"]["names"] == list(REFERENCE_SOLIDS)
     assert len(manifest["artifacts"]) == 2 * len(PRINTED_PARTS) + 1
     for artifact in manifest["artifacts"]:
@@ -111,7 +112,7 @@ def test_second_export_repeats_the_first(model, exported, tmp_path):
     for name in PRINTED_PARTS:
         first = (exported[0] / "stl" / f"{name}.stl").read_bytes()
         assert (again / "stl" / f"{name}.stl").read_bytes() == first
-    for name in (ASSEMBLY_NAME, "body"):
+    for name in (ASSEMBLY_NAME, *PRINTED_PARTS):
         first_step = (exported[0] / "step" / f"{name}.step").read_text(encoding="utf-8")
         second_step = (again / "step" / f"{name}.step").read_text(encoding="utf-8")
         assert without_session_counter(second_step) == without_session_counter(first_step)
@@ -182,7 +183,7 @@ def test_previews_are_millimetre_drawings_and_real_pictures(previews):
     for name in pictures:
         data = files[name].read_bytes()
         width, height = struct.unpack_from(">II", data, 16)
-        assert data.startswith(PNG_SIGNATURE) and width > 200 and height > 400, name
+        assert data.startswith(PNG_SIGNATURE) and min(width, height) > 40, name
 
 
 def test_front_view_shows_the_device_in_true_size(model, previews):
@@ -190,10 +191,9 @@ def test_front_view_shows_the_device_in_true_size(model, previews):
     width, height = re.search(r'<svg width="([\d.]+)mm" height="([\d.]+)mm"', text).groups()
     # The paper adds a 5 mm margin on every side and half a line weight around the outline.
     paper = 2 * 5 + 0.25
-    stand_width = model.printed["stand"].bounding_box().size.X
-    device_height = model.printed["body"].bounding_box().max.Z
-    assert float(width) == pytest.approx(stand_width + paper, abs=0.01)
-    assert float(height) == pytest.approx(device_height + paper, abs=0.01)
+    shell = model.printed["shell"].bounding_box()
+    assert float(width) == pytest.approx(shell.size.X + paper, abs=0.01)
+    assert float(height) == pytest.approx(shell.max.Z + paper, abs=0.01)
 
 
 def passing_report(params):
@@ -233,7 +233,8 @@ def test_cli_export_writes_into_dist_after_a_passing_validation(project, capsys,
     assert (
         f"{open_count} hardware dimensions are not measured" in manifest["metadata"]["validation"]
     )
-    assert manifest["metadata"]["parameters"]["case"]["width"] == 48.0
+    assert manifest["metadata"]["parameters"]["case"]["port_socket"] == "com"
+    assert manifest["metadata"]["parameters"]["case"]["shell_wall"] == 3.0
 
 
 def test_cli_preview_writes_into_the_preview_folder(project, capsys):

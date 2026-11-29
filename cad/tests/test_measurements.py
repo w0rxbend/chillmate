@@ -155,7 +155,7 @@ def test_cli_prints_the_parameter_tree_with_readings_applied(tmp_path, capsys):
     tree = json.loads(capsys.readouterr().out)
     assert tree["board"]["pcb_thickness"]["value"] == 1.2
     assert tree["board"]["pcb_thickness"]["evidence"] == "measured"
-    assert set(tree) == {"board", "antenna", "usb_plug", "manufacturing", "case", "back", "stand"}
+    assert set(tree) == {"board", "antenna", "usb_plug", "manufacturing", "case", "base"}
 
 
 def test_cli_lists_unmeasured_dimensions_with_instructions(tmp_path, capsys):

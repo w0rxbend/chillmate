@@ -1,7 +1,7 @@
 """Preview images for the design review: line drawings, two sections and shaded pictures.
 
 The line drawings are true to scale in millimetres. They show the device as it
-stands on a shelf, with the USB cable in the native USB socket.
+stands on a shelf, with the USB cable in the COM socket.
 """
 
 from collections.abc import Sequence
@@ -47,10 +47,10 @@ def write_previews(model: Model, folder: Path) -> list[Path]:
     for name, eye in PICTURES.items():
         shaded_png(closed, folder / f"preview_{name}.png", eye)
         written.append(folder / f"preview_{name}.png")
-    # Back plate off: the hardware in its place, as it looks before the case is closed.
-    without_back = [(model.printed["body"], WHITE), (model.printed["stand"], WHITE)]
-    without_back += [(solid, _HARDWARE_SHADE) for solid in model.references.values()]
-    shaded_png(without_back, folder / "preview_open.png", PICTURES["back"])
+    # Shell off: the hardware on the base, seen from the front and above.
+    shell_off = [(model.printed["base"], WHITE)]
+    shell_off += [(solid, _HARDWARE_SHADE) for solid in model.references.values()]
+    shaded_png(shell_off, folder / "preview_open.png", (0.35, -0.55, 1.0))
     written.append(folder / "preview_open.png")
     return written
 
@@ -93,7 +93,7 @@ class Section:
 
 def _sections(model: Model) -> dict[str, Section]:
     """Middle: the half with the USB cable. Loop: antenna and stowed cable, seen from the front."""
-    on_antenna_axis = Vector(*model.to_device(model.layout.antenna_origin))
+    on_antenna_axis = Vector(*model.layout.antenna_origin)
     return {
         "middle": Section(Vector(0, 0, 0), (1, 0, 0)),
         "loop": Section(on_antenna_axis, (0, 1, 0)),
