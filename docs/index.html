@@ -4,15 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>chillmate</title>
+  <meta name="description" content="A quiet ESP32 hub that hears Xiaomi Mijia BLE sensors and sends each reading to MQTT, HTTP POST, and Prometheus.">
+  <link rel="preload" href="assets/fonts/Onest.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="assets/site.css">
 </head>
 <body>
   <a class="skip" href="#content">Skip to content</a>
   <header class="bar">
     <div class="shell bar-inner">
-      <a class="name" href="index.html">chillmate</a>
+      <a class="name" href="index.html" aria-current="page">chillmate</a>
       <nav aria-label="Pages">
-        <a href="index.html" aria-current="page">Home</a>
+        <a href="software.html">Software</a>
         <a href="use.html">Use</a>
         <a href="deploy.html">Deploy</a>
         <a href="develop.html">Develop</a>
@@ -20,34 +22,95 @@
       </nav>
     </div>
   </header>
-  <main id="content" class="shell" tabindex="-1">
-    <div class="home">
-      <div class="lead">
-        <h1>chillmate</h1>
-        <p class="limit">The case is a design proposal. It is not printed. Hardware dimensions are not measured.</p>
-        <div class="prose">
-          <p>ESP32 hub for Xiaomi Mijia BLE sensors. It listens to thermometers and to a Body Composition Scale S400. Each new reading can go to MQTT, to an HTTP POST, and to Prometheus <code>GET /metrics</code> on port 80. MQTT stays off while <code>MQTT_URI</code> is empty. HTTP POST stays off while <code>POST_URL</code> is empty. The example in <code>firmware/include/config.example.h</code> leaves both empty. The metrics server always starts.</p>
-          <p>The board is a VCC-GND YD-ESP32-23 V1.3 with an ESP32-S3 N16R8 module. No wiring. The hub uses only the radio.</p>
-          <h2>Where to go</h2>
-          <ol>
-            <li>Flash a hub from <code>firmware/README.md</code>. The flash steps are on <a href="use.html">Use</a>.</li>
-            <li>Read sensors on <a href="use.html">Use</a>.</li>
-            <li>Start the API from <a href="deploy.html">Deploy</a>.</li>
-            <li>Build each part from <a href="develop.html">Develop</a>.</li>
-            <li>Open the case preview on <a href="device.html">Device</a>.</li>
-          </ol>
-          <h2>The live API</h2>
-          <p><code>PlatformServer.start</code> sets a port and does not set a host. It does not check a credential. <code>CHILLMATE_LISTEN_PORT</code> defaults to 8080. Design notes say the Uni default bind is <code>127.0.0.1</code>. This page did not see that socket.</p>
-          <p>A scrape is <code>POST /v1/hubs/{hub}:scrape</code> only. <code>HubScrapeLoop</code> is not started. <code>GET /uni/router.yaml</code> is 404. v1 has no login, no chart, no ETag, and no schedule resource.</p>
-          <h2>This site</h2>
-          <p>The pages are hand-written HTML in <code>docs/</code>. One CSS file. An empty <code>.nojekyll</code> so Pages does not run Jekyll. The workflow file uploads <code>docs/</code> on a push to <code>main</code> that changes <code>docs/**</code> or <code>.github/workflows/pages.yml</code>, and on <code>workflow_dispatch</code>. The configure step turns Pages on for Actions. The site is <a href="https://w0rxbend.github.io/chillmate/">https://w0rxbend.github.io/chillmate/</a>.</p>
+
+  <main id="content" tabindex="-1">
+    <section class="shell top center">
+      <h1 class="display">chillmate</h1>
+      <p class="lede">A quiet hub that hears every Mijia sensor in the room.</p>
+      <div class="actions">
+        <a class="button" href="software.html">Set it up</a>
+        <a class="text-link" href="device.html">See the device</a>
+      </div>
+      <div class="stage">
+        <img class="reveal" src="assets/renders/preview_front.png" width="488" height="298" alt="CAD render of the chillmate hub: a flat white square puck with rounded corners.">
+        <p class="note">CAD render. The case is a design proposal and is not printed yet.</p>
+      </div>
+    </section>
+
+    <section class="shell section">
+      <h2 class="title">It listens. Your sensors keep their batteries.</h2>
+      <p class="lead">The hub scans the Bluetooth adverts that Xiaomi sensors already send. Nothing to pair with the hub, no wiring, no app on your phone. Each new reading goes out the moment it lands.</p>
+      <div class="facts">
+        <div>
+          <h3>Thermometers</h3>
+          <p>Stock LYWSD03MMC and unencrypted LYWSDCGQ. Temperature, humidity, and battery.</p>
+        </div>
+        <div>
+          <h3>Body Composition Scale S400</h3>
+          <p>Weight after each weigh-in. The last value stays until the next one.</p>
+        </div>
+        <div>
+          <h3>Encrypted frames</h3>
+          <p>Give a sensor its bindkey from Mi Home and the hub decrypts its readings. New devices nearby are listed on serial.</p>
         </div>
       </div>
-      <figure class="hero">
-        <img src="assets/renders/preview_front.png" width="488" height="298" alt="CAD preview of the front of the case. The case is not printed.">
-        <figcaption>Front view. CAD preview, not a photograph. Nominal size is on the device page.</figcaption>
-      </figure>
-    </div>
+    </section>
+
+    <section class="shell section">
+      <div class="dark">
+        <h2 class="title">One reading, three ways out.</h2>
+        <pre class="reading"><code>{"name":"living-room","mac":"A4:C1:38:02:83:F4",
+ "temperature":23.4,"humidity":46.7,"battery":87,
+ "weight":null,"rssi":-70}</code></pre>
+        <p class="note">Example document from the firmware README. A missing value is null.</p>
+        <div class="outputs">
+          <div>
+            <h3>MQTT</h3>
+            <p>Topic <code>mijia/&lt;name&gt;</code>, retained, so a late subscriber still gets the last reading. Off while <code>MQTT_URI</code> is empty.</p>
+          </div>
+          <div>
+            <h3>HTTP POST</h3>
+            <p>The same JSON to any endpoint you choose. Off while <code>POST_URL</code> is empty.</p>
+          </div>
+          <div>
+            <h3>Prometheus</h3>
+            <p><code>GET /metrics</code> on port 80, six gauges per sensor. Always on.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="shell section split">
+      <div class="tile">
+        <img src="assets/renders/preview_open.png" width="487" height="528" alt="CAD render of the open case: the ESP32 board, its antenna, and the cable on the base plate.">
+      </div>
+      <div>
+        <h2 class="title">Small on the shelf.</h2>
+        <p class="lead">One flat puck around an ESP32-S3 board and its antenna. Only the radio is used, so there is nothing to wire.</p>
+        <dl class="spec">
+          <div><dt>Footprint</dt><dd class="big">80.5 mm</dd></div>
+          <div><dt>Height</dt><dd class="big">19.16 mm</dd></div>
+          <div><dt>Board</dt><dd>ESP32-S3 N16R8</dd></div>
+          <div><dt>Power and data</dt><dd>One USB-C port</dd></div>
+        </dl>
+        <p class="note">Nominal sizes from datasheets, not caliper readings.</p>
+      </div>
+    </section>
+
+    <section class="shell section center">
+      <h2 class="title">From the hub to a screen you can read.</h2>
+      <p class="lead">A small platform stores every reading in Timescale. Read it in the browser panel or in a terminal dashboard.</p>
+      <div class="actions">
+        <a class="button" href="software.html">Read the software guide</a>
+      </div>
+    </section>
   </main>
+
+  <footer class="foot">
+    <div class="shell">
+      <span>chillmate. Open source on GitHub.</span>
+      <a href="https://github.com/w0rxbend/chillmate">github.com/w0rxbend/chillmate</a>
+    </div>
+  </footer>
 </body>
 </html>

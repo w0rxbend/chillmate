@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Software</title>
+  <meta name="description" content="What each part of the chillmate software does, and how to set it up from flashing the hub to reading a dashboard.">
+  <link rel="preload" href="assets/fonts/Onest.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="bar">
+    <div class="shell bar-inner">
+      <a class="name" href="index.html">chillmate</a>
+      <nav aria-label="Pages">
+        <a href="software.html" aria-current="page">Software</a>
+        <a href="use.html">Use</a>
+        <a href="deploy.html">Deploy</a>
+        <a href="develop.html">Develop</a>
+        <a href="device.html">Device</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="content" tabindex="-1">
+    <section class="shell top">
+      <h1 class="display">Software</h1>
+      <p class="lede">Firmware on the hub. A small platform on your own machine. Two ways to read what it stored.</p>
+      <div class="actions">
+        <a class="button" href="#guide">Start the guide</a>
+        <a class="text-link" href="#parts">What each part does</a>
+      </div>
+    </section>
+
+    <section class="shell section" aria-labelledby="flow-title">
+      <div class="flow-box">
+        <h2 id="flow-title">How a reading travels</h2>
+        <ol class="flow" role="list">
+          <li><strong>Mijia sensors</strong><span>Send Bluetooth adverts</span></li>
+          <li><strong>Hub firmware</strong><span>Decodes them and serves <code>/metrics</code></span></li>
+          <li><strong>Platform API</strong><span>Scrapes the hub on request</span></li>
+          <li><strong>Timescale</strong><span>Keeps every sample</span></li>
+          <li class="end"><strong>Your screen</strong><span>Browser panel or terminal</span></li>
+        </ol>
+        <p>The hub also sends each reading to MQTT and HTTP POST on its own. The platform is optional.</p>
+      </div>
+    </section>
+
+    <section class="shell section" id="parts" aria-labelledby="parts-title">
+      <h2 class="title" id="parts-title">Four parts. Use only what you need.</h2>
+      <div class="parts">
+        <div>
+          <h3>Hub firmware</h3>
+          <p>C++ on the ESP32-S3, built with PlatformIO. Listens for Mijia adverts, decrypts them with each bindkey, and publishes to MQTT, HTTP POST, and Prometheus.</p>
+          <p class="where"><code>firmware/</code></p>
+        </div>
+        <div>
+          <h3>Platform API</h3>
+          <p>Scala 3 HTTP service. Register a hub by its metrics URL, then ask it to scrape. Readings land in Timescale and come back through a paged <code>/v1</code> API.</p>
+          <p class="where"><code>platform/api</code></p>
+        </div>
+        <div>
+          <h3>Readings panel</h3>
+          <p>A browser page in Scala.js. Pick a hub, then a sensor, and read its latest gauges and a table of samples over 1 hour, 24 hours, or 7 days.</p>
+          <p class="where"><code>platform/web</code></p>
+        </div>
+        <div>
+          <h3>Terminal dashboards</h3>
+          <p>The same hubs and gauges in a terminal, on two toolkits that share one core. Press r to reload and q to quit.</p>
+          <p class="where"><code>platform/dash</code>, <code>dashUni</code>, <code>dashGlyphora</code></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="shell section" id="guide" aria-labelledby="guide-title">
+      <h2 class="title" id="guide-title">Set it up</h2>
+      <p class="lead">Steps 1 to 3 give you a working hub. Steps 4 to 7 add history and screens. Run steps 4 to 7 from <code>platform/</code>.</p>
+      <ol class="steps" role="list">
+        <li>
+          <div>
+            <h3>Flash the hub</h3>
+            <p>Copy the example config and set your Wi-Fi. Leave <code>MQTT_URI</code> or <code>POST_URL</code> empty to turn that output off. Plug in the USB-C port marked COM.</p>
+            <pre><code>cd firmware
+cp include/config.example.h include/config.h
+pio run -t upload &amp;&amp; pio device monitor</code></pre>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Add your sensors</h3>
+            <p>The serial log lists each nearby device as <code>not in SENSORS</code>, with its MAC. Copy it into <code>SENSORS</code> in <code>config.h</code> with the bindkey from Mi Home, or <code>""</code> for a sensor that does not encrypt. Upload again.</p>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Open the metrics</h3>
+            <p>The <code>Wi-Fi up</code> log line prints the hub's address. Open it in a browser or point Prometheus at it. Watch <code>mijia_reading_age_seconds</code> to catch a dead sensor.</p>
+            <pre><code>curl http://&lt;hub-address&gt;/metrics</code></pre>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Start the database</h3>
+            <p>Timescale runs in Docker on 127.0.0.1:5432. The API does not create tables, so apply the schema once.</p>
+            <pre><code>docker compose up -d
+docker compose exec -T timescale \
+  psql -U chillmate -d chillmate &lt; sql/schema.sql</code></pre>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Start the API</h3>
+            <p>The database password is required. The API listens on port 8080 unless you set <code>CHILLMATE_LISTEN_PORT</code>. Other settings are on <a href="deploy.html">Deploy</a>.</p>
+            <pre><code>CHILLMATE_DB_PASSWORD=chillmate ./mill -j 1 api.run</code></pre>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Register the hub, then scrape</h3>
+            <p>A hub id is lower case, 4 to 63 characters. Each scrape stores one sample per gauge. There is no timer yet, so call scrape whenever you want a new sample.</p>
+            <pre><code>curl -X POST 'http://127.0.0.1:8080/v1/hubs?hub_id=living-room' \
+  -H 'Content-Type: application/json' \
+  -d '{"metrics_url":"http://&lt;hub-address&gt;/metrics"}'
+
+curl -X POST http://127.0.0.1:8080/v1/hubs/living-room:scrape</code></pre>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Open a screen</h3>
+            <p>The terminal dashboards read <code>http://127.0.0.1:8080</code> by default. Pass another address as the only argument. Serve the browser panel from the same origin as the API, because the API sends no CORS headers.</p>
+            <pre><code>./mill -j 1 dashUni.run
+./mill -j 1 dashGlyphora.run
+./mill -j 1 web.fastLinkJS</code></pre>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section class="shell section" aria-labelledby="limits-title">
+      <div class="limits">
+        <h2 class="title" id="limits-title">Keep it on your home network</h2>
+        <ul>
+          <li>The hub's <code>/metrics</code> and the API have no login.</li>
+          <li>The API is meant to listen on loopback only. A wider bind opens every method, delete included.</li>
+          <li>MQTT readings are not queued while the broker is down. <code>/metrics</code> still has the latest values.</li>
+          <li>An <code>https://</code> POST URL does not check the server certificate.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <div class="shell">
+      <span>chillmate. Open source on GitHub.</span>
+      <a href="https://github.com/w0rxbend/chillmate">github.com/w0rxbend/chillmate</a>
+    </div>
+  </footer>
+</body>
+</html>

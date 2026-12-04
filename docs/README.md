@@ -6,7 +6,8 @@ The HTML files are what GitHub Pages serves. Markdown under `users/` and `develo
 
 | Path | What it is |
 | --- | --- |
-| [`index.html`](index.html) | Home |
+| [`index.html`](index.html) | Home: what the hub does |
+| [`software.html`](software.html) | Software overview and the setup guide |
 | [`use.html`](use.html) | How to flash and how to read sensors |
 | [`deploy.html`](deploy.html) | How to start the API |
 | [`develop.html`](develop.html) | How to build each part |
