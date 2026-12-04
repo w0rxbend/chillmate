@@ -2,7 +2,9 @@
 
 Parametric CAD model of the case for the hub: one ESP32-S3 board and its
 2.4 GHz wire antenna, powered by one USB-C cable. The board is described in the
-[repo overview](../README.md#hardware).
+[repo overview](../README.md#hardware). In this folder, board means that PCB.
+The Mill module [`platform/board`](../platform/board/README.md) is a terminal
+screen, not this solid.
 
 The model is Python code built on build123d. It holds two printed parts
 (shell, base), three reference solids of the hardware (board, antenna,
@@ -62,8 +64,9 @@ with status 1.
 | `export [--output DIR]` | Runs `validate` first. Then writes STEP, STL and `manifest.json` to `dist/` |
 | `preview [--output DIR]` | Writes eight SVG drawings and three PNG pictures to `artifacts/previews/` |
 
-`export` writes nothing when a check fails. `dist/` and `artifacts/` are
-ignored by git.
+`export` writes nothing when a check fails. The files in [`dist/`](dist/README.md)
+and `artifacts/previews/` are tracked. Other files under `artifacts/` stay
+ignored.
 
 Changing a parameter regenerates everything: edit `refs/measurements.yaml` (a
 hardware reading) or a default in `src/chillmate_case/parameters.py` (a design

@@ -76,6 +76,8 @@ The port constant is `kMetricsPort` in `firmware/src/main.cpp`. The value is `80
 
 ## Read the two TUIs
 
+The shared screen is the Mill module `platform/board`. The name means that instrument panel. It is not the ESP32. The folder note is `platform/board/README.md`.
+
 Both screens read the platform with `GET` under `/v1` only. `PlatformRead` sends `Request.get` and no other method. The calls are `GET /v1/hubs?page_size=100` and `GET /v1/{name}/sensors?page_size=100`. A list past that page is not fetched. The screen then says `more pages were not loaded`.
 
 From `platform/`, the Mill objects are `uniCli` and `glyphora` in `platform/build.mill`. These launch lines were not run:
@@ -89,7 +91,7 @@ Empty args use `http://127.0.0.1:8080`. That string is `OriginChoice.DefaultOrig
 
 `q` quits. `r` reloads. On the uni screen, `Q` and `R` do the same. The uni key line is `q quit    r reload`. The glyphora status bar uses the same two bindings. Reload on glyphora runs off the render thread.
 
-The board title is `chillmate`. A hub line is the hub name and its metrics URL. A sensor line is the display name and the MAC. Gauge labels are `temperature C`, `humidity %`, `battery %`, `weight kg`, `rssi dBm`, and `age s`.
+The screen title is `chillmate`. A hub line is the hub name and its metrics URL. A sensor line is the display name and the MAC. Gauge labels are `temperature C`, `humidity %`, `battery %`, `weight kg`, `rssi dBm`, and `age s`.
 
 Other lines from `BoardFrame`: `reading hubs`, `no hubs stored`, `no sensors stored`, and `no gauges stored`. If the platform cannot be reached, the text is `The platform could not be reached.`
 

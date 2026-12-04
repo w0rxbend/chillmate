@@ -40,7 +40,7 @@
           <p><code>PlatformServer.start</code> sets a port and does not set a host. It does not check a credential. <code>CHILLMATE_LISTEN_PORT</code> defaults to 8080. Design notes say the Uni default bind is <code>127.0.0.1</code>. This page did not see that socket.</p>
           <p>A scrape is <code>POST /v1/hubs/{hub}:scrape</code> only. <code>HubScrapeLoop</code> is not started. <code>GET /uni/router.yaml</code> is 404. v1 has no login, no chart, no ETag, and no schedule resource.</p>
           <h2>This site</h2>
-          <p>The pages are hand-written HTML in <code>docs/</code>. One CSS file. An empty <code>.nojekyll</code> so Pages does not run Jekyll. The workflow file uploads <code>docs/</code> on a push to <code>main</code> that changes <code>docs/**</code> or <code>.github/workflows/pages.yml</code>, and on <code>workflow_dispatch</code>. It does not check that Pages is set to GitHub Actions. The site is not live.</p>
+          <p>The pages are hand-written HTML in <code>docs/</code>. One CSS file. An empty <code>.nojekyll</code> so Pages does not run Jekyll. The workflow file uploads <code>docs/</code> on a push to <code>main</code> that changes <code>docs/**</code> or <code>.github/workflows/pages.yml</code>, and on <code>workflow_dispatch</code>. The configure step turns Pages on for Actions. The site is <a href="https://w0rxbend.github.io/chillmate/">https://w0rxbend.github.io/chillmate/</a>.</p>
         </div>
       </div>
       <figure class="hero">

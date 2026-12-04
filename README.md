@@ -22,9 +22,9 @@ measured.
 | --- | --- | --- |
 | [`firmware/`](firmware/README.md) | PlatformIO project for the hub | working |
 | [`cad/`](cad/README.md) | Flat puck case for the board and its antenna | design proposal, not printed |
-| [`platform/`](platform/) | HTTP API, Timescale schema, Readings page, and Mill modules `api`, `web`, `board`, `uniCli`, and `glyphora`. `web` extends `ScalaJSModule` | source is in the tree; `HubScrapeLoop` is not started |
-| [`docs/`](docs/) | User notes, developer notes, and the static HTML | in the tree |
-| Microsite pages | [`use`](docs/use.html), [`deploy`](docs/deploy.html), [`develop`](docs/develop.html), [`device`](docs/device.html) | not live |
+| [`platform/`](platform/README.md) | Readings store and the screens that call it. Mill module `board` is the shared terminal screen, not the ESP32. | source is in the tree; `HubScrapeLoop` is not started |
+| [`docs/`](docs/README.md) | User notes, developer notes, and the static HTML | live at <https://w0rxbend.github.io/chillmate/> |
+| Microsite pages | [`use`](docs/use.html), [`deploy`](docs/deploy.html), [`develop`](docs/develop.html), [`device`](docs/device.html) | same site |
 
 `PlatformServer.start` sets a port and does not set a host. It does not check a
 credential. `CHILLMATE_LISTEN_PORT` defaults to 8080. Design notes say the Uni
@@ -32,8 +32,9 @@ default bind is `127.0.0.1`. A scrape is `POST /v1/hubs/{hub}:scrape` only.
 `GET /uni/router.yaml` is 404.
 
 The workflow file uploads `docs/` on a push to `main` that changes `docs/**`
-or `.github/workflows/pages.yml`, and on `workflow_dispatch`. It does not check
-that Pages is set to GitHub Actions. The site is not live.
+or `.github/workflows/pages.yml`, and on `workflow_dispatch`. The configure
+step turns Pages on for Actions. The site is
+<https://w0rxbend.github.io/chillmate/>.
 
 ## Hardware
 

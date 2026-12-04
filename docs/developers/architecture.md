@@ -10,7 +10,7 @@ This page was read from the source. The server, Docker, a flash, Mill, and `chil
 
 ## CAD
 
-`cad/` is the case model: a shell, a base, and reference solids for the board, the antenna, and the USB-C plug. The case is a design proposal. It is not printed. Hardware dimensions are not measured. Size notes and commands stay in `cad/README.md`.
+`cad/` is the case model: a shell, a base, and reference solids for the ESP32 PCB, the antenna, and the USB-C plug. In that folder, board means the PCB. The case is a design proposal. It is not printed. Hardware dimensions are not measured. Size notes and commands stay in `cad/README.md`.
 
 ## Platform API
 
@@ -70,12 +70,16 @@ These types are in `platform/api` and are not bound by `ApiDesign` or `PlatformS
 
 ## board
 
-`platform/board` reads `GET /v1`. `PlatformRead.load` takes an origin, then reads hubs and each hub's sensors. `OriginChoice.DefaultOrigin` is the string `http://127.0.0.1:8080`. That string is the client default. It is not a socket this pass saw. The client uses `noRetry`.
+`platform/board` is the Mill module `board`. The name means the instrument panel: one screen of hubs, sensors, and the latest gauges. It is not the ESP32 PCB, and it is not the case. Those are `firmware/` and `cad/`.
+
+`uniCli` and `glyphora` both draw that screen. The HTTP read and the text layout live here so neither terminal toolkit depends on the other, and neither depends on the API module. There is no `main`.
+
+`PlatformRead.load` calls `GET /v1/hubs` and then `GET /v1/{hub}/sensors`. The page size is 100. A further page is not fetched. The screen says `more pages were not loaded`. The client does not retry. Connect timeout is 5 seconds. Read timeout is 10 seconds. The default origin is `http://127.0.0.1:8080`. The folder note is [`platform/board/README.md`](../../platform/board/README.md).
 
 ## uniCli
 
-`platform/uniCli` depends on `board`. `UniDash` is a Uni launcher. It loads the board through `PlatformRead`. This page does not say what the process prints. The command was not run.
+`platform/uniCli` depends on `board`. `UniDash` is a Uni launcher. It loads the board through `PlatformRead`. From `platform/`, run `./mill -j 1 uniCli.run -- http://127.0.0.1:8080`. An empty argument list uses that origin. `q` quits. `r` reloads. The client calls `GET /v1` only. The folder note is [`platform/uniCli/README.md`](../../platform/uniCli/README.md).
 
 ## glyphora
 
-`platform/glyphora` depends on `board`. `GlyphDash` is a full-screen board. The dependency is `com.worxbend::tui-dsl:0.20.0`. `q` quits. `r` reloads off the render thread. It loads through `PlatformRead`. This page does not say what the process prints. The command was not run.
+`platform/glyphora` depends on `board`. `GlyphDash` is a full-screen board. The dependency is `com.worxbend::tui-dsl:0.20.0`. From `platform/`, run `./mill -j 1 glyphora.run -- http://127.0.0.1:8080`. An empty argument list uses that origin. `q` quits. `r` reloads off the render thread. The client calls `GET /v1` only. The folder note is [`platform/glyphora/README.md`](../../platform/glyphora/README.md).

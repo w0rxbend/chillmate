@@ -34,6 +34,7 @@ object web extends ScalaJSModule:
     def utestVersion = "0.8.9"
     def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")
 
+// Shared dashboard library for uniCli and glyphora. Not the ESP32 PCB. See board/README.md.
 object board extends ScalaModule:
   def scalaVersion = "3.9.0"
   def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")

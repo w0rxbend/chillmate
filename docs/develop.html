@@ -32,7 +32,7 @@
       <p><code>firmware/</code> is the PlatformIO hub. It takes BLE advertisements for configured MAC addresses and decodes them. Each new reading can go to MQTT, to an HTTP POST, and to <code>GET /metrics</code>. MQTT stays off while <code>MQTT_URI</code> is empty. HTTP POST stays off while <code>POST_URL</code> is empty. File roles stay in the table in <code>firmware/README.md</code>.</p>
 
       <h3>CAD</h3>
-      <p><code>cad/</code> is the case model: a shell, a base, and reference solids for the board, the antenna, and the USB-C plug. The case is a design proposal. It is not printed. Hardware dimensions are not measured. Size notes and commands stay in <code>cad/README.md</code>. The nominal size is on the <a href="device.html">device page</a>.</p>
+      <p><code>cad/</code> is the case model: a shell, a base, and reference solids for the ESP32 PCB, the antenna, and the USB-C plug. In that folder, board means the PCB. The case is a design proposal. It is not printed. Hardware dimensions are not measured. Size notes and commands stay in <code>cad/README.md</code>. The nominal size is on the <a href="device.html">device page</a>.</p>
 
       <h3>Platform API</h3>
       <p><code>platform/api</code> is the Mill module <code>api</code>. <code>chillmate.platform.Main</code> is the entry. <code>ApiDesign.design</code> binds <code>PlatformServer</code> and calls <code>start</code> on start. It binds <code>ReadingStore</code> to <code>TimescaleReadingStore</code>. It does not bind <code>UniRouterSurface</code>, <code>UniDispatch</code>, or <code>HubScrapeLoop</code>.</p>
@@ -81,13 +81,15 @@
       <p><code>platform/web</code> is the Mill module <code>web</code>, package <code>chillmate.platform.panel</code>. The page title is Readings. It needs JavaScript. It only GETs hubs, one hub's sensors, one sensor, and that sensor's samples. There is no login and no chart. The API matcher does not serve this HTML. <code>PlatformServer</code> sets no CORS header. <code>platform/docs/design/api.md</code> says a browser page on another origin cannot call this API.</p>
 
       <h3>board</h3>
-      <p><code>platform/board</code> reads <code>GET /v1</code>. <code>PlatformRead.load</code> takes an origin, then reads hubs and each hub's sensors. <code>OriginChoice.DefaultOrigin</code> is the string <code>http://127.0.0.1:8080</code>. That string is the client default. It is not a socket this pass saw. The client uses <code>noRetry</code>.</p>
+      <p><code>platform/board</code> is the Mill module <code>board</code>. The name means the instrument panel: one screen of hubs, sensors, and the latest gauges. It is not the ESP32 PCB, and it is not the case. Those are <code>firmware/</code> and <code>cad/</code>.</p>
+      <p><code>uniCli</code> and <code>glyphora</code> both draw that screen. The HTTP read and the text layout live here so neither terminal toolkit depends on the other, and neither depends on the API module. There is no <code>main</code>.</p>
+      <p><code>PlatformRead.load</code> calls <code>GET /v1/hubs</code> and then <code>GET /v1/{hub}/sensors</code>. The page size is 100. A further page is not fetched. The screen says <code>more pages were not loaded</code>. The client does not retry. Connect timeout is 5 seconds. Read timeout is 10 seconds. The default origin is <code>http://127.0.0.1:8080</code>. The folder note is <code>platform/board/README.md</code>.</p>
 
       <h3>uniCli</h3>
-      <p><code>platform/uniCli</code> depends on <code>board</code>. <code>UniDash</code> is a Uni launcher. It loads the board through <code>PlatformRead</code>. This page does not say what the process prints. The command was not run.</p>
+      <p><code>platform/uniCli</code> depends on <code>board</code>. <code>UniDash</code> is a Uni launcher. It loads the board through <code>PlatformRead</code>. From <code>platform/</code>, run <code>./mill -j 1 uniCli.run -- http://127.0.0.1:8080</code>. An empty argument list uses that origin. <code>q</code> quits. <code>r</code> reloads. The client calls <code>GET /v1</code> only. The folder note is <code>platform/uniCli/README.md</code>.</p>
 
       <h3>glyphora</h3>
-      <p><code>platform/glyphora</code> depends on <code>board</code>. <code>GlyphDash</code> is a full-screen board. The dependency is <code>com.worxbend::tui-dsl:0.20.0</code>. <code>q</code> quits. <code>r</code> reloads off the render thread. It loads through <code>PlatformRead</code>. This page does not say what the process prints. The command was not run.</p>
+      <p><code>platform/glyphora</code> depends on <code>board</code>. <code>GlyphDash</code> is a full-screen board. The dependency is <code>com.worxbend::tui-dsl:0.20.0</code>. From <code>platform/</code>, run <code>./mill -j 1 glyphora.run -- http://127.0.0.1:8080</code>. An empty argument list uses that origin. <code>q</code> quits. <code>r</code> reloads off the render thread. The client calls <code>GET /v1</code> only. The folder note is <code>platform/glyphora/README.md</code>.</p>
 
       <h2>Build</h2>
 
