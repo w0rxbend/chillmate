@@ -134,3 +134,8 @@ The decoder is checked against frames from the
 - `/metrics` has no authentication. Keep the hub on a trusted network.
 - An `https://` `POST_URL` works, but the server certificate is not verified.
 - A bad `SENSORS` line stops the hub at boot and repeats the reason on serial.
+
+## See also
+
+The repo map is the [root README](../README.md). How to build each part is
+[docs/develop.html](../docs/develop.html).

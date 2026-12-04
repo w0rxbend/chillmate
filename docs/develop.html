@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Develop</title>
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="bar">
+    <div class="shell bar-inner">
+      <a class="name" href="index.html">chillmate</a>
+      <nav aria-label="Pages">
+        <a href="index.html">Home</a>
+        <a href="use.html">Use</a>
+        <a href="deploy.html">Deploy</a>
+        <a href="develop.html" aria-current="page">Develop</a>
+        <a href="device.html">Device</a>
+      </nav>
+    </div>
+  </header>
+  <main id="content" class="shell" tabindex="-1">
+    <h1>Develop</h1>
+    <p class="limit">The case is a design proposal. It is not printed. Hardware dimensions are not measured.</p>
+    <div class="prose">
+      <p>Run one command at a time. This survey did not run them. It did not start the server, Docker, a flash, Mill, or <code>chillmate-case validate</code>. <code>PlatformServer.start</code> sets a port only. <code>127.0.0.1</code> in the design notes is not a socket this pass saw.</p>
+
+      <h2>Architecture</h2>
+
+      <h3>Firmware</h3>
+      <p><code>firmware/</code> is the PlatformIO hub. It takes BLE advertisements for configured MAC addresses and decodes them. Each new reading can go to MQTT, to an HTTP POST, and to <code>GET /metrics</code>. MQTT stays off while <code>MQTT_URI</code> is empty. HTTP POST stays off while <code>POST_URL</code> is empty. File roles stay in the table in <code>firmware/README.md</code>.</p>
+
+      <h3>CAD</h3>
+      <p><code>cad/</code> is the case model: a shell, a base, and reference solids for the board, the antenna, and the USB-C plug. The case is a design proposal. It is not printed. Hardware dimensions are not measured. Size notes and commands stay in <code>cad/README.md</code>. The nominal size is on the <a href="device.html">device page</a>.</p>
+
+      <h3>Platform API</h3>
+      <p><code>platform/api</code> is the Mill module <code>api</code>. <code>chillmate.platform.Main</code> is the entry. <code>ApiDesign.design</code> binds <code>PlatformServer</code> and calls <code>start</code> on start. It binds <code>ReadingStore</code> to <code>TimescaleReadingStore</code>. It does not bind <code>UniRouterSurface</code>, <code>UniDispatch</code>, or <code>HubScrapeLoop</code>.</p>
+      <p><code>PlatformServer.start</code> calls <code>Http.server.withPort</code> and does not call <code>withHost</code>. It does not check a credential. <code>Main</code> passes <code>CHILLMATE_LISTEN_PORT</code>, default <code>8080</code>, only as that port. <code>platform/docs/design/backend.md</code> and <code>platform/docs/PLAN.md</code> say the documented Uni default bind is <code>127.0.0.1</code> while <code>withHost</code> stays unset. <code>platform/docs/design/api.md</code> under Access does not name that address. It says this service binds to a loopback interface, and that bind is the access boundary. This pass did not start the process. A non-loopback listen removes that boundary.</p>
+      <p>The API contract is <code>platform/docs/design/openapi.yaml</code>. This page does not copy it.</p>
+
+      <h4>Live matcher</h4>
+      <p><code>matchPath</code> in <code>PlatformServer.scala</code> is the live matcher.</p>
+      <ul>
+        <li><code>/v1/hubs</code> allows <code>GET, POST</code>.</li>
+        <li><code>/v1/hubs/{hub}</code> allows <code>GET, PATCH, DELETE</code>.</li>
+        <li><code>/v1/hubs/{hub}:scrape</code> allows <code>POST</code>.</li>
+        <li>Sensors, one sensor, samples, one sample, scrapes, and one scrape allow <code>GET</code>.</li>
+      </ul>
+      <p>Any other path is not found. <code>GET /uni/router.yaml</code> is in that set. <code>UniHttpTest</code> expects status <code>404</code> and <code>application/problem+json</code>.</p>
+      <p><code>stamp</code> sets <code>Cache-Control</code> and <code>X-Request-Id</code>. It sets no ETag header. Heading Not in v1 in <code>platform/docs/design/api.md</code> says no OAuth and no API key, and no rate limit and no 429. The same heading says no schedule resource and no ETag.</p>
+
+      <h4>POST :scrape</h4>
+      <p>A scrape is <code>POST /v1/hubs/{hub}:scrape</code> only. <code>scrapeHub</code> loads the hub and calls <code>ScrapeService.scrape</code>. There is no second scrape path.</p>
+      <p><code>ScrapeService</code> builds <code>HubFetchGate.production</code> and <code>LatestExposition.open</code>. These Uni control types run on that call:</p>
+      <ul>
+        <li><code>RateLimiter</code> on the per-hub gate. A refused permit is <code>ScrapeAttempt.Shed</code> and does not fetch.</li>
+        <li><code>CircuitBreaker</code> around the attempt. An open breaker is <code>ScrapeAttempt.Open</code>.</li>
+        <li><code>Retry</code> from <code>RetriableHubError.policy</code>, inside the breaker.</li>
+        <li><code>Cache</code> for the per-hub gate, and <code>Cache</code> again for the last successful exposition text.</li>
+        <li><code>Control.withResource</code> when <code>MetricsRead</code> reads a stream body, and again when <code>TimescaleReadingStore</code> opens the JDBC connection.</li>
+        <li><code>Fiber.onCancel</code> on that connection, so cancel closes it.</li>
+      </ul>
+      <p><code>MetricsRead.sync</code> uses <code>noRetry</code>. The gate <code>Retry</code> is the HTTP retry on this path.</p>
+      <p><code>HubScrapeLoop</code> does not run here. <code>Main</code> and <code>ApiDesign</code> do not start it. Tests in <code>HubControlsTest</code> are the only constructors. The class comment treats the period as a chosen default until a schedule resource exists. That resource does not exist.</p>
+
+      <h4>On disk, not mounted</h4>
+      <p>These types are in <code>platform/api</code> and are not bound by <code>ApiDesign</code> or <code>PlatformServer.start</code>:</p>
+      <ul>
+        <li><code>UniRouterSurface</code> defines <code>GET /uni/router.yaml</code> and <code>GET /uni/scrape-passes</code>. The live matcher does not mount them. The route test expects <code>404</code> for <code>GET /uni/router.yaml</code>.</li>
+        <li><code>UniDispatch</code> would serve that router and an RPC router on <code>LoopProgress</code>. It is not bound.</li>
+        <li><code>LoopProgress</code> and <code>LoopProgressReader</code> exist for that RPC read. They are not bound.</li>
+        <li><code>ScrapePassSocket</code> is a WebSocket of the same pass count. <code>PlatformServer</code> does not register it.</li>
+        <li><code>HubScrapeLoop</code> uses <code>BackgroundTask</code> and <code>Fiber.parMap</code>. It is not started. <code>Fiber.onCancel</code> in the store is a different use, and that one does run on <code>:scrape</code>.</li>
+      </ul>
+
+      <h3>Store</h3>
+      <p><code>platform/sql/schema.sql</code> is the schema. The tables are <code>hub</code>, <code>sensor</code>, <code>scrape</code>, <code>sample</code>, <code>idempotency_key</code>, and <code>page_cursor</code>. <code>scrape</code> and <code>sample</code> are hypertables. <code>platform/compose.yaml</code> does not mount that file. This pass did not start the container and did not apply the schema.</p>
+
+      <h3>Web</h3>
+      <p><code>platform/web</code> is the Mill module <code>web</code>, package <code>chillmate.platform.panel</code>. The page title is Readings. It needs JavaScript. It only GETs hubs, one hub's sensors, one sensor, and that sensor's samples. There is no login and no chart. The API matcher does not serve this HTML. <code>PlatformServer</code> sets no CORS header. <code>platform/docs/design/api.md</code> says a browser page on another origin cannot call this API.</p>
+
+      <h3>board</h3>
+      <p><code>platform/board</code> reads <code>GET /v1</code>. <code>PlatformRead.load</code> takes an origin, then reads hubs and each hub's sensors. <code>OriginChoice.DefaultOrigin</code> is the string <code>http://127.0.0.1:8080</code>. That string is the client default. It is not a socket this pass saw. The client uses <code>noRetry</code>.</p>
+
+      <h3>uniCli</h3>
+      <p><code>platform/uniCli</code> depends on <code>board</code>. <code>UniDash</code> is a Uni launcher. It loads the board through <code>PlatformRead</code>. This page does not say what the process prints. The command was not run.</p>
+
+      <h3>glyphora</h3>
+      <p><code>platform/glyphora</code> depends on <code>board</code>. <code>GlyphDash</code> is a full-screen board. The dependency is <code>com.worxbend::tui-dsl:0.20.0</code>. <code>q</code> quits. <code>r</code> reloads off the render thread. It loads through <code>PlatformRead</code>. This page does not say what the process prints. The command was not run.</p>
+
+      <h2>Build</h2>
+
+      <h3>Firmware</h3>
+      <p>From <code>firmware/</code>. The lines are the command table in <code>firmware/README.md</code>.</p>
+      <pre><code>pio test -e native
+pio run
+pio run -t upload
+pio device monitor</code></pre>
+      <p><code>pio test -e native</code> is the host tests. <code>pio run</code> builds. <code>pio run -t upload</code> flashes. <code>pio device monitor</code> is the serial log at 115200 baud. These were not run.</p>
+
+      <h3>CAD</h3>
+      <p>From <code>cad/</code>, one at a time. <code>cad/README.md</code> says this PC resets under parallel load.</p>
+      <pre><code>uv run --frozen chillmate-case preview
+uv run --frozen chillmate-case validate
+uv run --frozen chillmate-case parameters
+uv run --frozen chillmate-case unmeasured
+uv run --frozen chillmate-case export</code></pre>
+      <p><code>export</code> runs validation first. It writes <code>artifacts/reports/validation.json</code> even when a check fails. It writes no STEP file, no STL file, and no manifest in that case.</p>
+      <p>Development checks from the same README, still one at a time:</p>
+      <pre><code>uv run --frozen ruff check .
+uv run --frozen ruff format --check .
+uv run --frozen mypy
+uv run --frozen pytest
+uv run --frozen chillmate-case validate</code></pre>
+      <p>These were not run. <code>validate</code> was not re-run.</p>
+
+      <h3>Platform</h3>
+      <p>From <code>platform/</code>. One module at a time. <code>./mill -j 1</code> keeps that run serial. These were not run.</p>
+      <pre><code>./mill -j 1 api.test
+./mill -j 1 web.test
+./mill -j 1 board.test
+./mill -j 1 uniCli.test
+./mill -j 1 glyphora.test</code></pre>
+      <p><code>platform/docs/PLAN.md</code> prints <code>./mill api.test</code> and <code>./mill --no-daemon api.test</code> without <code>-j 1</code>. It also names <code>./mill web.fastLinkJS</code>. It does not print a server run command. Do not invent <code>./mill api.run</code>.</p>
+      <p><code>./mill uniCli.run</code> and <code>./mill glyphora.run</code> match those object names. They were not run. This page does not say what they print.</p>
+      <p><code>platform/mill</code> is script version <code>1.4.1</code>. <code>platform/build.mill</code> sets mill-version <code>1.4.1</code> and mill-jvm-version <code>zulu:25</code>. Scala is <code>3.9.0</code> on <code>api</code>, <code>web</code>, <code>board</code>, <code>uniCli</code>, and <code>glyphora</code>. <code>api</code> depends on <code>org.wvlet.uni::uni:2026.4.3</code> and <code>org.postgresql:postgresql:42.7.15</code>.</p>
+      <p><code>platform/web/main.js</code> imports <code>../out/web/fastLinkJS.dest/main.js</code>. <code>platform/web/vite.config.js</code> is only <code>base: "./"</code>. This page does not name an npm version or a Vite port.</p>
+
+      <h2>These pages</h2>
+      <p>Publish hand-written static HTML in <code>docs/</code>. GitHub Actions uploads that directory. The deploy contract is the <code>docs</code> directory itself. No Jekyll and no docs framework.</p>
+      <p>One CSS file, <code>docs/assets/site.css</code>. An empty <code>docs/.nojekyll</code> so Pages does not run Jekyll. No MkDocs, Docusaurus, npm, or docs build. Markdown under <code>docs/users</code> and <code>docs/developers</code> is the repo copy of the same facts. It is not input to a site renderer.</p>
+      <p>Jekyll is the GitHub Pages default. It is rejected. A Markdown processor can ignore files or rewrite links. MkDocs and Docusaurus are rejected because each needs a build. A single root README is rejected because the flash steps, the panel, the scrape call, and the case limits are too much for that page.</p>
+      <p>There is no docs search, no version switch, and no link checker in a build. HTML and Markdown can drift. The writer keeps them aligned by hand. Actions must upload <code>docs</code> and must not run a site generator. The workflow file is outside this page. The site must not claim the case is printed or that a dimension was measured.</p>
+    </div>
+  </main>
+</body>
+</html>

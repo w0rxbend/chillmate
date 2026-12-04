@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The device</title>
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="bar">
+    <div class="shell bar-inner">
+      <a class="name" href="index.html">chillmate</a>
+      <nav aria-label="Pages">
+        <a href="index.html">Home</a>
+        <a href="use.html">Use</a>
+        <a href="deploy.html">Deploy</a>
+        <a href="develop.html">Develop</a>
+        <a href="device.html" aria-current="page">Device</a>
+      </nav>
+    </div>
+  </header>
+  <main id="content" class="shell" tabindex="-1">
+    <h1>The device</h1>
+    <p class="limit">The case is a design proposal. It is not printed. Hardware dimensions are not measured.</p>
+    <div class="prose">
+      <p>These pictures are CAD previews. They are not photographs. Each file keeps the source name. The copy is a byte copy of the CAD preview. No image was generated for this directory.</p>
+      <p><code>cad/README.md</code> states a nominal size. One flat square puck, 80.5 mm on a side and 19.16 mm tall. Corner radius 16.91 mm. The side is the smallest multiple of 0.5 mm that holds the hardware, and on the nominal values it is driven by the antenna cable loop. Those values come from datasheets, a photo, and guesses. They are not caliper readings.</p>
+      <p>Over the tolerance ends the side stays between 79.0 and 85.5 mm and the height between 18.11 and 20.21 mm. That range is layout only. The high end of every board dimension at once does not pass the gates. The board and the antenna intersect, and part of the antenna sits behind the board. <code>validate</code> fails on that corner.</p>
+      <p>The model is a shell, a base, and reference solids for the board, the antenna, and the USB-C plug. It is meant for a Bambu Lab A1 mini, 180 mm on each axis. Nothing here was printed.</p>
+    </div>
+    <div class="stack">
+      <figure class="plate">
+        <img src="assets/renders/preview_front.png" width="488" height="298" alt="CAD preview of the closed puck from the front. The case is not printed.">
+        <figcaption>Front. File preview_front.png.</figcaption>
+      </figure>
+      <figure class="plate">
+        <img src="assets/renders/preview_back.png" width="493" height="275" alt="CAD preview of the closed puck from the back, with a port in the wall. The case is not printed.">
+        <figcaption>Back. File preview_back.png.</figcaption>
+      </figure>
+      <figure class="plate">
+        <img src="assets/renders/preview_open.png" width="487" height="528" alt="CAD preview of the open puck, with the board, antenna, and cable on the base. The case is not printed.">
+        <figcaption>Open. File preview_open.png.</figcaption>
+      </figure>
+      <figure class="plate">
+        <img src="assets/renders/view_isometric.svg" width="1100" height="610" alt="CAD line drawing of the assembled puck in isometric view. The case is not printed.">
+        <figcaption>Isometric line drawing. File view_isometric.svg. Hidden lines removed.</figcaption>
+      </figure>
+      <figure class="plate">
+        <img src="assets/renders/view_exploded.svg" width="1100" height="826" alt="CAD line drawing of the puck parts separated. The case is not printed.">
+        <figcaption>Exploded line drawing. File view_exploded.svg.</figcaption>
+      </figure>
+      <figure class="plate">
+        <img src="assets/renders/section_middle.svg" width="1100" height="227" alt="CAD section through the middle of the puck. The case is not printed.">
+        <figcaption>Middle section. File section_middle.svg. In the drawing the grey shape is the case solid and the blue shape is the hardware reference. The case is not printed.</figcaption>
+      </figure>
+    </div>
+  </main>
+</body>
+</html>

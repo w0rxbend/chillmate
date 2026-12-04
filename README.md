@@ -1,8 +1,20 @@
 # chillmate
 
+1. Flash a hub from [`firmware/README.md`](firmware/README.md).
+2. Read sensors from [`docs/use.html`](docs/use.html).
+3. Start the API from [`docs/deploy.html`](docs/deploy.html).
+4. Build each part from [`docs/develop.html`](docs/develop.html).
+5. Open the case preview in [`docs/device.html`](docs/device.html).
+
 ESP32 hub for Xiaomi Mijia BLE sensors. It listens to thermometers and to a
-Body Composition Scale S400, and forwards every reading three ways: MQTT, HTTP
-POST, and a Prometheus `/metrics` endpoint.
+Body Composition Scale S400. Each new reading can go to MQTT, to an HTTP POST,
+and to Prometheus `GET /metrics` on port 80. MQTT stays off while `MQTT_URI`
+is empty. HTTP POST stays off while `POST_URL` is empty. The example in
+`firmware/include/config.example.h` leaves both empty. The metrics server
+always starts.
+
+The case is a design proposal. It is not printed. Hardware dimensions are not
+measured.
 
 ## Layout
 
@@ -10,8 +22,18 @@ POST, and a Prometheus `/metrics` endpoint.
 | --- | --- | --- |
 | [`firmware/`](firmware/README.md) | PlatformIO project for the hub | working |
 | [`cad/`](cad/README.md) | Flat puck case for the board and its antenna | design proposal, not printed |
+| [`platform/`](platform/) | HTTP API, Timescale schema, Readings page, and Mill modules `api`, `web`, `board`, `uniCli`, and `glyphora`. `web` extends `ScalaJSModule` | source is in the tree; `HubScrapeLoop` is not started |
+| [`docs/`](docs/) | User notes, developer notes, and the static HTML | in the tree |
+| Microsite pages | [`use`](docs/use.html), [`deploy`](docs/deploy.html), [`develop`](docs/develop.html), [`device`](docs/device.html) | not live |
 
-To flash a hub, follow [`firmware/README.md`](firmware/README.md).
+`PlatformServer.start` sets a port and does not set a host. It does not check a
+credential. `CHILLMATE_LISTEN_PORT` defaults to 8080. Design notes say the Uni
+default bind is `127.0.0.1`. A scrape is `POST /v1/hubs/{hub}:scrape` only.
+`GET /uni/router.yaml` is 404.
+
+The workflow file uploads `docs/` on a push to `main` that changes `docs/**`
+or `.github/workflows/pages.yml`, and on `workflow_dispatch`. It does not check
+that Pages is set to GitHub Actions. The site is not live.
 
 ## Hardware
 

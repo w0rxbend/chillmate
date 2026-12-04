@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>chillmate</title>
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="bar">
+    <div class="shell bar-inner">
+      <a class="name" href="index.html">chillmate</a>
+      <nav aria-label="Pages">
+        <a href="index.html" aria-current="page">Home</a>
+        <a href="use.html">Use</a>
+        <a href="deploy.html">Deploy</a>
+        <a href="develop.html">Develop</a>
+        <a href="device.html">Device</a>
+      </nav>
+    </div>
+  </header>
+  <main id="content" class="shell" tabindex="-1">
+    <div class="home">
+      <div class="lead">
+        <h1>chillmate</h1>
+        <p class="limit">The case is a design proposal. It is not printed. Hardware dimensions are not measured.</p>
+        <div class="prose">
+          <p>ESP32 hub for Xiaomi Mijia BLE sensors. It listens to thermometers and to a Body Composition Scale S400. Each new reading can go to MQTT, to an HTTP POST, and to Prometheus <code>GET /metrics</code> on port 80. MQTT stays off while <code>MQTT_URI</code> is empty. HTTP POST stays off while <code>POST_URL</code> is empty. The example in <code>firmware/include/config.example.h</code> leaves both empty. The metrics server always starts.</p>
+          <p>The board is a VCC-GND YD-ESP32-23 V1.3 with an ESP32-S3 N16R8 module. No wiring. The hub uses only the radio.</p>
+          <h2>Where to go</h2>
+          <ol>
+            <li>Flash a hub from <code>firmware/README.md</code>. The flash steps are on <a href="use.html">Use</a>.</li>
+            <li>Read sensors on <a href="use.html">Use</a>.</li>
+            <li>Start the API from <a href="deploy.html">Deploy</a>.</li>
+            <li>Build each part from <a href="develop.html">Develop</a>.</li>
+            <li>Open the case preview on <a href="device.html">Device</a>.</li>
+          </ol>
+          <h2>The live API</h2>
+          <p><code>PlatformServer.start</code> sets a port and does not set a host. It does not check a credential. <code>CHILLMATE_LISTEN_PORT</code> defaults to 8080. Design notes say the Uni default bind is <code>127.0.0.1</code>. This page did not see that socket.</p>
+          <p>A scrape is <code>POST /v1/hubs/{hub}:scrape</code> only. <code>HubScrapeLoop</code> is not started. <code>GET /uni/router.yaml</code> is 404. v1 has no login, no chart, no ETag, and no schedule resource.</p>
+          <h2>This site</h2>
+          <p>The pages are hand-written HTML in <code>docs/</code>. One CSS file. An empty <code>.nojekyll</code> so Pages does not run Jekyll. The workflow file uploads <code>docs/</code> on a push to <code>main</code> that changes <code>docs/**</code> or <code>.github/workflows/pages.yml</code>, and on <code>workflow_dispatch</code>. It does not check that Pages is set to GitHub Actions. The site is not live.</p>
+        </div>
+      </div>
+      <figure class="hero">
+        <img src="assets/renders/preview_front.png" width="488" height="298" alt="CAD preview of the front of the case. The case is not printed.">
+        <figcaption>Front view. CAD preview, not a photograph. Nominal size is on the device page.</figcaption>
+      </figure>
+    </div>
+  </main>
+</body>
+</html>

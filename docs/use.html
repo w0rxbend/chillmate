@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Use the hub</title>
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="bar">
+    <div class="shell bar-inner">
+      <a class="name" href="index.html">chillmate</a>
+      <nav aria-label="Pages">
+        <a href="index.html">Home</a>
+        <a href="use.html" aria-current="page">Use</a>
+        <a href="deploy.html">Deploy</a>
+        <a href="develop.html">Develop</a>
+        <a href="device.html">Device</a>
+      </nav>
+    </div>
+  </header>
+  <main id="content" class="shell" tabindex="-1">
+    <h1>Use the hub</h1>
+    <p class="limit">The case is a design proposal. It is not printed. Hardware dimensions are not measured.</p>
+    <div class="prose">
+      <p>Flash from <code>firmware/</code>, then open the <code>/metrics</code> URL in the <code>Wi-Fi up</code> log.</p>
+      <p>The commands below are copied from the repo. This pass did not flash a board, did not run Mill, and did not open the Readings page.</p>
+
+      <h2>What the hub does</h2>
+      <p>The firmware is an ESP32 hub for Xiaomi Mijia BLE sensors. It listens to advertisements. Each new reading can go to MQTT, to an HTTP POST, and to Prometheus <code>GET /metrics</code>. MQTT stays off while <code>MQTT_URI</code> is empty. HTTP POST stays off while <code>POST_URL</code> is empty.</p>
+      <p><code>firmware/README.md</code> names three products: stock LYWSD03MMC, unencrypted LYWSDCGQ, and the Body Composition Scale S400 (MJTZC01YM). <code>modelName</code> in <code>firmware/src/MiBeacon.cpp</code> returns <code>LYWSDCGQ</code> for <code>0x01AA</code>, <code>LYWSD03MMC</code> for <code>0x055B</code>, <code>MJTZC01YM</code> for <code>0x3BD5</code>, and <code>unknown model</code> otherwise.</p>
+      <p>One JSON document goes out per new reading. A missing quantity is <code>null</code>.</p>
+      <pre><code>{"name":"living-room",<wbr>"mac":"A4:C1:38:02:83:F4",<wbr>"temperature":23.4,<wbr>"humidity":46.7,<wbr>"battery":87,<wbr>"weight":null,<wbr>"rssi":-70}</code></pre>
+      <p>Units in <code>firmware/README.md</code>: temperature °C, humidity and battery percent, weight kg, rssi dBm.</p>
+      <table class="cols-3">
+        <colgroup>
+          <col>
+          <col>
+          <col>
+        </colgroup>
+        <thead>
+          <tr>
+            <th scope="col">Output</th>
+            <th scope="col">Where</th>
+            <th scope="col">Off when</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>MQTT</td>
+            <td><code>&lt;MQTT_<wbr>TOPIC_<wbr>PREFIX&gt;/<wbr>&lt;name&gt;</code>, QoS 0, retained. The example prefix is <code>mijia</code>.</td>
+            <td><code>MQTT_<wbr>URI</code> is <code>""</code></td>
+          </tr>
+          <tr>
+            <td>HTTP POST</td>
+            <td><code>POST_<wbr>URL</code>, <code>Content-Type: application/<wbr>json</code></td>
+            <td><code>POST_<wbr>URL</code> is <code>""</code></td>
+          </tr>
+          <tr>
+            <td>Prometheus</td>
+            <td><code>GET /metrics</code> on port 80</td>
+            <td>always on</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>Six gauges, labels <code>name</code> and <code>mac</code>:</p>
+      <table class="cols-2">
+        <colgroup>
+          <col>
+          <col>
+        </colgroup>
+        <thead>
+          <tr>
+            <th scope="col">Metric</th>
+            <th scope="col">Value</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>mijia_<wbr>temperature_<wbr>celsius</code></td>
+            <td>last temperature</td>
+          </tr>
+          <tr>
+            <td><code>mijia_<wbr>humidity_<wbr>percent</code></td>
+            <td>last relative humidity</td>
+          </tr>
+          <tr>
+            <td><code>mijia_<wbr>battery_<wbr>percent</code></td>
+            <td>last battery level</td>
+          </tr>
+          <tr>
+            <td><code>mijia_<wbr>weight_<wbr>kilograms</code></td>
+            <td>last weight from a scale</td>
+          </tr>
+          <tr>
+            <td><code>mijia_<wbr>rssi_<wbr>dbm</code></td>
+            <td>signal strength of the last valid frame</td>
+          </tr>
+          <tr>
+            <td><code>mijia_<wbr>reading_<wbr>age_<wbr>seconds</code></td>
+            <td>seconds since the last valid frame</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>The other gauges keep their last value. Alert on <code>mijia_reading_age_seconds</code> for a dead sensor. A scale sends weight only after a weigh-in, so its age grows between weigh-ins. The last weight stays in <code>/metrics</code> and in the retained MQTT message.</p>
+      <p>Limits from <code>firmware/README.md</code>:</p>
+      <ul>
+        <li>Custom pvvx or ATC firmware is not decoded.</li>
+        <li>A recorded encrypted frame can be replayed. The hub does not detect that.</li>
+        <li>MQTT readings are not queued. Drops are logged. <code>/metrics</code> still serves the latest values.</li>
+        <li>An <code>https://</code> POST URL does not verify the server certificate.</li>
+        <li><code>/metrics</code> has no authentication. Keep the hub on a trusted network.</li>
+        <li>A sensor with a bindkey must send encrypted frames. Clear frames under its MAC are refused.</li>
+        <li>A bad <code>SENSORS</code> line stops the hub at boot and repeats the reason on serial.</li>
+      </ul>
+
+      <h2>Flash</h2>
+      <p>Run these from <code>firmware/</code>. Source: <code>firmware/README.md</code> and <code>firmware/include/config.example.h</code>.</p>
+      <ol>
+        <li>Copy <code>include/config.example.h</code> to <code>include/config.h</code>.</li>
+        <li>Set <code>WIFI_SSID</code>, <code>WIFI_PASSWORD</code>, <code>MQTT_URI</code>, and <code>POST_URL</code>. Empty <code>MQTT_URI</code> turns MQTT off. Empty <code>POST_URL</code> turns POST off.</li>
+        <li>Plug in the USB-C port marked <code>COM</code>. Then run <code>pio run -t upload</code>.</li>
+        <li>Open the serial log with <code>pio device monitor</code>. Baud is <code>115200</code> (<code>monitor_speed</code> in <code>firmware/platformio.ini</code>).</li>
+        <li>Add each sensor from the <code>not in SENSORS</code> log to <code>SENSORS</code>, with its bindkey from Mi Home. Upload again.</li>
+      </ol>
+      <p>The README also shows upload and the monitor as one line: <code>pio run -t upload &amp;&amp; pio device monitor</code>.</p>
+      <p><code>config.h</code> is git-ignored. It holds the Wi-Fi password and the bindkeys.</p>
+      <p>Pair the sensor in Mi Home. Run Xiaomi Cloud Tokens Extractor with the same Mi account. Copy the sensor's <code>BLE KEY</code> into its <code>SENSORS</code> line. Pairing again creates a new bindkey. The old one stops working. A sensor that does not encrypt its frames uses <code>""</code> as the bindkey.</p>
+      <p><code>firmware/platformio.ini</code> env is <code>yd-esp32-s3</code>. Board is <code>esp32-s3-devkitc-1</code>. Platform is <code>espressif32@6.7.0</code>. Framework is Arduino. The board comment names VCC-GND YD-ESP32-23 V1.3 and ESP32-S3 N16R8. PSRAM is unused. Serial and upload use the USB-C port marked <code>COM</code>.</p>
+
+      <h2>Open <code>/metrics</code></h2>
+      <ol>
+        <li>Read the <code>Wi-Fi up</code> log line. It prints <code>http://&lt;address&gt;/metrics</code>.</li>
+        <li>Open that URL with <code>GET</code>.</li>
+      </ol>
+      <p>The port constant is <code>kMetricsPort</code> in <code>firmware/src/main.cpp</code>. The value is <code>80</code>. The only <code>metricsServer.on</code> registration is <code>GET /metrics</code>. <code>serveMetrics</code> sends status <code>200</code> and content type <code>text/plain; version=0.0.4</code>, then the Prometheus text. <code>version=0.0.4</code> is that content type. It is not a firmware version. The handler checks no credential.</p>
+
+      <h2>Read the two TUIs</h2>
+      <p>Both screens read the platform with <code>GET</code> under <code>/v1</code> only. <code>PlatformRead</code> sends <code>Request.get</code> and no other method. The calls are <code>GET /v1/hubs?page_size=100</code> and <code>GET /v1/{name}/sensors?page_size=100</code>. A list past that page is not fetched. The screen then says <code>more pages were not loaded</code>.</p>
+      <p>From <code>platform/</code>, the Mill objects are <code>uniCli</code> and <code>glyphora</code> in <code>platform/build.mill</code>. These launch lines were not run:</p>
+      <pre><code>./mill -j 1 uniCli.run
+./mill -j 1 glyphora.run</code></pre>
+      <p>Empty args use <code>http://127.0.0.1:8080</code>. That string is <code>OriginChoice.DefaultOrigin</code>. It is the client default, not a socket this pass saw. Pass one origin argument to use another base. <code>UniDash</code> passes that argument as <code>base</code>. <code>GlyphDash</code> uses <code>OriginChoice.pick</code>.</p>
+      <p><code>q</code> quits. <code>r</code> reloads. On the uni screen, <code>Q</code> and <code>R</code> do the same. The uni key line is <code>q quit    r reload</code>. The glyphora status bar uses the same two bindings. Reload on glyphora runs off the render thread.</p>
+      <p>The board title is <code>chillmate</code>. A hub line is the hub name and its metrics URL. A sensor line is the display name and the MAC. Gauge labels are <code>temperature C</code>, <code>humidity %</code>, <code>battery %</code>, <code>weight kg</code>, <code>rssi dBm</code>, and <code>age s</code>.</p>
+      <p>Other lines from <code>BoardFrame</code>: <code>reading hubs</code>, <code>no hubs stored</code>, <code>no sensors stored</code>, and <code>no gauges stored</code>. If the platform cannot be reached, the text is <code>The platform could not be reached.</code></p>
+      <p>If uni has no TTY, it writes the board once and does not wait for keys. If glyphora fails to start, it prints <code>glyphora: </code> plus the error and exits <code>1</code>.</p>
+
+      <h2>Read the Readings panel</h2>
+      <p>The page is <code>platform/web/index.html</code>. The title is Readings. The noscript line says the page needs JavaScript. There is no login and no chart. <code>platform/web</code> has no chart code. <code>platform/docs/PLAN.md</code> says no chart package and no login screen.</p>
+      <p><code>platform/docs/PLAN.md</code> prints <code>./mill web.fastLinkJS</code> from <code>platform/</code>. <code>main.js</code> imports <code>./style.css</code> and <code>../out/web/fastLinkJS.dest/main.js</code>. <code>platform/docs/design/frontend.md</code> names dev as <code>npx vite</code> from <code>platform/web</code>. That note pins no npm version and no port. <code>vite.config.js</code> is only <code>base: "./"</code>. This pass did not run those commands and did not open the page.</p>
+      <p>The API matcher does not serve this HTML. <code>PlatformServer.scala</code> sets no CORS header. <code>platform/docs/design/api.md</code> says a browser page on another origin cannot call this API. This page does not add a proxy.</p>
+      <p>The page only sends <code>GET</code>. <code>PanelClient.get</code> uses <code>Request.get</code>. Paths from <code>PanelPaths</code>:</p>
+      <ul>
+        <li><code>/v1/hubs</code></li>
+        <li><code>/v1/hubs/{hub}/sensors</code></li>
+        <li><code>/v1/hubs/{hub}/sensors/{sensor}</code></li>
+        <li><code>/v1/hubs/{hub}/sensors/{sensor}/samples</code> with <code>metric</code>, <code>interval_start</code>, and <code>interval_end</code></li>
+      </ul>
+      <p>How to read it:</p>
+      <ol>
+        <li>Wait until Hubs finishes loading. Hub buttons use the resource name.</li>
+        <li>Choose a hub. Sensor buttons use <code>display_name</code>.</li>
+        <li>Read Now. Temperature, when present, is the large number. Its unit is °C. It is not repeated as a line.</li>
+        <li>Read the other latest lines: Humidity, Battery, Weight, Signal, and Age. Units are %, %, kg, dBm, and seconds.</li>
+        <li>Read Samples. It is a table of Time and Value for one metric. Windows are 1 hour, 24 hours, and 7 days. The default selection is <code>PanelClock.Day</code>, labeled 24 hours.</li>
+      </ol>
+      <p><code>Next</code> appears only when the payload has <code>next_page_token</code>. <code>Try again</code> appears when a region fails.</p>
+    </div>
+  </main>
+</body>
+</html>

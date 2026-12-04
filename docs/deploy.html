@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deploy the API</title>
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="bar">
+    <div class="shell bar-inner">
+      <a class="name" href="index.html">chillmate</a>
+      <nav aria-label="Pages">
+        <a href="index.html">Home</a>
+        <a href="use.html">Use</a>
+        <a href="deploy.html" aria-current="page">Deploy</a>
+        <a href="develop.html">Develop</a>
+        <a href="device.html">Device</a>
+      </nav>
+    </div>
+  </header>
+  <main id="content" class="shell" tabindex="-1">
+    <h1>Deploy the API</h1>
+    <p class="limit">The case is a design proposal. It is not printed. Hardware dimensions are not measured.</p>
+    <div class="prose">
+      <p>Start Docker yourself. This repo does not start it. Apply <code>platform/sql/schema.sql</code> out of band. Then start <code>chillmate.platform.Main</code> with <code>CHILLMATE_DB_PASSWORD</code> set.</p>
+      <p>This pass did not start Docker, did not apply the schema, did not start the API, and did not run Mill. <code>127.0.0.1</code> below is a design note, not a socket this pass saw.</p>
+
+      <h2>Database</h2>
+      <p>Compose file: <code>platform/compose.yaml</code>. One service, <code>timescale</code>. The image pin stays in that file. This page does not copy the digest.</p>
+      <p>The file sets <code>POSTGRES_USER</code>, <code>POSTGRES_PASSWORD</code>, and <code>POSTGRES_DB</code> to <code>chillmate</code>. The published port is <code>127.0.0.1:5432:5432</code>. There is no volume. The file does not mount <code>sql/schema.sql</code>. The file does not start the container. The operator starts Docker.</p>
+      <p>Schema file: <code>platform/sql/schema.sql</code>. <code>platform/docs/PLAN.md</code> says apply that file out of band. The process does not run DDL. Missing tables fail the call. They do not create themselves. This page does not give a <code>psql</code> command. This pass did not apply the schema.</p>
+      <p>Tables in that file: <code>hub</code>, <code>sensor</code>, <code>scrape</code>, <code>sample</code>, <code>idempotency_key</code>, and <code>page_cursor</code>. <code>scrape</code> and <code>sample</code> are hypertables. The file is the schema. It is not pasted here.</p>
+
+      <h2>API process</h2>
+      <p>The entry is <code>chillmate.platform.Main</code> in <code>platform/api/src/chillmate/platform/Main.scala</code>.</p>
+      <p><code>CHILLMATE_DB_PASSWORD</code> is required. Empty is rejected. There is no fallback. Set it to the database password.</p>
+      <p>Other env names and fallbacks in <code>Main.scala</code>:</p>
+      <table class="cols-2">
+        <colgroup>
+          <col>
+          <col>
+        </colgroup>
+        <thead>
+          <tr>
+            <th scope="col">Name</th>
+            <th scope="col">Fallback</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>CHILLMATE_<wbr>DB_<wbr>HOST</code></td>
+            <td><code>127.0.0.1</code></td>
+          </tr>
+          <tr>
+            <td><code>CHILLMATE_<wbr>DB_<wbr>PORT</code></td>
+            <td><code>5432</code></td>
+          </tr>
+          <tr>
+            <td><code>CHILLMATE_<wbr>DB_<wbr>NAME</code></td>
+            <td><code>chillmate</code></td>
+          </tr>
+          <tr>
+            <td><code>CHILLMATE_<wbr>DB_<wbr>USER</code></td>
+            <td><code>chillmate</code></td>
+          </tr>
+          <tr>
+            <td><code>CHILLMATE_<wbr>LISTEN_<wbr>PORT</code></td>
+            <td><code>8080</code></td>
+          </tr>
+        </tbody>
+      </table>
+      <p><code>CHILLMATE_LISTEN_PORT</code> is passed only to <code>Http.server.withPort</code>. <code>PlatformServer.start</code> does not call <code>withHost</code>. It does not check a credential. There is no auth under <code>platform/api/src</code>. The handler sets <code>Cache-Control</code> in <code>stamp</code>. It does not set an ETag. v1 has no ETag.</p>
+      <p>Design notes say the Uni default bind is <code>127.0.0.1</code>. Sources: <code>platform/docs/design/backend.md</code> and <code>platform/docs/PLAN.md</code>. Those notes cite the Uni REST server page. This pass did not read the Uni <code>2026.4.3</code> jar and did not see a socket. A later Uni release can change that default while <code>withHost</code> stays unset.</p>
+      <p><code>platform/docs/design/api.md</code>, heading Access, says the loopback bind is the access boundary. A non-loopback listen removes that boundary. Every method is then open on that network, including hub deletion and the fetch inside <code>:scrape</code>.</p>
+      <p><code>ApiDesign.design</code> binds <code>PlatformServer</code> and calls <code>start</code> on start. It does not bind <code>UniRouterSurface</code>, <code>UniDispatch</code>, or <code>HubScrapeLoop</code>.</p>
+      <p><code>platform/docs/PLAN.md</code> prints <code>./mill api.test</code> and <code>./mill --no-daemon api.test</code> from <code>platform/</code>. It does not print a server run command. Do not guess <code>./mill api.run</code>. Start <code>Main</code> with the env names above. Those Mill lines were not run.</p>
+      <p><code>platform/mill</code> script version is <code>1.4.1</code>. <code>platform/build.mill</code> says mill-version <code>1.4.1</code> and mill-jvm-version <code>zulu:25</code>.</p>
+
+      <h2>Create a hub, then scrape once</h2>
+      <p>A scrape is <code>POST /v1/hubs/{hub}:scrape</code> only. There is no second scrape path. <code>httpPath</code> also treats <code>%3A</code> and <code>%3a</code> as a colon on that same path.</p>
+      <p>Create, from <code>createHub</code> in <code>PlatformServer.scala</code>:</p>
+      <ol>
+        <li><code>POST /v1/hubs</code> with required query <code>hub_id</code>.</li>
+        <li>Send a JSON object whose only field is <code>metrics_url</code>. Unknown fields are rejected. <code>metrics_url</code> is required.</li>
+        <li><code>hub_id</code> must match <code>IdPattern.hub</code> in <code>platform/api/src/chillmate/platform/domain/Model.scala</code>: <code>^[a-z][a-z0-9-]{2,61}[a-z0-9]$</code>, length 4 to 63.</li>
+      </ol>
+      <p><code>metrics_url</code> must pass <code>MetricsUrl.accept</code>. The rejection text is <code>metrics_url must be an http URL with path /metrics and no userinfo.</code> Scheme is <code>http</code> only. Path is <code>/metrics</code>. No userinfo, query, or fragment. Host is a DNS name, an IPv4 address, or a bracketed IPv6 literal. Port, if set, is 1 through 65535.</p>
+      <p>Scrape, from <code>scrapeHub</code> and <code>scrapeBody</code>:</p>
+      <ol>
+        <li><code>POST /v1/hubs/{hub}:scrape</code> with no query. <code>{hub}</code> is the id segment.</li>
+        <li>Body bytes may be empty, or the body may be an empty JSON object.</li>
+        <li>Any field is rejected with <code>The scrape body must be an empty object.</code></li>
+        <li>A non-empty body needs <code>Content-Type: application/json</code> or <code>application/json; charset=utf-8</code>.</li>
+        <li>A body larger than 4096 bytes is rejected.</li>
+      </ol>
+      <p>Optional header on create and scrape: <code>Idempotency-Key</code>. Absent is allowed. If present it must match the lowercase UUID pattern in <code>IdPattern.idempotencyKey</code>. Source: <code>withIdempotency</code> in <code>PlatformServer.scala</code>. The detail for a bad key is <code>Idempotency-Key must be a lowercase UUID.</code></p>
+
+      <h2>The timer scrape is not started</h2>
+      <p><code>HubScrapeLoop</code> is not started by <code>Main</code> or <code>ApiDesign</code>. The only <code>new HubScrapeLoop</code> calls are in <code>platform/api/test/src/chillmate/platform/scrape/HubControlsTest.scala</code>. The class comment says its period is a chosen default until a schedule resource exists. That resource does not exist. <code>platform/docs/design/api.md</code> says a timer that calls <code>:scrape</code> is outside v1. Do not add a schedule.</p>
+
+      <h2><code>/uni</code> is not served</h2>
+      <p><code>UniRouterSurface</code> defines <code>GET /uni/router.yaml</code>. <code>ApiDesign</code> does not bind that surface. <code>matchPath</code> has no <code>/uni</code> route. <code>UniHttpTest</code> expects status <code>404</code> and <code>application/problem+json</code> for <code>GET /uni/router.yaml</code>. The live route is 404. Do not open that URL for the contract.</p>
+      <p>The contract page is <code>platform/docs/design/openapi.yaml</code>, named from <code>platform/docs/design/api.md</code>.</p>
+    </div>
+  </main>
+</body>
+</html>
