@@ -3,8 +3,6 @@
 Parametric CAD model of the case for the hub: one ESP32-S3 board and its
 2.4 GHz wire antenna, powered by one USB-C cable. The board is described in the
 [repo overview](../README.md#hardware). In this folder, board means that PCB.
-The Mill module [`platform/board`](../platform/board/README.md) is a terminal
-screen, not this solid.
 
 The model is Python code built on build123d. It holds two printed parts
 (shell, base), three reference solids of the hardware (board, antenna,

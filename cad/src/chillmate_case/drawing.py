@@ -11,8 +11,7 @@ from pathlib import Path
 from build123d import Box, Color, Compound, Edge, ExportSVG, Face, Part, Plane, Pos, Unit, Vector
 
 from .assembly import PRINTED_PARTS, Model, assembly, exploded
-from .shading import WHITE, shaded_png
-from .shading import Color as Shade
+from .shading import WHITE, Shade, shaded_png
 
 type Direction = tuple[float, float, float]
 
@@ -29,6 +28,7 @@ EXPLODED_VIEW: tuple[Direction, Direction] = ((1, 0.55, 0.4), (0, 0, 1))
 PICTURES: dict[str, Direction] = {"front": (-0.62, -1, 0.42), "back": (0.75, 1, 0.35)}
 _CAMERA_DISTANCE = 1000.0
 _LINE_WEIGHT = 0.25
+_PAPER_MARGIN_MM = 5
 _HARDWARE_SHADE: Shade = (0.5, 0.66, 0.86)
 _CUT_FILL = {"printed": Color(0.8, 0.8, 0.8), "hardware": Color(*_HARDWARE_SHADE)}
 
@@ -45,13 +45,11 @@ def write_previews(model: Model, folder: Path) -> list[Path]:
         written.append(_section_drawing(model, section, folder / f"section_{name}.svg"))
     closed = [(model.printed[name], WHITE) for name in PRINTED_PARTS]
     for name, eye in PICTURES.items():
-        shaded_png(closed, folder / f"preview_{name}.png", eye)
-        written.append(folder / f"preview_{name}.png")
+        written.append(shaded_png(closed, folder / f"preview_{name}.png", eye))
     # Shell off: the hardware on the base, seen from the front and above.
     shell_off = [(model.printed["base"], WHITE)]
     shell_off += [(solid, _HARDWARE_SHADE) for solid in model.references.values()]
-    shaded_png(shell_off, folder / "preview_open.png", (0.35, -0.55, 1.0))
-    written.append(folder / "preview_open.png")
+    written.append(shaded_png(shell_off, folder / "preview_open.png", (0.35, -0.55, 1.0)))
     return written
 
 
@@ -66,11 +64,15 @@ def _line_drawing(shape: Compound, view: tuple[Direction, Direction], path: Path
     """Visible edges only, hidden lines removed."""
     position, up, look_at = _camera(shape, view)
     visible, _hidden = shape.project_to_viewport(position, up, look_at)
-    drawing = ExportSVG(unit=Unit.MM, margin=5, line_weight=_LINE_WEIGHT)
+    drawing = _new_svg()
     drawing.add_layer("visible", line_weight=_LINE_WEIGHT)
     drawing.add_shape(_in_stable_order(visible), "visible")
     drawing.write(str(path))
     return path
+
+
+def _new_svg() -> ExportSVG:
+    return ExportSVG(unit=Unit.MM, margin=_PAPER_MARGIN_MM, line_weight=_LINE_WEIGHT)
 
 
 def _in_stable_order[Drawn: Edge | Face](shapes: Sequence[Drawn]) -> list[Drawn]:
@@ -111,7 +113,7 @@ def _section_drawing(model: Model, section: Section, path: Path) -> Path:
     toward_viewer = (position - look_at).normalized()
     paper = Plane(origin=position, x_dir=up.cross(toward_viewer), z_dir=toward_viewer)
     visible, _hidden = kept.project_to_viewport(position, up, look_at)
-    drawing = ExportSVG(unit=Unit.MM, margin=5, line_weight=_LINE_WEIGHT)
+    drawing = _new_svg()
     for group, color in _CUT_FILL.items():
         drawing.add_layer(group, fill_color=color, line_weight=_LINE_WEIGHT)
     drawing.add_layer("visible", line_weight=_LINE_WEIGHT / 2)

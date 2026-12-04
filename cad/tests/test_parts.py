@@ -1,6 +1,8 @@
 from dataclasses import replace
 
 import pytest
+from bounding_spans import assert_spans
+from hub_builders import with_value
 
 from chillmate_case._shapes import prism
 from chillmate_case.assembly import PRINTED_PARTS, build_model
@@ -15,20 +17,6 @@ BOX_TOLERANCE = 1e-4
 @pytest.fixture(scope="module")
 def model():
     return build_model(HubParameters())
-
-
-def with_value(group, name, value):
-    return replace(group, **{name: replace(getattr(group, name), value=value)})
-
-
-def spans(solid):
-    box = solid.bounding_box()
-    return (box.min.X, box.max.X), (box.min.Y, box.max.Y), (box.min.Z, box.max.Z)
-
-
-def assert_spans(solid, x, y, z):
-    for measured, expected in zip(spans(solid), (x, y, z), strict=True):
-        assert measured == pytest.approx(expected, abs=BOX_TOLERANCE)
 
 
 @pytest.mark.parametrize("name", PRINTED_PARTS)
@@ -49,12 +37,14 @@ def test_printed_part_is_one_closed_labelled_solid(model, name):
     ],
 )
 def test_prism_runs_along_its_axis_over_the_span(axis, expected):
-    assert_spans(prism(axis, [(0, 0), (2, 0), (2, 3), (0, 3)], (10, 14)), *expected)
+    solid = prism(axis, [(0, 0), (2, 0), (2, 3), (0, 3)], (10, 14))
+    assert_spans(solid, *expected, tolerance=BOX_TOLERANCE)
 
 
 def test_shell_fills_its_square_and_stands_on_the_table(model):
     half, height = model.layout.side / 2, model.layout.height
-    assert_spans(model.printed["shell"], (-half, half), (-half, half), (0, height))
+    shell = model.printed["shell"]
+    assert_spans(shell, (-half, half), (-half, half), (0, height), tolerance=BOX_TOLERANCE)
 
 
 def test_base_closes_the_bottom_and_stays_inside_the_shell(model):
@@ -131,22 +121,21 @@ def test_four_m2_screws_sit_above_the_table_and_bite_two_diameters():
     assert place.m2_engagement >= 2 * M2_MAJOR
 
 
+def with_short_lid_screws(params):
+    return replace(params, base=BaseParameters(m2_length=3.0))
+
+
+def with_short_cable(params):
+    return replace(params, antenna=with_value(params.antenna, "cable_length", 40.0))
+
+
 @pytest.mark.parametrize(
-    ("changes", "message"),
-    [
-        ({"base": BaseParameters(m2_length=3.0)}, "M2 screw"),
-        ({"antenna_cable_length": 40.0}, "cable_length"),
-    ],
+    ("changed", "message"),
+    [(with_short_lid_screws, "M2 screw"), (with_short_cable, "cable_length")],
 )
-def test_layout_names_the_value_that_no_longer_fits(changes, message):
-    params = HubParameters()
-    if "antenna_cable_length" in changes:
-        short = with_value(params.antenna, "cable_length", changes["antenna_cable_length"])
-        params = replace(params, antenna=short)
-    else:
-        params = replace(params, **changes)
+def test_layout_names_the_value_that_no_longer_fits(changed, message):
     with pytest.raises(ValueError, match=message):
-        Layout(params)
+        Layout(changed(HubParameters()))
 
 
 def test_printed_parts_lie_on_the_bed_in_their_print_orientation(model):

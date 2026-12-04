@@ -7,10 +7,10 @@ from build123d import Part, Pos, Rot
 
 @dataclass(frozen=True)
 class PrintSetup:
-    """How a part goes on the bed. `rotation` (degrees about X, Y, Z) turns the bed face down."""
+    """How a part goes on the bed. `rotation_deg` (about X, Y, Z) turns the bed face down."""
 
     bed_face: str
-    rotation: tuple[float, float, float]
+    rotation_deg: tuple[float, float, float]
 
 
 PRINT_SETUPS = {
@@ -21,7 +21,7 @@ PRINT_SETUPS = {
 
 def print_oriented(name: str, part: Part) -> Part:
     """Copy of the part as it lies on the bed: bed face on Z = 0, centred in X and Y."""
-    turned = Rot(*PRINT_SETUPS[name].rotation) * part
+    turned = Rot(*PRINT_SETUPS[name].rotation_deg) * part
     bounds = turned.bounding_box()
     on_bed = Pos(-bounds.center().X, -bounds.center().Y, -bounds.min.Z) * turned
     on_bed.label = name

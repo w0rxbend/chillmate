@@ -48,8 +48,8 @@ class Model:
 def build_model(params: HubParameters) -> Model:
     place = Layout(params)
     printed = {
-        "shell": _placed("shell", build_shell(params), Pos()),
-        "base": _placed("base", build_base(params), Pos()),
+        "shell": _placed("shell", build_shell(place), Pos()),
+        "base": _placed("base", build_base(place), Pos()),
     }
     references = {
         "board": _placed(

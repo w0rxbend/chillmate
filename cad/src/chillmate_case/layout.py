@@ -24,6 +24,8 @@ SITE_MARGIN = 0.3
 # Search step and how many steps a screw may walk off its first guess.
 WALK_STEP = 0.5
 WALK_LIMIT = 25
+# Halvings of the angle search: 60 halvings of an interval under pi reach double precision.
+_BISECTION_STEPS = 60
 # The side is a multiple of this.
 SIDE_STEP = 0.5
 MAXIMUM_SIDE = 180.0
@@ -49,17 +51,16 @@ class CableRoute:
 
     Seen from above, starting at the feed end of the sleeve and heading away from
     it: `lead` straight on, a quarter turn to the right, `wall_leg` toward the
-    back, a half turn to the right, `board_leg` toward the front, `return_angle`
-    (radians) more to the right, then a left turn of half a circle plus
-    `return_angle` that ends on the antenna plug. The path lies `drop` below the
-    sleeve axis.
+    back, a half turn to the right, `board_leg` toward the front, `return_angle_rad`
+    more to the right, then a left turn of half a circle plus `return_angle_rad`
+    that ends on the antenna plug. The path lies `drop` below the sleeve axis.
     """
 
     radius: float
     lead: float
     wall_leg: float
     board_leg: float
-    return_angle: float
+    return_angle_rad: float
     drop: float
 
     @property
@@ -68,8 +69,8 @@ class CableRoute:
         return (
             (self.lead, -pi / 2),
             (self.wall_leg, -pi),
-            (self.board_leg, -self.return_angle),
-            (0.0, pi + self.return_angle),
+            (self.board_leg, -self.return_angle_rad),
+            (0.0, pi + self.return_angle_rad),
         )
 
     @property
@@ -352,7 +353,7 @@ class Layout:
     def antenna_origin(self) -> Point3:
         """Feed end of the sleeve on the antenna axis (datum of the antenna solid)."""
         route = self.cable_route
-        beside_wall = self.cable_exit[0] - 2 * route.radius * (1 + cos(route.return_angle))
+        beside_wall = self.cable_exit[0] - 2 * route.radius * (1 + cos(route.return_angle_rad))
         return (beside_wall + route.radius + route.lead, self.antenna_y, self.antenna_z)
 
     @property
@@ -739,7 +740,7 @@ def _largest_angle(limit: float, budget: float) -> float:
         return limit
     low, high = 0.0, limit
     # a + sin(a) rises with a, so halving the interval closes in on the root.
-    for _ in range(60):
+    for _ in range(_BISECTION_STEPS):
         middle = (low + high) / 2
         if middle + sin(middle) <= budget:
             low = middle

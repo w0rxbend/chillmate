@@ -42,35 +42,48 @@ def export_model(model: Model, output: Path, metadata: Mapping[str, object]) -> 
         (stage / "step").mkdir()
         (stage / "stl").mkdir()
         _write_step(assembly(model), stage / "step" / f"{ASSEMBLY_NAME}.step")
-        printed = {}
-        for name in PRINTED_PARTS:
-            _write_step(_detached(name, model.printed[name]), stage / "step" / f"{name}.step")
-            on_bed = print_oriented(name, model.printed[name])
-            _write_stl(on_bed, stage / "stl" / f"{name}.stl")
-            printed[name] = _print_record(name, on_bed)
-        manifest = {
-            "schema_version": 1,
-            "units": "mm",
-            "frames": {
-                "step": "device frame: +X right seen from the front, +Y front to back, +Z up, "
-                "Z = 0 on the plane the device stands on",
-                "stl": "print orientation: bed face on Z = 0, centred in X and Y",
-            },
-            "mesh": {
-                "linear_deflection_mm": STL_LINEAR_DEFLECTION,
-                "angular_deflection_rad": STL_ANGULAR_DEFLECTION,
-                "stl_binary": True,
-            },
-            "printed_parts": printed,
-            "reference_solids": {
-                "names": list(REFERENCE_SOLIDS),
-                "note": "hardware envelopes, only inside the assembly STEP, never printed",
-            },
-            "metadata": {**_provenance(), **metadata},
-            "artifacts": [_artifact(stage, path) for path in _files(stage)],
-        }
+        printed = _write_printed_parts(model, stage)
+        manifest = _manifest(stage, printed, metadata)
         (stage / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         return _publish(stage, output)
+
+
+def _write_printed_parts(model: Model, stage: Path) -> dict[str, object]:
+    """STEP and STL of each printed part; returns the print record of each one."""
+    printed: dict[str, object] = {}
+    for name in PRINTED_PARTS:
+        _write_step(_detached(name, model.printed[name]), stage / "step" / f"{name}.step")
+        on_bed = print_oriented(name, model.printed[name])
+        _write_stl(on_bed, stage / "stl" / f"{name}.stl")
+        printed[name] = _print_record(name, on_bed)
+    return printed
+
+
+def _manifest(
+    stage: Path, printed: dict[str, object], metadata: Mapping[str, object]
+) -> dict[str, object]:
+    """The manifest of the files staged so far. The key order is the order in manifest.json."""
+    return {
+        "schema_version": 1,
+        "units": "mm",
+        "frames": {
+            "step": "device frame: +X right seen from the front, +Y front to back, +Z up, "
+            "Z = 0 on the plane the device stands on",
+            "stl": "print orientation: bed face on Z = 0, centred in X and Y",
+        },
+        "mesh": {
+            "linear_deflection_mm": STL_LINEAR_DEFLECTION,
+            "angular_deflection_rad": STL_ANGULAR_DEFLECTION,
+            "stl_binary": True,
+        },
+        "printed_parts": printed,
+        "reference_solids": {
+            "names": list(REFERENCE_SOLIDS),
+            "note": "hardware envelopes, only inside the assembly STEP, never printed",
+        },
+        "metadata": {**_provenance(), **metadata},
+        "artifacts": [_artifact(stage, path) for path in _files(stage)],
+    }
 
 
 def _detached(name: str, part: Part) -> Part:
@@ -99,7 +112,7 @@ def _print_record(name: str, on_bed: Part) -> dict[str, object]:
     size = on_bed.bounding_box().size
     return {
         "bed_face": PRINT_SETUPS[name].bed_face,
-        "rotation_deg_xyz": list(PRINT_SETUPS[name].rotation),
+        "rotation_deg_xyz": list(PRINT_SETUPS[name].rotation_deg),
         "printed_size_mm": [round(size.X, 2), round(size.Y, 2), round(size.Z, 2)],
         "volume_mm3": round(on_bed.volume, 1),
     }
@@ -160,10 +173,16 @@ def _previous_artifacts(output: Path) -> list[Path]:
         named = [artifact["path"] for artifact in artifacts]
     except (json.JSONDecodeError, KeyError, TypeError) as error:
         raise ValueError(f"{previous}: not a manifest of an earlier export: {error!r}") from error
-    paths = []
-    for name in named:
-        path = Path(name)
-        if path.is_absolute() or ".." in path.parts or path.parts[0] not in _FOLDERS:
-            raise ValueError(f"{previous}: unsafe artifact path {name!r}")
-        paths.append(output / path)
-    return paths
+    return [output / _safe_artifact_path(previous, name) for name in named]
+
+
+def _safe_artifact_path(previous: Path, name: object) -> Path:
+    """Relative path inside one of our folders, or ValueError: the old manifest is untrusted."""
+    if not isinstance(name, str) or not _inside_our_folders(Path(name)):
+        raise ValueError(f"{previous}: unsafe artifact path {name!r}")
+    return Path(name)
+
+
+def _inside_our_folders(path: Path) -> bool:
+    parts = path.parts
+    return bool(parts) and not path.is_absolute() and ".." not in parts and parts[0] in _FOLDERS

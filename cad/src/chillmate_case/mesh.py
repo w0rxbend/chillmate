@@ -19,6 +19,11 @@ type Array = NDArray[np.float64]
 LINEAR_DEFLECTION = 0.02
 ANGULAR_DEFLECTION = 0.2
 _RAYS_PER_BATCH = 256
+# OCCT mesh flags: the deflection is absolute (not relative to edge length), meshed in parallel.
+_RELATIVE_DEFLECTION = False
+_MESH_IN_PARALLEL = True
+# Twice the area (in pixels squared) below which a projected triangle has no inside.
+_DEGENERATE_AREA = 1e-12
 # Rays start this far along their direction, so they do not hit the face they leave.
 _RAY_START = 1e-4
 
@@ -57,12 +62,19 @@ def premesh(shape: Compound, linear: float, angular: float) -> None:
     error grows on long curved parts. OCCT keeps an existing triangulation that
     is fine enough, so meshing first with the absolute form fixes later exports.
     """
-    BRepMesh_IncrementalMesh(shape.wrapped, linear, False, angular, True)
+    BRepMesh_IncrementalMesh(
+        shape.wrapped, linear, _RELATIVE_DEFLECTION, angular, _MESH_IN_PARALLEL
+    )
 
 
-def tessellate(
+def tessellate_in_place(
     shape: Compound, linear: float = LINEAR_DEFLECTION, angular: float = ANGULAR_DEFLECTION
 ) -> Mesh:
+    """Mesh of the shape. It re-meshes the shape first (see `premesh`), and so changes it.
+
+    Located copies share the triangulation of their shape, so a finer mesh made
+    earlier carries over to a later call on any of them.
+    """
     premesh(shape, linear, angular)
     vertices, triangles = shape.tessellate(linear, angular)
     points = np.array([(vertex.X, vertex.Y, vertex.Z) for vertex in vertices], dtype=np.float64)
@@ -123,7 +135,7 @@ def depth_image(points_uvw: Array, triangles: NDArray[np.int64], grid: Grid) -> 
         column_to = min(ceil(max(ua, ub, uc)), grid.columns)
         row_from = max(floor(min(va, vb, vc)), 0)
         row_to = min(ceil(max(va, vb, vc)), grid.rows)
-        if abs(doubled_area) < 1e-12 or column_from >= column_to or row_from >= row_to:
+        if abs(doubled_area) < _DEGENERATE_AREA or column_from >= column_to or row_from >= row_to:
             continue
         du = np.arange(column_from, column_to)[None, :] + 0.5 - ua
         dv = np.arange(row_from, row_to)[:, None] + 0.5 - va

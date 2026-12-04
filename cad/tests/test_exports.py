@@ -156,6 +156,17 @@ def test_export_names_a_previous_manifest_it_cannot_read(model, tmp_path, text):
     assert (output / MANIFEST).read_text(encoding="utf-8") == text
 
 
+@pytest.mark.parametrize("path", ["", ".", None])
+def test_export_rejects_a_previous_manifest_with_an_empty_artifact_path(model, tmp_path, path):
+    output = tmp_path / "dist"
+    output.mkdir()
+    text = json.dumps({"artifacts": [{"path": path}]})
+    (output / MANIFEST).write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="manifest.json: unsafe artifact path"):
+        export_model(model, output, {})
+    assert (output / MANIFEST).read_text(encoding="utf-8") == text
+
+
 def test_reexport_removes_only_files_named_by_the_previous_manifest(model, tmp_path):
     output = tmp_path / "dist"
     export_model(model, output, {})

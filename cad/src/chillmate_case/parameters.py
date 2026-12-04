@@ -46,6 +46,8 @@ USB_SPEC = (
 
 # Owner's design guidance: the stowed antenna cable never bends tighter than this.
 MINIMUM_ANTENNA_BEND_RADIUS = 6.0
+# A hair of slack on the minimum wall rules: 3.0 - 0.8 - 0.6 is not exactly 1.6 in binary.
+_WALL_SLACK_MM = 1e-9
 
 Socket = Literal["com", "usb"]
 # Side of each USB-C socket on the board's own X axis (see references.build_board):
@@ -77,6 +79,11 @@ class Dimension:
         if not self.source.strip() or not self.measure.strip():
             raise ValueError("a dimension requires a source and a measuring instruction")
 
+    @property
+    def is_measured(self) -> bool:
+        """True once a caliper reading replaced the default."""
+        return self.evidence == "measured"
+
 
 def _require_positive(group: "DataclassInstance", exempt: frozenset[str] = frozenset()) -> None:
     for item in fields(group):
@@ -85,9 +92,12 @@ def _require_positive(group: "DataclassInstance", exempt: frozenset[str] = froze
             positive(item.name, dimension.value)
 
 
-def _require_positive_numbers(group: "DataclassInstance") -> None:
+def _require_positive_numbers(
+    group: "DataclassInstance", exempt: frozenset[str] = frozenset()
+) -> None:
     for item in fields(group):
-        positive(item.name, getattr(group, item.name))
+        if item.name not in exempt:
+            positive(item.name, getattr(group, item.name))
 
 
 @dataclass(frozen=True)
@@ -580,9 +590,7 @@ class CaseParameters:
     def __post_init__(self) -> None:
         if self.port_socket not in SOCKET_SIDES:
             raise ValueError(f"port_socket must be one of {', '.join(SOCKET_SIDES)}")
-        for item in fields(self):
-            if item.name != "port_socket":
-                positive(item.name, getattr(self, item.name))
+        _require_positive_numbers(self, exempt=frozenset({"port_socket"}))
         if self.corner_ratio >= 0.5:
             raise ValueError("corner_ratio must be smaller than 0.5")
         if self.top_chamfer >= min(self.roof, self.shell_wall):
@@ -667,8 +675,7 @@ class HubParameters:
             "thickness": base.thickness,
         }
         for name, thickness in walls.items():
-            # A hair of slack: 3.0 - 0.8 - 0.6 is not exactly 1.6 in binary.
-            if thickness < self.manufacturing.minimum_wall - 1e-9:
+            if thickness < self.manufacturing.minimum_wall - _WALL_SLACK_MM:
                 raise ValueError(f"{name} must not be thinner than minimum_wall")
         if case.bed_chamfer >= base.thickness:
             raise ValueError("bed_chamfer must be smaller than the base thickness")
@@ -676,7 +683,7 @@ class HubParameters:
         if depth < M2_HEAD_HEIGHT:
             raise ValueError("m2_pocket leaves the M2 head proud of the countersink")
         # The mesh counts the cone against the plate top: the gap is the normal, not the vertical.
-        if (base.thickness - depth) * sqrt(2) < self.manufacturing.minimum_wall - 1e-9:
+        if (base.thickness - depth) * sqrt(2) < self.manufacturing.minimum_wall - _WALL_SLACK_MM:
             raise ValueError("countersink leaves less than minimum_wall above the cone")
 
 

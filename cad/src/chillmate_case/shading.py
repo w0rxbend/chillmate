@@ -13,15 +13,16 @@ import numpy as np
 from build123d import Compound
 from numpy.typing import NDArray
 
-from .mesh import Array, DepthImage, Grid, Mesh, depth_image, merged, tessellate
+from .mesh import Array, DepthImage, Grid, Mesh, depth_image, merged, tessellate_in_place
 
-type Color = tuple[float, float, float]
+type Shade = tuple[float, float, float]
 
-WHITE: Color = (0.97, 0.97, 0.96)
+WHITE: Shade = (0.97, 0.97, 0.96)
 
 # Finer than the analysis mesh, so a rounded edge shades without visible facets.
 _LINEAR_DEFLECTION = 0.01
 _ANGULAR_DEFLECTION = 0.05
+_PIXELS_PER_MM = 4.0
 _SUPERSAMPLING = 2
 _MARGIN = 12.0
 _BACKDROP_TOP = np.array([0.96, 0.96, 0.97])
@@ -39,13 +40,15 @@ _CAST_STRENGTH = 0.28
 
 
 def shaded_png(
-    colored: Sequence[tuple[Compound, Color]],
-    path: Path,
-    eye: tuple[float, float, float],
-    pixels_per_mm: float = 4.0,
-) -> None:
-    """Write a shaded picture of the colored solids seen from the direction `eye` (Z stays up)."""
-    meshes = [tessellate(solid, _LINEAR_DEFLECTION, _ANGULAR_DEFLECTION) for solid, _ in colored]
+    colored: Sequence[tuple[Compound, Shade]], path: Path, eye: tuple[float, float, float]
+) -> Path:
+    """Write a shaded picture of the colored solids seen from the direction `eye` (Z stays up).
+
+    Returns `path`.
+    """
+    meshes = [
+        tessellate_in_place(solid, _LINEAR_DEFLECTION, _ANGULAR_DEFLECTION) for solid, _ in colored
+    ]
     mesh = merged(meshes)
     # One color per triangle, in the order of the merged mesh.
     albedo = np.repeat(
@@ -55,7 +58,7 @@ def shaded_png(
     in_view = mesh.vertices @ view.T
     # Screen rows grow downward, depth grows away from the viewer.
     on_screen = in_view * np.array([1.0, -1.0, -1.0])
-    grid = Grid.around(on_screen[:, :2], 1 / (pixels_per_mm * _SUPERSAMPLING), _MARGIN)
+    grid = Grid.around(on_screen[:, :2], 1 / (_PIXELS_PER_MM * _SUPERSAMPLING), _MARGIN)
     image = depth_image(on_screen, mesh.triangles, grid)
     covered = image.triangle >= 0
     light = _light(_pixel_normals(mesh, image) @ view.T) * _crease_shadow(image.depth, grid.pixel)
@@ -63,6 +66,7 @@ def shaded_png(
     backdrop = backdrop * _cast_shadow(covered, grid.pixel)[..., None]
     picture = np.where(covered[..., None], light[..., None] * albedo[image.triangle], backdrop)
     _write_png(path, _downsample(picture))
+    return path
 
 
 def _view_axes(eye: tuple[float, float, float]) -> Array:

@@ -2,6 +2,8 @@ from dataclasses import replace
 from math import pi
 
 import pytest
+from bounding_spans import assert_spans
+from hub_builders import with_value
 
 from chillmate_case.layout import Layout
 from chillmate_case.parameters import (
@@ -22,24 +24,10 @@ def at_limit(group, limit):
     return group if limit is None else at_tolerance_limit(group, limit)
 
 
-def with_value(group, name, value):
-    return replace(group, **{name: replace(getattr(group, name), value=value)})
-
-
 def build_routed_antenna(antenna):
     """The antenna solid follows the cable route of a hub that uses this antenna."""
     params = replace(HubParameters(), antenna=antenna)
     return build_antenna(antenna, Layout(params).cable_route)
-
-
-def spans(solid):
-    box = solid.bounding_box()
-    return (box.min.X, box.max.X), (box.min.Y, box.max.Y), (box.min.Z, box.max.Z)
-
-
-def assert_spans(solid, x, y, z):
-    for measured, expected in zip(spans(solid), (x, y, z), strict=True):
-        assert measured == pytest.approx(expected, abs=BOX_TOLERANCE)
 
 
 @TOLERANCE_LIMITS
@@ -82,6 +70,7 @@ def test_board_box_follows_its_parameters(limit):
             ),
         ),
         z=(min(0, -board.usb_overhang.value), max(board.overall_length, plug_end)),
+        tolerance=BOX_TOLERANCE,
     )
 
 
@@ -163,4 +152,5 @@ def test_usb_plug_box_follows_its_parameters(limit):
         x=(-half_width, half_width),
         y=(plug.mouth_gap.value, end),
         z=(-half_thickness, half_thickness),
+        tolerance=BOX_TOLERANCE,
     )

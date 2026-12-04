@@ -6,9 +6,13 @@ import sys
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from chillmate_case.measurements import MEASUREMENTS_FILE, load_parameters, unmeasured
 from chillmate_case.parameters import HubParameters
+
+if TYPE_CHECKING:
+    from chillmate_case.validation import Report
 
 REPORT_FILE = Path("artifacts/reports/validation.json")
 EXPORT_FOLDER = Path("dist")
@@ -60,11 +64,11 @@ def _run(args: argparse.Namespace, params: HubParameters) -> tuple[object, bool]
         return {"files": [str(path) for path in files]}, True
     report = _validated(args.root, params)
     if args.command == "validate" or not report["valid"]:
-        return report, bool(report["valid"])
+        return report, report["valid"]
     return _exported(args.output or args.root / EXPORT_FOLDER, params, report), True
 
 
-def _validated(root: Path, params: HubParameters) -> dict[str, object]:
+def _validated(root: Path, params: HubParameters) -> "Report":
     from chillmate_case.validation import validate
 
     report = validate(params)
@@ -75,7 +79,7 @@ def _validated(root: Path, params: HubParameters) -> dict[str, object]:
     return report
 
 
-def _exported(output: Path, params: HubParameters, report: dict[str, object]) -> dict[str, object]:
+def _exported(output: Path, params: HubParameters, report: "Report") -> dict[str, object]:
     from chillmate_case.assembly import build_model
     from chillmate_case.export import export_model
 

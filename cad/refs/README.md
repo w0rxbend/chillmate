@@ -10,4 +10,4 @@ uv run --frozen chillmate-case unmeasured
 
 That command lists dimensions that still have no reading. The eleven requested measurements are numbered in the file. Units are millimetres.
 
-In this file, names such as `board.pcb_length` mean the ESP32 PCB. They are not the Mill module `platform/board`.
+In this file, names such as `board.pcb_length` mean the ESP32 PCB.

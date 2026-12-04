@@ -10,13 +10,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from itertools import combinations
 from math import hypot, radians, sin, sqrt
-from typing import Literal
+from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 import numpy as np
-from build123d import Compound, Cone, Cylinder, GeomType, Part, Pos, Wire
+from build123d import BoundBox, Compound, Cone, GeomType, Part, Pos, Solid, Wire
 from numpy.typing import NDArray
 
-from ._shapes import box
+from ._shapes import Span, box, span_between, upright_cylinder
 from .assembly import Model, build_model
 from .layout import SIDE_RULES, Layout
 from .mesh import (
@@ -26,7 +26,7 @@ from .mesh import (
     cast_rays,
     depth_image,
     surface_samples,
-    tessellate,
+    tessellate_in_place,
     thinnest_wall,
 )
 from .parameters import (
@@ -57,6 +57,8 @@ DEPTH_TOLERANCE = 0.03
 # deeper than the bed chamfer, shallower than any wall.
 SEAL_OVERLAP = 1.0
 BED_TOLERANCE = 1e-3
+# A facet counts as level when the cosine of its tilt is this close to 1.
+LEVEL_COSINE_SLACK = 1e-6
 MINIMUM_BED_AREA = 25.0  # mm2
 # Mesh angle (rad) for the print check, and what is left of its error: the flat facets of a
 # meshed 45 degree cone tilt up to 0.6 degrees past the limit, on slivers of under 1 mm2.
@@ -89,6 +91,39 @@ _RESTS_ALONG = {("shell", "base"): "Z"}
 _AXES = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
 
 type Measured = dict[str, object]
+
+
+class GateEntry(TypedDict):
+    """One gate in the report: what it measured if it passed, why not if it failed."""
+
+    gate: int
+    name: str
+    passed: bool
+    measured: NotRequired[Measured]
+    error: NotRequired[str]
+
+
+class VariantOutcome(TypedDict):
+    """Gate 9 for one hardware group at one end of its tolerances."""
+
+    passed: bool
+    side_mm: NotRequired[float]
+    height_mm: NotRequired[float]
+    error: NotRequired[str]
+
+
+class Report(TypedDict):
+    """What `validate` returns. The command line adds `parameters_hash`."""
+
+    valid: bool
+    units: str
+    scope: str
+    unmeasured_hardware: list[str]
+    size_mm: Measured
+    size_range_mm: Measured
+    gates: list[GateEntry]
+    parameters: dict[str, object]
+    parameters_hash: NotRequired[str]
 
 
 class GateFailure(ValueError):
@@ -179,7 +214,7 @@ def _reference_gaps(model: Model, name: str, reference: Part) -> Measured:
 
 def _unmeasured_count(params: HubParameters) -> str:
     dimensions = hardware_dimensions(params)
-    still_open = sum(dimension.evidence != "measured" for dimension in dimensions.values())
+    still_open = sum(not dimension.is_measured for dimension in dimensions.values())
     return f"{still_open} of {len(dimensions)} hardware dimensions are not measured"
 
 
@@ -257,7 +292,7 @@ def check_insertion(model: Model) -> Measured:
     Blind spot: the picture has INSERTION_PIXEL resolution, and only a straight
     path along Z is checked.
     """
-    meshes = {name: tessellate(solid) for name, solid in model.solids.items()}
+    meshes = {name: tessellate_in_place(solid) for name, solid in model.solids.items()}
     steps = {
         "board": ["shell"],
         "antenna": ["shell", "board"],
@@ -305,7 +340,7 @@ def check_walls(model: Model) -> Measured:
     reach = 2 * minimum + 2
     measured: Measured = {"sample_spacing_mm": WALL_SAMPLE_SPACING}
     for name, part in model.printed.items():
-        wall = thinnest_wall(tessellate(part), WALL_SAMPLE_SPACING, reach)
+        wall = thinnest_wall(tessellate_in_place(part), WALL_SAMPLE_SPACING, reach)
         if wall.thickness < minimum - WALL_TOLERANCE:
             where = ", ".join(f"{value:.1f}" for value in wall.point)
             raise GateFailure(
@@ -325,9 +360,20 @@ def check_closed_shell(model: Model) -> Measured:
     keyholes, and a stopper fills the port. If the air around the board is then
     cut off from the air outside, no other opening exists.
     """
-    shell, base, place = model.printed["shell"], model.printed["base"], model.layout
-    bounds = shell.bounding_box()
-    low, high = bounds.min, bounds.max
+    shell = model.printed["shell"].bounding_box()
+    pocket = _board_pocket(model, _sealed_air(model, shell))
+    leaves = _leak_directions(pocket.bounding_box(), shell)
+    if leaves:
+        raise GateFailure(
+            "the inside is open to the outside at a place that is not the port "
+            f"(the air reaches past the shell toward {', '.join(leaves)})"
+        )
+    return {"enclosed_air_mm3": round(pocket.volume, 1), "sealed": "floor and port"}
+
+
+def _sealed_air(model: Model, shell: BoundBox) -> Part:
+    """Air around the device once a floor closes the bottom and a stopper fills the port."""
+    place, low, high = model.layout, shell.min, shell.max
     across, deep, tall = ((low.X, high.X), (low.Y, high.Y), (low.Z, high.Z))
     floor = box(_widened(across, NEAR), _widened(deep, NEAR), (low.Z - NEAR, low.Z + SEAL_OVERLAP))
     port_reach = place.port_half_width + SEAL_OVERLAP
@@ -337,8 +383,12 @@ def check_closed_shell(model: Model) -> Measured:
         (low.Z - NEAR, low.Z + place.port_top_z + SEAL_OVERLAP),
     )
     world = box(_widened(across, 2 * NEAR), _widened(deep, 2 * NEAR), _widened(tall, 2 * NEAR))
-    air = world - (shell + [base, floor, stopper])
-    x, pcb_back_y, component_face_z = place.board_origin
+    return world - (model.printed["shell"] + [model.printed["base"], floor, stopper])
+
+
+def _board_pocket(model: Model, air: Part) -> Solid:
+    """The one pocket of air that holds the middle of the PCB."""
+    x, pcb_back_y, component_face_z = model.layout.board_origin
     board = model.params.board
     inside_pcb = (
         x,
@@ -348,8 +398,13 @@ def check_closed_shell(model: Model) -> Measured:
     around_board = [pocket for pocket in air.solids() if pocket.is_inside(inside_pcb)]
     if len(around_board) != 1:
         raise GateFailure("the place of the board is not in the air inside the case")
-    pocket = around_board[0].bounding_box()
-    leaves = [
+    return around_board[0]
+
+
+def _leak_directions(pocket: BoundBox, shell: BoundBox) -> list[str]:
+    """Sides on which the pocket reaches past the shell. The floor closes the bottom."""
+    low, high = shell.min, shell.max
+    return [
         direction
         for direction, outside in (
             ("-X", pocket.min.X < low.X),
@@ -360,15 +415,9 @@ def check_closed_shell(model: Model) -> Measured:
         )
         if outside
     ]
-    if leaves:
-        raise GateFailure(
-            "the inside is open to the outside at a place that is not the port "
-            f"(the air reaches past the shell toward {', '.join(leaves)})"
-        )
-    return {"enclosed_air_mm3": round(around_board[0].volume, 1), "sealed": "floor and port"}
 
 
-def _widened(span: tuple[float, float], by: float) -> tuple[float, float]:
+def _widened(span: Span, by: float) -> Span:
     return (span[0] - by, span[1] + by)
 
 
@@ -491,9 +540,8 @@ def _bearing_probe(model: Model, x: float, seat_y: float, side: int) -> Part:
     limits = model.params.base
     beside_slot = limits.keyhole_slot / 2 + model.params.manufacturing.printed_part_gap
     under_head = (limits.keyhole_head - SCREW_HEAD_EASE) / 2
-    across = sorted((x + side * beside_slot, x + side * under_head))
     return box(
-        (across[0], across[1]),
+        span_between(x + side * beside_slot, x + side * under_head),
         (seat_y - BEARING_PROBE / 2, seat_y + BEARING_PROBE / 2),
         (limits.thickness - BEARING_PROBE, limits.thickness),
     )
@@ -522,8 +570,7 @@ def _lid_screw(model: Model, x: float, y: float) -> Part:
     head = Pos(x, y, head_top + M2_HEAD_HEIGHT / 2) * Cone(
         M2_HEAD_DIAMETER / 2, M2_MAJOR / 2, M2_HEAD_HEIGHT
     )
-    shank_low = head_top + M2_HEAD_HEIGHT
-    shank = Pos(x, y, (shank_low + tip) / 2) * Cylinder(M2_MAJOR / 2, tip - shank_low)
+    shank = upright_cylinder(x, y, M2_MAJOR / 2, (head_top + M2_HEAD_HEIGHT, tip))
     return head + shank
 
 
@@ -532,13 +579,10 @@ def _screw(model: Model, x: float, y: float) -> Part:
     limits, gap = model.params.base, model.params.manufacturing.printed_part_gap
     head_z = limits.thickness + gap
     head_length = limits.keyhole_depth - 2 * gap
-    head = _along_z((limits.keyhole_head - SCREW_HEAD_EASE) / 2, (head_z, head_z + head_length))
-    shank = _along_z((limits.keyhole_slot - SCREW_SHANK_EASE) / 2, (-NEAR, head_z))
+    head_radius = (limits.keyhole_head - SCREW_HEAD_EASE) / 2
+    head = upright_cylinder(0, 0, head_radius, (head_z, head_z + head_length))
+    shank = upright_cylinder(0, 0, (limits.keyhole_slot - SCREW_SHANK_EASE) / 2, (-NEAR, head_z))
     return Pos(x, y, 0) * (head + shank)
-
-
-def _along_z(radius: float, span: tuple[float, float]) -> Part:
-    return Pos(0, 0, (span[0] + span[1]) / 2) * Cylinder(radius, span[1] - span[0])
 
 
 # ---- gate 7 ----------------------------------------------------------------------------
@@ -615,10 +659,10 @@ def check_printability(model: Model) -> Measured:
 
 def _print_check(model: Model, name: str) -> Measured:
     limits = model.params.manufacturing
-    mesh = tessellate(print_oriented(name, model.printed[name]), angular=PRINT_CHECK_ANGLE)
+    mesh = tessellate_in_place(print_oriented(name, model.printed[name]), angular=PRINT_CHECK_ANGLE)
     facing_down = -mesh.normals[:, 2]
     on_bed = mesh.corners[:, :, 2].max(axis=1) < BED_TOLERANCE
-    level = facing_down > 1 - 1e-6
+    level = facing_down > 1 - LEVEL_COSINE_SLACK
     bed_area = float(mesh.areas[on_bed & level].sum())
     if bed_area < MINIMUM_BED_AREA:
         raise GateFailure(f"{name}: only {bed_area:.1f} mm2 lie flat on the bed")
@@ -776,15 +820,19 @@ MODEL_GATES: tuple[Gate, ...] = (
 TOLERANCE_GATE = (9, "the model builds and passes at the tolerance limits")
 
 
-def run_gates(model: Model) -> list[Measured]:
+def run_gates(model: Model) -> list[GateEntry]:
     """Run gates 1 to 8, 10 and 11 on one model; a failure does not stop the others."""
-    results: list[Measured] = []
+    results: list[GateEntry] = []
     for number, name, check in MODEL_GATES:
-        entry: Measured = {"gate": number, "name": name}
         try:
-            entry.update(passed=True, measured=check(model))
+            entry: GateEntry = {
+                "gate": number,
+                "name": name,
+                "passed": True,
+                "measured": check(model),
+            }
         except GateFailure as failure:
-            entry.update(passed=False, error=str(failure))
+            entry = {"gate": number, "name": name, "passed": False, "error": str(failure)}
         results.append(entry)
     return results
 
@@ -792,24 +840,57 @@ def run_gates(model: Model) -> list[Measured]:
 _LIMITS: tuple[tuple[Literal[-1, 1], str], ...] = ((-1, "low"), (1, "high"))
 
 
-def tolerance_variants(params: HubParameters) -> dict[str, Measured]:
+class LimitMove(NamedTuple):
+    """One move of gate 9: `target` (a group, or one `group.field`) to one end of its tolerance."""
+
+    label: str
+    target: str
+    direction: Literal[-1, 1]
+
+
+# Parameters with one move applied: with_group_at_limit or with_one_at_limit.
+type _AtLimit = Callable[[HubParameters, str, Literal[-1, 1]], HubParameters]
+
+
+def group_moves() -> list[LimitMove]:
+    """Each hardware group at each end of its tolerances."""
+    return [
+        LimitMove(f"{group}_{limit}", group, direction)
+        for group in HARDWARE_GROUPS
+        for direction, limit in _LIMITS
+    ]
+
+
+def single_dimension_moves(params: HubParameters) -> list[LimitMove]:
+    """Each hardware dimension that has a tolerance, alone, at each end of it."""
+    return [
+        LimitMove(f"{name}_{limit}", name, direction)
+        for name, dimension in hardware_dimensions(params).items()
+        if dimension.tolerance > 0
+        for direction, limit in _LIMITS
+    ]
+
+
+def with_group_at_limit(
+    params: HubParameters, group: str, direction: Literal[-1, 1]
+) -> HubParameters:
+    """Parameters with every dimension of one hardware group at one end of its tolerances."""
+    return replace(params, **{group: at_tolerance_limit(getattr(params, group), direction)})
+
+
+def tolerance_variants(params: HubParameters) -> dict[str, VariantOutcome]:
     """Gate 9, whole groups: each hardware group at each end of its tolerances, every gate rerun.
 
     All dimensions of one group move together. `single_moves` moves them one at
     a time. Mixed corners in between are not covered.
     """
-    return {
-        f"{group}_{limit}": run_variant(params, group, direction)
-        for group in HARDWARE_GROUPS
-        for direction, limit in _LIMITS
-    }
+    return {move.label: run_variant(params, move.target, move.direction) for move in group_moves()}
 
 
-def run_variant(params: HubParameters, group: str, direction: Literal[-1, 1]) -> Measured:
+def run_variant(params: HubParameters, group: str, direction: Literal[-1, 1]) -> VariantOutcome:
     """Outcome of gates 1 to 8, 10 and 11 with one hardware group at one end of its tolerances."""
     try:
-        moved = at_tolerance_limit(getattr(params, group), direction)
-        model = build_model(replace(params, **{group: moved}))
+        model = build_model(with_group_at_limit(params, group, direction))
     except ValueError as error:
         return {"passed": False, "error": f"does not build: {error}"}
     failures = [
@@ -817,7 +898,7 @@ def run_variant(params: HubParameters, group: str, direction: Literal[-1, 1]) ->
         for entry in run_gates(model)
         if not entry["passed"]
     ]
-    outcome: Measured = {
+    outcome: VariantOutcome = {
         "passed": not failures,
         "side_mm": model.layout.side,
         "height_mm": round(model.layout.height, 2),
@@ -835,10 +916,8 @@ def single_moves(params: HubParameters) -> dict[str, str | None]:
     for each move why the hardware no longer fits, or None if it does.
     """
     return {
-        f"{name}_{limit}": single_move(params, name, direction)
-        for name, dimension in hardware_dimensions(params).items()
-        if dimension.tolerance > 0
-        for direction, limit in _LIMITS
+        move.label: single_move(params, move.target, move.direction)
+        for move in single_dimension_moves(params)
     }
 
 
@@ -853,30 +932,13 @@ def single_move(params: HubParameters, name: str, direction: Literal[-1, 1]) -> 
     return None
 
 
-def validate(params: HubParameters) -> Measured:
+def validate(params: HubParameters) -> Report:
     """Build the model, run every gate and return the report. `valid` is true if all pass."""
     model = build_model(params)
-    variants, singles = tolerance_variants(params), single_moves(params)
-    single_failures = {move: error for move, error in singles.items() if error}
-    number, name = TOLERANCE_GATE
-    failed = [variant for variant, outcome in variants.items() if not outcome["passed"]]
-    failed += list(single_failures)
-    sweep: Measured = {
-        "gate": number,
-        "name": name,
-        "passed": not failed,
-        "measured": {
-            "groups": variants,
-            "single_dimensions": {"moves": len(singles), "failed": single_failures},
-        },
-    }
-    if failed:
-        sweep["error"] = f"fails at {', '.join(failed)}"
-    gates = sorted([*run_gates(model), sweep], key=lambda entry: int(str(entry["gate"])))
+    sweep = _tolerance_gate(params)
+    gates = sorted([*run_gates(model), sweep], key=lambda entry: entry["gate"])
     dimensions = hardware_dimensions(params)
-    still_open = [
-        name for name, dimension in dimensions.items() if dimension.evidence != "measured"
-    ]
+    still_open = [name for name, dimension in dimensions.items() if not dimension.is_measured]
     return {
         "valid": all(entry["passed"] for entry in gates),
         "units": "mm",
@@ -890,6 +952,27 @@ def validate(params: HubParameters) -> Measured:
         "gates": gates,
         "parameters": asdict(params),
     }
+
+
+def _tolerance_gate(params: HubParameters) -> GateEntry:
+    """Gate 9: whole groups and single dimensions at their tolerance limits."""
+    variants, singles = tolerance_variants(params), single_moves(params)
+    single_failures = {move: error for move, error in singles.items() if error}
+    number, name = TOLERANCE_GATE
+    failed = [variant for variant, outcome in variants.items() if not outcome["passed"]]
+    failed += list(single_failures)
+    sweep: GateEntry = {
+        "gate": number,
+        "name": name,
+        "passed": not failed,
+        "measured": {
+            "groups": variants,
+            "single_dimensions": {"moves": len(singles), "failed": single_failures},
+        },
+    }
+    if failed:
+        sweep["error"] = f"fails at {', '.join(failed)}"
+    return sweep
 
 
 def size_budget(place: Layout) -> Measured:
@@ -930,21 +1013,14 @@ def size_range(params: HubParameters) -> Measured:
 
     Layout only, no solids: whole groups and single dimensions, each at both ends.
     """
-    moved = [
-        replace(params, **{group: at_tolerance_limit(getattr(params, group), direction)})
-        for group in HARDWARE_GROUPS
-        for direction, _ in _LIMITS
+    variants: list[tuple[_AtLimit, LimitMove]] = [
+        (with_group_at_limit, move) for move in group_moves()
     ]
-    moved += [
-        with_one_at_limit(params, name, direction)
-        for name, dimension in hardware_dimensions(params).items()
-        if dimension.tolerance > 0
-        for direction, _ in _LIMITS
-    ]
+    variants += [(with_one_at_limit, move) for move in single_dimension_moves(params)]
     sides, heights, unbuildable = [], [], 0
-    for variant in moved:
+    for at_limit, move in variants:
         try:
-            place = Layout(variant)
+            place = Layout(at_limit(params, move.target, move.direction))
         except ValueError:
             unbuildable += 1
             continue
@@ -953,6 +1029,6 @@ def size_range(params: HubParameters) -> Measured:
     return {
         "side": [min(sides), max(sides)],
         "height": [min(heights), max(heights)],
-        "variants": len(moved),
+        "variants": len(variants),
         "do_not_build": unbuildable,
     }

@@ -169,10 +169,14 @@ def test_cli_lists_unmeasured_dimensions_with_instructions(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("command", ["parameters", "unmeasured"])
-def test_cli_fails_with_one_line_when_the_file_is_missing_or_bad(tmp_path, capsys, command):
+def test_cli_fails_with_one_line_when_the_file_is_missing(tmp_path, capsys, command):
     assert main(["--root", str(tmp_path), command]) == 1
     missing = capsys.readouterr()
     assert missing.out == "" and missing.err.startswith("chillmate-case: ")
+
+
+@pytest.mark.parametrize("command", ["parameters", "unmeasured"])
+def test_cli_fails_with_one_line_when_the_file_is_bad(tmp_path, capsys, command):
     root = project_with(tmp_path, HEADER + "  board.pcb_length: {value: 0, source: calipers}\n")
     assert main(["--root", str(root), command]) == 1
     assert "pcb_length must be positive" in capsys.readouterr().err

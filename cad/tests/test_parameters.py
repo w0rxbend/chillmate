@@ -2,6 +2,7 @@ from dataclasses import FrozenInstanceError, replace
 from math import inf, nan
 
 import pytest
+from hub_builders import with_value
 
 from chillmate_case.parameters import (
     AntennaParameters,
@@ -29,10 +30,6 @@ OWNER_REQUESTS = {
     10: {"board.antenna_plug_from_end", "board.antenna_plug_from_left_edge"},
     11: {"usb_plug.body_length", "usb_plug.body_width", "usb_plug.body_thickness"},
 }
-
-
-def with_value(group, name, value):
-    return replace(group, **{name: replace(getattr(group, name), value=value)})
 
 
 def test_no_nominal_dimension_claims_to_be_measured():

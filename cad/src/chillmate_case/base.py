@@ -4,15 +4,23 @@ Built in the device frame (see layout.py). Print orientation: as it lies in the
 device, outer face on the bed, countersinks and keyhole pockets opening upward.
 """
 
-from build123d import Axis, Circle, Cone, Cylinder, Part, Pos, Rectangle, chamfer
+from build123d import Axis, Circle, Cone, Part, Pos, Rectangle, chamfer
 
-from ._shapes import OVERCUT, OVERLAP, box, centered, extruded, fuse, prism, rounded_slab
+from ._shapes import (
+    OVERCUT,
+    OVERLAP,
+    box,
+    centered,
+    extruded,
+    fuse,
+    prism,
+    rounded_slab,
+    upright_cylinder,
+)
 from .layout import Layout
-from .parameters import HubParameters
 
 
-def build_base(params: HubParameters) -> Part:
-    place = Layout(params)
+def build_base(place: Layout) -> Part:
     solid = fuse("base", [_plate(place), *_keyhole_bosses(place)])
     for seat_y in place.keyhole_seat_ys:
         solid -= _keyhole(place, seat_y)
@@ -64,11 +72,11 @@ def _lid_holes(place: Layout) -> list[Part]:
     depth = place.m2_cone_depth
     mouth, hole = base.m2_pocket / 2, base.m2_clearance / 2
     cone_height = depth + OVERCUT
-    low, high = depth - OVERLAP, place.base_top_z + OVERCUT
+    through_plate = (depth - OVERLAP, place.base_top_z + OVERCUT)
     holes = []
     for x, y in place.lid_screw_places:
         cone = Pos(x, y, -OVERCUT + cone_height / 2) * Cone(mouth + OVERCUT, hole, cone_height)
-        bore = Pos(x, y, (low + high) / 2) * Cylinder(hole, high - low)
+        bore = upright_cylinder(x, y, hole, through_plate)
         holes.append(cone + bore)
     return holes
 

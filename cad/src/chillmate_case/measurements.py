@@ -111,7 +111,7 @@ def unmeasured(params: HubParameters) -> list[dict[str, object]]:
     still_open = [
         (name, dimension)
         for name, dimension in hardware_dimensions(params).items()
-        if dimension.evidence != "measured"
+        if not dimension.is_measured
     ]
     still_open.sort(key=lambda entry: entry[1].request or inf)
     return [{"parameter": name, **asdict(dimension)} for name, dimension in still_open]

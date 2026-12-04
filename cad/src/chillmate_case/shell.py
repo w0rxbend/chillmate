@@ -4,15 +4,23 @@ Built in the device frame (see layout.py). Print orientation: upside down, the
 roof on the bed. Everything inside rises from the roof as a vertical rib.
 """
 
-from build123d import Axis, Circle, Cylinder, Part, Pos, Rectangle, Sketch, chamfer
+from build123d import Axis, Circle, Part, Pos, Rectangle, Sketch, chamfer
 
-from ._shapes import OVERCUT, OVERLAP, Span, box, extruded, fuse, rounded_slab
+from ._shapes import (
+    OVERCUT,
+    OVERLAP,
+    Span,
+    box,
+    extruded,
+    fuse,
+    rounded_slab,
+    span_between,
+    upright_cylinder,
+)
 from .layout import Layout
-from .parameters import HubParameters
 
 
-def build_shell(params: HubParameters) -> Part:
-    place = Layout(params)
+def build_shell(place: Layout) -> Part:
     form = outer_form(place)
     walls = form - _cavity(place) - _base_opening(place) - _port(place)
     inside = [*_rails(place), _front_stop(place), *_cradles(place), *_screw_bosses(place)]
@@ -73,8 +81,7 @@ def _rails(place: Layout) -> list[Part]:
     rails = []
     for side in (-1, 1):
         inner = place.board_x + side * (place.board_half_width + gap)
-        across = sorted((inner, inner + side * rib))
-        rails.append(box((across[0], across[1]), along, _hanging(place)))
+        rails.append(box(span_between(inner, inner + side * rib), along, _hanging(place)))
     return rails
 
 
@@ -114,42 +121,32 @@ def _cradle(place: Layout, sleeve_end: float, outward: int, line_z: float) -> Pa
     stop_face = sleeve_end + outward * gap
     open_end = place.base_top_z + place.params.manufacturing.printed_part_gap
     block = box(
-        _span(sleeve_end - outward * case.cradle_grip, stop_face + outward * case.rib),
+        span_between(sleeve_end - outward * case.cradle_grip, stop_face + outward * case.rib),
         (-place.inner_half - OVERLAP, axis_y + sleeve_reach + case.rib),
         (open_end, place.roof_inner_z + OVERLAP),
     )
     sleeve_slot = box(
-        _span(sleeve_end - outward * (case.cradle_grip + OVERCUT), stop_face),
+        span_between(sleeve_end - outward * (case.cradle_grip + OVERCUT), stop_face),
         (axis_y - sleeve_reach, axis_y + sleeve_reach),
         (open_end - OVERCUT, axis_z + sleeve_reach),
     )
     line_slot = box(
-        _span(sleeve_end, stop_face + outward * (case.rib + OVERCUT)),
+        span_between(sleeve_end, stop_face + outward * (case.rib + OVERCUT)),
         (axis_y - line_reach, axis_y + line_reach),
         (open_end - OVERCUT, line_z + line_reach),
     )
     return block - sleeve_slot - line_slot
 
 
-def _span(one_end: float, other_end: float) -> Span:
-    return (min(one_end, other_end), max(one_end, other_end))
-
-
 def _screw_bosses(place: Layout) -> list[Part]:
     """Boss under the roof at each lid screw. The pilot is cut after the boss is clipped."""
     radius = place.params.base.m2_boss / 2
-    low, high = place.m2_boss_z, place.roof_inner_z + OVERLAP
-    return [
-        Pos(x, y, (low + high) / 2) * Cylinder(radius, high - low)
-        for x, y in place.lid_screw_places
-    ]
+    under_roof = (place.m2_boss_z, place.roof_inner_z + OVERLAP)
+    return [upright_cylinder(x, y, radius, under_roof) for x, y in place.lid_screw_places]
 
 
 def _pilot_holes(place: Layout) -> list[Part]:
     """Tap drill for an M2 screw. Stops one pitch past the tip, so the roof stays closed."""
     radius = place.params.base.m2_pilot / 2
-    low, high = place.m2_boss_z - OVERCUT, place.m2_pilot_end_z
-    return [
-        Pos(x, y, (low + high) / 2) * Cylinder(radius, high - low)
-        for x, y in place.lid_screw_places
-    ]
+    drilled = (place.m2_boss_z - OVERCUT, place.m2_pilot_end_z)
+    return [upright_cylinder(x, y, radius, drilled) for x, y in place.lid_screw_places]

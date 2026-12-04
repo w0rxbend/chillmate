@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 from build123d import Cylinder, Pos, Rot
+from hub_builders import with_value
 
 import chillmate_case.shell as shell_module
 import chillmate_case.validation as validation_module
@@ -32,6 +33,7 @@ from chillmate_case.validation import (
     run_gates,
     run_variant,
     single_move,
+    size_range,
     validate,
 )
 
@@ -55,6 +57,13 @@ def sampled_single_moves(params):
     }
 
 
+@pytest.fixture
+def short_cable():
+    """A cable that reaches at its nominal length and at its high end, not at its low end."""
+    params = HubParameters()
+    return replace(params, antenna=with_value(params.antenna, "cable_length", 65.0))
+
+
 @pytest.fixture(scope="module")
 def report():
     with pytest.MonkeyPatch.context() as patch:
@@ -68,10 +77,6 @@ def with_printed(model, name, part):
 
 def with_reference(model, name, solid):
     return replace(model, references={**model.references, name: solid})
-
-
-def with_value(group, name, value):
-    return replace(group, **{name: replace(getattr(group, name), value=value)})
 
 
 def test_assembly_holds_every_solid_once_under_its_name(model):
@@ -115,12 +120,14 @@ def test_gate_9_passes_for_the_sampled_single_moves(report):
     assert singles == {"moves": len(SAMPLED_MOVES), "failed": {}}
 
 
-def test_gate_9_fails_when_one_shorter_cable_cannot_reach(monkeypatch):
-    params = HubParameters()
-    short = replace(params, antenna=with_value(params.antenna, "cable_length", 65.0))
-    error = single_move(short, "antenna.cable_length", -1)
+def test_single_move_names_a_shorter_cable_that_cannot_reach(short_cable):
+    error = single_move(short_cable, "antenna.cable_length", -1)
     assert error is not None and "does not build" in error and "cable_length" in error
-    assert single_move(short, "antenna.cable_length", 1) is None
+    assert single_move(short_cable, "antenna.cable_length", 1) is None
+
+
+def test_gate_9_fails_when_one_single_move_fails(short_cable, monkeypatch):
+    error = single_move(short_cable, "antenna.cable_length", -1)
     monkeypatch.setattr(validation_module, "tolerance_variants", lambda params: {})
     monkeypatch.setattr(validation_module, "run_gates", lambda model: [])
     monkeypatch.setattr(
@@ -128,7 +135,7 @@ def test_gate_9_fails_when_one_shorter_cable_cannot_reach(monkeypatch):
         "single_moves",
         lambda params: {"antenna.cable_length_-1": error},
     )
-    sweep = validate(short)["gates"][0]
+    sweep = validate(short_cable)["gates"][0]
     assert (sweep["gate"], sweep["passed"]) == (9, False)
     assert sweep["error"] == "fails at antenna.cable_length_-1"
 
@@ -146,13 +153,19 @@ def test_gate_9_rebuilds_both_ends_of_every_hardware_group(report):
     assert "side_mm" in variants["antenna_low"] and "height_mm" in variants["antenna_low"]
 
 
-def test_gate_9_reports_a_cable_that_only_fits_above_its_low_end():
-    params = HubParameters()
-    short = replace(params, antenna=with_value(params.antenna, "cable_length", 65.0))
-    outcome = run_variant(short, "antenna", -1)
+def test_gate_9_reports_a_cable_that_only_fits_above_its_low_end(short_cable):
+    outcome = run_variant(short_cable, "antenna", -1)
     assert outcome["passed"] is False
     assert "does not build" in outcome["error"]
     assert "cable_length" in outcome["error"]
+
+
+def test_size_range_counts_a_tolerance_limit_that_is_not_valid_as_not_building():
+    params = HubParameters()
+    thickness = replace(params.board.pcb_thickness, tolerance=2.0)
+    loose = replace(params, board=replace(params.board, pcb_thickness=thickness))
+    # pcb_thickness at its low end is negative: the whole-group move and the single move fail.
+    assert size_range(loose)["do_not_build"] == 2
 
 
 def test_gate_1_rejects_a_part_that_fell_into_two_solids(model):
