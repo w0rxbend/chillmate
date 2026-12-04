@@ -1,0 +1,461 @@
+{
+  "schema_version": 1,
+  "units": "mm",
+  "frames": {
+    "step": "device frame: +X right seen from the front, +Y front to back, +Z up, Z = 0 on the plane the device stands on",
+    "stl": "print orientation: bed face on Z = 0, centred in X and Y"
+  },
+  "mesh": {
+    "linear_deflection_mm": 0.02,
+    "angular_deflection_rad": 0.1,
+    "stl_binary": true
+  },
+  "printed_parts": {
+    "shell": {
+      "bed_face": "roof; the shell lies upside down, open side up",
+      "rotation_deg_xyz": [
+        180,
+        0,
+        0
+      ],
+      "printed_size_mm": [
+        80.5,
+        80.5,
+        19.16
+      ],
+      "volume_mm3": 31842.0
+    },
+    "base": {
+      "bed_face": "outer face; countersunk M2 holes and keyhole pockets point up",
+      "rotation_deg_xyz": [
+        0,
+        0,
+        0
+      ],
+      "printed_size_mm": [
+        75.6,
+        75.6,
+        8.4
+      ],
+      "volume_mm3": 16514.5
+    }
+  },
+  "reference_solids": {
+    "names": [
+      "board",
+      "antenna",
+      "usb_plug"
+    ],
+    "note": "hardware envelopes, only inside the assembly STEP, never printed"
+  },
+  "metadata": {
+    "project_version": "0.1.0",
+    "source_sha256": "f021bc0ab63054d23ee1ae28aa93ab80cffa165fa79e444cc990937558aa64d1",
+    "python_version": "3.12.16",
+    "build123d_version": "0.11.1",
+    "validation": "nominal gates 1-8, 10 and 11 passed; gate 9 fails at board_high, board.antenna_plug_from_end_high; 36 hardware dimensions are not measured",
+    "unmeasured_hardware": [
+      "board.pcb_length",
+      "board.pcb_width",
+      "board.pcb_thickness",
+      "board.component_height",
+      "board.pin_length_below_pcb",
+      "board.header_row_spacing",
+      "board.header_end_pin_offset",
+      "board.header_pitch",
+      "board.usb_span",
+      "board.usb_socket_width",
+      "board.usb_socket_depth",
+      "board.usb_socket_height",
+      "board.usb_socket_axis_height",
+      "board.usb_overhang",
+      "board.module_width",
+      "board.module_length",
+      "board.module_height",
+      "board.module_overhang",
+      "board.module_pcb_thickness",
+      "board.antenna_plug_height",
+      "board.antenna_plug_from_end",
+      "board.antenna_plug_from_left_edge",
+      "board.antenna_plug_width",
+      "board.antenna_plug_length",
+      "antenna.sleeve_length",
+      "antenna.sleeve_diameter",
+      "antenna.tip_length",
+      "antenna.cable_length",
+      "antenna.cable_diameter",
+      "antenna.cable_bend_radius",
+      "usb_plug.body_length",
+      "usb_plug.body_width",
+      "usb_plug.body_thickness",
+      "usb_plug.mouth_gap",
+      "usb_plug.strain_relief_length",
+      "usb_plug.cable_diameter"
+    ],
+    "parameters_hash": "dcef3ea447efeac56f236c6c079c01d31bb39f0280958be7632f54bf09318ef2",
+    "parameters": {
+      "board": {
+        "pcb_length": {
+          "value": 57.15,
+          "tolerance": 0.2,
+          "evidence": "manufacturer",
+          "source": "https://github.com/vcc-gnd/YD-ESP32-S3/blob/main/5-public-YD-ESP32-S3-Hardware%20info/ESP32-S3-Metric.pdf; 2250 mil, tolerance is a fabrication guess",
+          "measure": "Bare PCB, short edge to short edge. Leave out the module end that sticks out.",
+          "request": 1
+        },
+        "pcb_width": {
+          "value": 27.94,
+          "tolerance": 0.2,
+          "evidence": "manufacturer",
+          "source": "https://github.com/vcc-gnd/YD-ESP32-S3/blob/main/5-public-YD-ESP32-S3-Hardware%20info/ESP32-S3-Metric.pdf; 1100 mil, tolerance is a fabrication guess",
+          "measure": "Bare PCB, long edge to long edge.",
+          "request": 1
+        },
+        "pcb_thickness": {
+          "value": 1.6,
+          "tolerance": 0.4,
+          "evidence": "guess",
+          "source": "No public value. 1.6 mm is the common default; https://www.lcsc.com/datasheet/C720629.pdf (XUNPU TYPEC-304-BCP16) recommends 1.0 to 1.2 mm",
+          "measure": "Jaws on a bare PCB edge, clear of parts and solder.",
+          "request": 2
+        },
+        "component_height": {
+          "value": 3.26,
+          "tolerance": 0.15,
+          "evidence": "manufacturer",
+          "source": "https://www.lcsc.com/datasheet/C720629.pdf (XUNPU TYPEC-304-BCP16); the USB-C sockets are the tallest documented part",
+          "measure": "Jaws across the PCB and the tallest part on the component face, then subtract the PCB thickness.",
+          "request": 3
+        },
+        "pin_length_below_pcb": {
+          "value": 8.5,
+          "tolerance": 0.5,
+          "evidence": "typical",
+          "source": "https://www.lcsc.com/product-detail/C2337.html (2.54 mm pin header); derived: 2.5 mm plastic strip plus 6.0 mm pin",
+          "measure": "Depth rod on the pin-side PCB face between the rows, down to the pin tips. The plastic strip is included.",
+          "request": 4
+        },
+        "header_row_spacing": {
+          "value": 25.4,
+          "tolerance": 0.1,
+          "evidence": "manufacturer",
+          "source": "https://github.com/vcc-gnd/YD-ESP32-S3/blob/main/5-public-YD-ESP32-S3-Hardware%20info/ESP32-S3-Metric.pdf; 1000 mil between the two rows, centred on the board",
+          "measure": "Outside across both pin rows, minus one pin width.",
+          "request": null
+        },
+        "header_end_pin_offset": {
+          "value": 1.905,
+          "tolerance": 0.1,
+          "evidence": "manufacturer",
+          "source": "https://github.com/vcc-gnd/YD-ESP32-S3/blob/main/5-public-YD-ESP32-S3-Hardware%20info/ESP32-S3-Metric.pdf; 75 mil, same at both ends",
+          "measure": "From a short PCB edge to the centre of the nearest pin.",
+          "request": null
+        },
+        "header_pitch": {
+          "value": 2.54,
+          "tolerance": 0.0,
+          "evidence": "manufacturer",
+          "source": "https://github.com/vcc-gnd/YD-ESP32-S3/blob/main/5-public-YD-ESP32-S3-Hardware%20info/ESP32-S3-Metric.pdf; 2 x 22 pins on a 2.54 mm grid, span 53.34 mm",
+          "measure": "Outside across ten pins of one row, minus one pin width, divided by nine.",
+          "request": null
+        },
+        "usb_span": {
+          "value": 20.88,
+          "tolerance": 0.3,
+          "evidence": "manufacturer",
+          "source": "https://github.com/vcc-gnd/YD-ESP32-S3/blob/main/5-public-YD-ESP32-S3-Hardware%20info/ESP32-S3-size-pcb-ad.PcbDoc and https://www.lcsc.com/datasheet/C720629.pdf (XUNPU TYPEC-304-BCP16); derived: 11.94 mm socket spacing plus 8.94 mm socket width",
+          "measure": "Outside of one USB-C shell to the outside of the other.",
+          "request": 5
+        },
+        "usb_socket_width": {
+          "value": 8.94,
+          "tolerance": 0.15,
+          "evidence": "manufacturer",
+          "source": "https://www.lcsc.com/datasheet/C720629.pdf (XUNPU TYPEC-304-BCP16)",
+          "measure": "Outside width of one USB-C shell.",
+          "request": null
+        },
+        "usb_socket_depth": {
+          "value": 7.35,
+          "tolerance": 0.15,
+          "evidence": "manufacturer",
+          "source": "https://www.lcsc.com/datasheet/C720629.pdf (XUNPU TYPEC-304-BCP16)",
+          "measure": "One USB-C shell from its mouth to its rear end.",
+          "request": null
+        },
+        "usb_socket_height": {
+          "value": 3.26,
+          "tolerance": 0.15,
+          "evidence": "manufacturer",
+          "source": "https://www.lcsc.com/datasheet/C720629.pdf (XUNPU TYPEC-304-BCP16)",
+          "measure": "Jaws across the PCB and the top of a USB-C shell, then subtract the PCB thickness.",
+          "request": 5
+        },
+        "usb_socket_axis_height": {
+          "value": 1.68,
+          "tolerance": 0.15,
+          "evidence": "manufacturer",
+          "source": "https://www.lcsc.com/datasheet/C720629.pdf (XUNPU TYPEC-304-BCP16); derived from 3.26 total, 0.30 shell, 2.56 opening and about 0.10 standoff",
+          "measure": "From the component face of the PCB to the middle of the socket opening.",
+          "request": null
+        },
+        "usb_overhang": {
+          "value": 0.0,
+          "tolerance": 0.4,
+          "evidence": "guess",
+          "source": "https://github.com/vcc-gnd/YD-ESP32-S3/blob/main/5-public-YD-ESP32-S3-Hardware%20info/ESP32-S3-Metric.pdf and https://www.lcsc.com/datasheet/C720629.pdf (XUNPU TYPEC-304-BCP16); derived, not dimensioned. The manufacturer's photo suggests about 0.3 mm",
+          "measure": "How far the USB-C mouth sticks out past the PCB edge. Negative if it sits back from the edge.",
+          "request": 5
+        },
+        "module_width": {
+          "value": 18.0,
+          "tolerance": 0.2,
+          "evidence": "manufacturer",
+          "source": "https://www.espressif.com/sites/default/files/documentation/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf (v1.8); valid only for a genuine ESP32-S3-WROOM-1",
+          "measure": "Module across the board, over its own PCB (not the metal can).",
+          "request": null
+        },
+        "module_length": {
+          "value": 25.5,
+          "tolerance": 0.2,
+          "evidence": "manufacturer",
+          "source": "https://www.espressif.com/sites/default/files/documentation/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf (v1.8); valid only for a genuine ESP32-S3-WROOM-1",
+          "measure": "Module along the board, the end with the PCB antenna included.",
+          "request": null
+        },
+        "module_height": {
+          "value": 3.1,
+          "tolerance": 0.15,
+          "evidence": "manufacturer",
+          "source": "https://www.espressif.com/sites/default/files/documentation/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf (v1.8); shield can above the board, solder joint adds up to 0.1 mm",
+          "measure": "Jaws across the PCB and the metal can of the module, then subtract the PCB thickness.",
+          "request": null
+        },
+        "module_overhang": {
+          "value": 6.24,
+          "tolerance": 0.3,
+          "evidence": "manufacturer",
+          "source": "https://github.com/vcc-gnd/YD-ESP32-S3/blob/main/5-public-YD-ESP32-S3-Hardware%20info/ESP32-S3-Metric.pdf; derived: 63.39 mm overall minus 57.15 mm PCB",
+          "measure": "How far the module sticks out past the PCB edge opposite the USB end. 0 if it ends flush.",
+          "request": null
+        },
+        "module_pcb_thickness": {
+          "value": 0.8,
+          "tolerance": 0.1,
+          "evidence": "manufacturer",
+          "source": "https://www.espressif.com/sites/default/files/documentation/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf (v1.8); the module's own PCB",
+          "measure": "Thickness of the module where it sticks out past the board.",
+          "request": null
+        },
+        "antenna_plug_height": {
+          "value": 3.2,
+          "tolerance": 0.2,
+          "evidence": "typical",
+          "source": "https://www.farnell.com/datasheets/2795353.pdf (Hirose U.FL catalog 2018, page 4) and https://www.espressif.com/sites/default/files/documentation/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf (v1.8); derived: 2.4 mm mated height on top of the 0.8 mm module PCB. Assumes the socket sits on the module",
+          "measure": "Antenna plug seated: jaws across the PCB and the top of the plug, then subtract the PCB thickness.",
+          "request": 9
+        },
+        "antenna_plug_from_end": {
+          "value": 2.46,
+          "tolerance": 5.0,
+          "evidence": "guess",
+          "source": "No public drawing shows a socket on this module. Placeholder borrowed from the WROOM-1U in https://www.espressif.com/sites/default/files/documentation/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf (v1.8): 2.46 mm from the module end",
+          "measure": "From the PCB edge opposite the USB end to the centre of the antenna plug. Negative if the plug sits beyond that edge, on the overhanging module.",
+          "request": 10
+        },
+        "antenna_plug_from_left_edge": {
+          "value": 7.97,
+          "tolerance": 2.5,
+          "evidence": "guess",
+          "source": "No public drawing shows a socket on this module. Placeholder borrowed from the WROOM-1U in https://www.espressif.com/sites/default/files/documentation/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf (v1.8): 3.0 mm inside the long module edge",
+          "measure": "Component face up, USB sockets toward you: from the left long PCB edge to the centre of the antenna plug.",
+          "request": 10
+        },
+        "antenna_plug_width": {
+          "value": 3.0,
+          "tolerance": 0.2,
+          "evidence": "manufacturer",
+          "source": "https://www.farnell.com/datasheets/2795353.pdf (Hirose U.FL catalog 2018, page 4); tolerance is a guess",
+          "measure": "Antenna plug body, across the cable direction.",
+          "request": null
+        },
+        "antenna_plug_length": {
+          "value": 4.0,
+          "tolerance": 0.3,
+          "evidence": "manufacturer",
+          "source": "https://www.farnell.com/datasheets/2795353.pdf (Hirose U.FL catalog 2018, page 4)",
+          "measure": "From the centre of the round plug head to the end of the crimp.",
+          "request": null
+        }
+      },
+      "antenna": {
+        "sleeve_length": {
+          "value": 30.0,
+          "tolerance": 5.0,
+          "evidence": "estimated_from_photo",
+          "source": "owner's photo of the antenna on a 10 mm grid mat; similar antennas in https://fccid.io/pdf.php?id=6390712 and https://fccid.io/pdf.php?id=7480219 have 23 and 29 mm",
+          "measure": "Stiff sleeve, end to end.",
+          "request": 6
+        },
+        "sleeve_diameter": {
+          "value": 4.0,
+          "tolerance": 0.6,
+          "evidence": "typical",
+          "source": "https://fccid.io/pdf.php?id=6390712 and https://fccid.io/pdf.php?id=7480219; 3.5 mm bare tube and 4.4 mm with heat-shrink",
+          "measure": "Sleeve at its thickest point, heat-shrink included.",
+          "request": 6
+        },
+        "tip_length": {
+          "value": 25.0,
+          "tolerance": 3.0,
+          "evidence": "estimated_from_photo",
+          "source": "owner's photo of the antenna on a 10 mm grid mat; similar antennas in https://fccid.io/pdf.php?id=6390712 and https://fccid.io/pdf.php?id=7480219 have 24.5 and 26 mm",
+          "measure": "Bare tip, from the end of the sleeve to the end of the wire.",
+          "request": 7
+        },
+        "cable_length": {
+          "value": 80.0,
+          "tolerance": 10.0,
+          "evidence": "estimated_from_photo",
+          "source": "owner's photo of the antenna on a 10 mm grid mat; drawings of similar antennas show 70 to 120 mm",
+          "measure": "Cable laid straight, from the centre of the plug to the start of the sleeve.",
+          "request": 8
+        },
+        "cable_diameter": {
+          "value": 1.13,
+          "tolerance": 0.25,
+          "evidence": "typical",
+          "source": "https://www.farnell.com/datasheets/2921254.pdf (Multicomp Pro MINI-1.13); 1.13 mm is the usual u.FL pigtail cable, one of the antenna drawings uses 1.37 mm",
+          "measure": "Thin coax, across the jacket.",
+          "request": 8
+        },
+        "cable_bend_radius": {
+          "value": 6.8,
+          "tolerance": 0.0,
+          "evidence": "typical",
+          "source": "https://www.samtec.com/products/mh113-01bj1-01bj1-5000 and https://www.i-pex.com/product/micro-coaxial_twinax/bend-flex-and-twist-rqmnts (6 x cable diameter). https://www.farnell.com/datasheets/2921254.pdf (Multicomp Pro MINI-1.13) allows 4.5 mm; the real cable is not identified",
+          "measure": "Not a caliper reading. Take the minimum static bend radius from the datasheet once the antenna is identified.",
+          "request": null
+        }
+      },
+      "usb_plug": {
+        "body_length": {
+          "value": 25.0,
+          "tolerance": 10.0,
+          "evidence": "guess",
+          "source": "No datasheet. https://www.usb.org/sites/default/files/USB%20Type-C%20Spec%20R2.0%20-%20August%202019.pdf Figure 3-3 gives 35 mm as a reference length",
+          "measure": "Plug body, from the face around the metal tongue to the strain relief.",
+          "request": 11
+        },
+        "body_width": {
+          "value": 12.35,
+          "tolerance": 0.0,
+          "evidence": "standard",
+          "source": "https://www.usb.org/sites/default/files/USB%20Type-C%20Spec%20R2.0%20-%20August%202019.pdf Figure 3-3; maximum, not nominal",
+          "measure": "Plug body across its wide side.",
+          "request": 11
+        },
+        "body_thickness": {
+          "value": 6.5,
+          "tolerance": 0.0,
+          "evidence": "standard",
+          "source": "https://www.usb.org/sites/default/files/USB%20Type-C%20Spec%20R2.0%20-%20August%202019.pdf Figure 3-3; maximum, not nominal",
+          "measure": "Plug body across its thin side.",
+          "request": 11
+        },
+        "mouth_gap": {
+          "value": 0.31,
+          "tolerance": 0.2,
+          "evidence": "standard",
+          "source": "https://www.usb.org/sites/default/files/USB%20Type-C%20Spec%20R2.0%20-%20August%202019.pdf Figures 3-3 and 3-80; derived: 6.51 mm minimum exposed tongue minus 6.20 mm socket depth",
+          "measure": "Plug fully seated: gap between the socket mouth and the plug body.",
+          "request": null
+        },
+        "strain_relief_length": {
+          "value": 15.0,
+          "tolerance": 7.0,
+          "evidence": "guess",
+          "source": "No dimensioned source. The sketch in https://www.usb.org/sites/default/files/USB%20Type-C%20Spec%20R2.0%20-%20August%202019.pdf Figure 3-3 scales to about 21 mm",
+          "measure": "Flexible strain relief, from the plug body to the bare cable.",
+          "request": null
+        },
+        "cable_diameter": {
+          "value": 4.0,
+          "tolerance": 1.0,
+          "evidence": "typical",
+          "source": "No tabulated value. https://www.core77.com/posts/66282/Strain-Relief-Design-Tips-for-Durability-and-Aesthetic-Appeal speaks of 3 to 4.5 mm charging cables; https://www.usb.org/sites/default/files/USB%20Type-C%20Spec%20R2.0%20-%20August%202019.pdf Section 3.3.3 says 2 to 4 mm is typical for USB 2.0 Type-C",
+          "measure": "USB cable, across the jacket.",
+          "request": null
+        }
+      },
+      "manufacturing": {
+        "nozzle_diameter": 0.4,
+        "printed_part_gap": 0.25,
+        "board_gap": 0.4,
+        "minimum_wall": 1.6,
+        "maximum_overhang_deg": 45.0,
+        "maximum_bridge": 40.0,
+        "build_width": 180.0,
+        "build_depth": 180.0,
+        "build_height": 180.0,
+        "brim_margin": 5.0
+      },
+      "case": {
+        "port_socket": "com",
+        "shell_wall": 3.0,
+        "roof": 2.2,
+        "corner_ratio": 0.21,
+        "top_chamfer": 0.8,
+        "bed_chamfer": 0.6,
+        "rib": 1.6,
+        "antenna_offset": 3.2,
+        "antenna_gap": 0.2,
+        "cradle_grip": 3.0,
+        "port_margin": 1.0,
+        "table_clearance": 0.5,
+        "keyhole_antenna_clearance": 15.0
+      },
+      "base": {
+        "thickness": 2.8,
+        "seat_width": 0.8,
+        "nail_relief": 1.0,
+        "keyhole_head": 9.0,
+        "keyhole_slot": 4.5,
+        "keyhole_travel": 8.0,
+        "keyhole_depth": 4.0,
+        "m2_clearance": 2.4,
+        "m2_pilot": 1.6,
+        "m2_boss": 6.0,
+        "m2_pocket": 5.4,
+        "m2_length": 8.0
+      }
+    }
+  },
+  "artifacts": [
+    {
+      "path": "step/base.step",
+      "bytes": 203675,
+      "sha256": "0b50288d4e93cd4c80ffc0c8ac48e1de429da1081eab89296764127f053ccac2"
+    },
+    {
+      "path": "step/chillmate-hub.step",
+      "bytes": 690066,
+      "sha256": "f3069f2baff14bce3fda4262d69d1723e766ea6a53a03143c64481b4f500668c"
+    },
+    {
+      "path": "step/shell.step",
+      "bytes": 343835,
+      "sha256": "1501d359bae56eed6a4165f9da030a9d14b59974c9228a367a5b04b6de36c79e"
+    },
+    {
+      "path": "stl/base.stl",
+      "bytes": 364684,
+      "sha256": "59f196b4caa0c500b8566f82e7d6946f145164171dd8e4e5420539ffbe2fe858"
+    },
+    {
+      "path": "stl/shell.stl",
+      "bytes": 327884,
+      "sha256": "efec460d277510b7ff28d0a92e5d6229326d9dfcafd93efd81e148f4bdcd3efd"
+    }
+  ]
+}
