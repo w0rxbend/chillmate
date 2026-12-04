@@ -1,14 +1,13 @@
 """Shell: roof and four walls in one piece, the only part that shows.
 
 Built in the device frame (see layout.py). Print orientation: upside down, the
-roof on the bed. Everything inside rises from the roof as a vertical rib; the
-catches for the hooks are the only overhang and slope at 45 degrees.
+roof on the bed. Everything inside rises from the roof as a vertical rib.
 """
 
-from build123d import Axis, Circle, Part, Plane, Pos, Rectangle, Sketch, chamfer, mirror
+from build123d import Axis, Circle, Cylinder, Part, Pos, Rectangle, Sketch, chamfer
 
-from ._shapes import OVERCUT, OVERLAP, Span, box, extruded, fuse, prism, rounded_slab
-from .layout import BARB_CREST, CATCH_MARGIN, Layout
+from ._shapes import OVERCUT, OVERLAP, Span, box, extruded, fuse, rounded_slab
+from .layout import Layout
 from .parameters import HubParameters
 
 
@@ -16,9 +15,13 @@ def build_shell(params: HubParameters) -> Part:
     place = Layout(params)
     form = outer_form(place)
     walls = form - _cavity(place) - _base_opening(place) - _port(place)
-    inside = [*_rails(place), _front_stop(place), *_cradles(place), *_catches(place)]
+    inside = [*_rails(place), _front_stop(place), *_cradles(place), *_screw_bosses(place)]
     # Clipping to the outer form keeps a feature from showing through a rounded corner.
-    return fuse("shell", [walls, fuse("internals", inside) & form])
+    solid = fuse("shell", [walls, fuse("internals", inside) & form])
+    for hole in _pilot_holes(place):
+        solid -= hole
+    solid.label = "shell"
+    return solid
 
 
 def outer_form(place: Layout) -> Part:
@@ -132,19 +135,21 @@ def _span(one_end: float, other_end: float) -> Span:
     return (min(one_end, other_end), max(one_end, other_end))
 
 
-def _catches(place: Layout) -> list[Part]:
-    """Ridge on a side wall for each hook; both flanks at 45 degrees, like the barb."""
-    depth, top_of_crest = place.barb_height, place.catch_z
-    wall = place.inner_half
-    outline = [
-        (wall + OVERLAP, top_of_crest + depth + OVERLAP),
-        (wall - depth, top_of_crest),
-        (wall - depth, top_of_crest - BARB_CREST),
-        (wall + OVERLAP, top_of_crest - BARB_CREST - depth - OVERLAP),
+def _screw_bosses(place: Layout) -> list[Part]:
+    """Boss under the roof at each lid screw. The pilot is cut after the boss is clipped."""
+    radius = place.params.base.m2_boss / 2
+    low, high = place.m2_boss_z, place.roof_inner_z + OVERLAP
+    return [
+        Pos(x, y, (low + high) / 2) * Cylinder(radius, high - low)
+        for x, y in place.lid_screw_places
     ]
-    half_length = place.params.base.hook_width / 2 + CATCH_MARGIN
-    catches = []
-    for side, y in place.hook_places:
-        catch = prism("Y", outline, (y - half_length, y + half_length))
-        catches.append(catch if side > 0 else mirror(catch, Plane.YZ))
-    return catches
+
+
+def _pilot_holes(place: Layout) -> list[Part]:
+    """Tap drill for an M2 screw. Stops one pitch past the tip, so the roof stays closed."""
+    radius = place.params.base.m2_pilot / 2
+    low, high = place.m2_boss_z - OVERCUT, place.m2_pilot_end_z
+    return [
+        Pos(x, y, (low + high) / 2) * Cylinder(radius, high - low)
+        for x, y in place.lid_screw_places
+    ]

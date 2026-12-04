@@ -9,11 +9,11 @@ and nothing here proves strength, radio performance or light tightness.
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from itertools import combinations
-from math import radians, sin, sqrt
+from math import hypot, radians, sin, sqrt
 from typing import Literal
 
 import numpy as np
-from build123d import Compound, Cylinder, GeomType, Part, Pos, Wire
+from build123d import Compound, Cone, Cylinder, GeomType, Part, Pos, Wire
 from numpy.typing import NDArray
 
 from ._shapes import box
@@ -31,6 +31,9 @@ from .mesh import (
 )
 from .parameters import (
     HARDWARE_GROUPS,
+    M2_HEAD_DIAMETER,
+    M2_HEAD_HEIGHT,
+    M2_MAJOR,
     HubParameters,
     at_tolerance_limit,
     hardware_dimensions,
@@ -76,6 +79,10 @@ NAIL_REACH = 0.5
 # A fitted item that is held meets its holder before it has moved this far: twice the board gap,
 # more than any stated play.
 HOLD_REACH = 0.8
+# An M2 screw holds the base only when at least this much of its shank is in the shell.
+M2_BITE = 1.0  # mm3
+# A lid hole in the outer face must sit this close to its screw place.
+LID_HOLE_MATCH = 0.5
 
 # Printed parts that rest on each other, and the axis along which they do.
 _RESTS_ALONG = {("shell", "base"): "Z"}
@@ -236,8 +243,8 @@ ASSEMBLY_ORDER = (
     "board: pins down into the shell, between the two rails, USB end against the back wall",
     "antenna: lay the sleeve into its two cradles along the front wall, lay the cable loop "
     "beside the board, press the plug onto its socket",
-    "base: press the plate in until its three hooks snap; to open, put a fingernail under "
-    "its edge at the port and pull",
+    "base: set the plate on the seat and drive four M2 screws into the lid; to open, "
+    "remove the screws and lift at the port",
     "USB plug: from the back through the port, after the device stands or hangs",
 )
 
@@ -246,38 +253,24 @@ def check_insertion(model: Model) -> Measured:
     """Each item reaches its place straight down into the upturned shell, past what is in.
 
     Seen along Z from the open side, nothing fitted earlier may lie between any
-    part of the item and the opening. A snap fit is the one exception: its
-    catches may cover the item by the stated elastic interference, and the
-    layout refuses a snap whose arm would strain past maximum_snap_strain.
+    part of the item and the opening. The lid screws go in after the base is seated.
     Blind spot: the picture has INSERTION_PIXEL resolution, and only a straight
     path along Z is checked.
     """
-    place, params = model.layout, model.params
     meshes = {name: tessellate(solid) for name, solid in model.solids.items()}
-    snaps = {"base": params.base.hook_undercut}
-    strains = {"base": place.hook_strain}
     steps = {
         "board": ["shell"],
         "antenna": ["shell", "board"],
         "base": ["shell", "board", "antenna"],
     }
-    measured: Measured = {
-        "order": list(ASSEMBLY_ORDER),
-        "pixel_mm": INSERTION_PIXEL,
-        "maximum_snap_strain": params.manufacturing.maximum_snap_strain,
-    }
+    measured: Measured = {"order": list(ASSEMBLY_ORDER), "pixel_mm": INSERTION_PIXEL}
     for item, fitted_before in steps.items():
         blocked = _blocked_width(meshes[item], [meshes[name] for name in fitted_before])
-        snap = snaps.get(item, 0.0)
-        allowed = snap + 2 * INSERTION_PIXEL if snap else 0.0
-        if blocked > allowed:
+        if blocked > 0:
             raise GateFailure(
-                f"{item}: {blocked:.2f} mm of it lies behind fitted parts, allowed {allowed:.2f} mm"
+                f"{item}: {blocked:.2f} mm of it lies behind fitted parts, allowed 0.00 mm"
             )
-        entry: Measured = {"blocked_mm": round(blocked, 2), "snap_mm": snap}
-        if item in strains:
-            entry["snap_strain"] = round(strains[item], 4)
-        measured[item] = entry
+        measured[item] = {"blocked_mm": round(blocked, 2)}
     return measured
 
 
@@ -383,18 +376,62 @@ def _widened(span: tuple[float, float], by: float) -> tuple[float, float]:
 
 
 def check_keyholes(model: Model) -> Measured:
-    """Two keyholes in the base, each proven with a screw, both away from the antenna.
+    """Two keyholes and four M2 lid holes in the outer face of the base.
 
-    The screw must hang in the seat at the front end of the slot without
-    touching anything, its head must pass the entry hole, solid plate must lie
-    under the head on both sides of the slot, and the screw must keep
-    keyhole_antenna_clearance from the antenna.
+    Each keyhole is proven with a wall screw that keeps keyhole_antenna_clearance
+    from the antenna. Each lid hole is proven with an M2 screw: the head sits in
+    the countersink above the table, the shank bites the shell, and the screw
+    misses the board, the antenna and the plug.
     """
-    base, antenna = model.printed["base"], model.references["antenna"]
+    limits = model.params.base
+    openings = _outer_face_openings(model.printed["base"])
+    keyholes, lid_holes = _split_openings(openings, limits.keyhole_head)
+    if len(keyholes) != 2:
+        raise GateFailure(f"the outer face has {len(keyholes)} keyholes, expected 2")
+    if len(lid_holes) != 4:
+        raise GateFailure(f"the outer face has {len(lid_holes)} M2 holes, expected 4")
+    places = model.layout.lid_screw_places
+    _require_lid_openings(lid_holes, places)
+    measured = _prove_keyholes(model, keyholes)
+    for x, y in places:
+        _prove_lid_screw(model, x, y)
+    measured["lid_screws"] = {
+        "places_xy_mm": [[round(x, 3), round(y, 3)] for x, y in places],
+        "engagement_mm": round(model.layout.m2_engagement, 2),
+    }
+    return measured
+
+
+def _split_openings(openings: list[Wire], keyhole_head: float) -> tuple[list[Wire], list[Wire]]:
+    """Keyholes are the long openings. Anything shorter is a lid hole."""
+    keyholes: list[Wire] = []
+    lid_holes: list[Wire] = []
+    for opening in openings:
+        bounds = opening.bounding_box()
+        longer = max(bounds.size.X, bounds.size.Y)
+        (keyholes if longer >= keyhole_head else lid_holes).append(opening)
+    return keyholes, lid_holes
+
+
+def _require_lid_openings(openings: list[Wire], places: tuple[tuple[float, float], ...]) -> None:
+    pending = list(places)
+    for opening in openings:
+        # A circle's wire centre is a point on the rim. The bounding box centre is the hole.
+        bounds = opening.bounding_box().center()
+        distances = [hypot(x - bounds.X, y - bounds.Y) for x, y in pending]
+        nearest = min(range(len(distances)), key=distances.__getitem__)
+        if distances[nearest] > LID_HOLE_MATCH:
+            raise GateFailure(
+                f"M2 hole at ({bounds.X:.1f}, {bounds.Y:.1f}) is not at a screw place"
+            )
+        del pending[nearest]
+    if pending:
+        raise GateFailure("a screw place has no hole in the outer face")
+
+
+def _prove_keyholes(model: Model, openings: list[Wire]) -> Measured:
+    antenna = model.references["antenna"]
     limits, needed = model.params.base, model.params.case.keyhole_antenna_clearance
-    openings = _outer_face_openings(base)
-    if len(openings) != 2:
-        raise GateFailure(f"the outer face has {len(openings)} openings, expected 2 keyholes")
     measured: Measured = {"required_from_antenna_mm": needed}
     seats = []
     for index, opening in enumerate(sorted(openings, key=lambda wire: wire.center().Y)):
@@ -460,6 +497,34 @@ def _bearing_probe(model: Model, x: float, seat_y: float, side: int) -> Part:
         (seat_y - BEARING_PROBE / 2, seat_y + BEARING_PROBE / 2),
         (limits.thickness - BEARING_PROBE, limits.thickness),
     )
+
+
+def _prove_lid_screw(model: Model, x: float, y: float) -> None:
+    screw = _lid_screw(model, x, y)
+    if screw.bounding_box().min.Z < -DISTANCE_TOLERANCE:
+        raise GateFailure("M2 screw head stands proud of the table")
+    shared = overlap_volume(screw, model.printed["base"])
+    if shared > VOLUME_TOLERANCE:
+        raise GateFailure(f"M2 screw intersects the base by {shared:.3f} mm3")
+    bite = overlap_volume(screw, model.printed["shell"])
+    if bite <= M2_BITE:
+        raise GateFailure(f"M2 screw bites the shell by {bite:.3f} mm3")
+    for name in ("board", "antenna", "usb_plug"):
+        shared = overlap_volume(screw, model.references[name])
+        if shared > VOLUME_TOLERANCE:
+            raise GateFailure(f"M2 screw intersects {name} by {shared:.3f} mm3")
+
+
+def _lid_screw(model: Model, x: float, y: float) -> Part:
+    """M2 countersunk screw seated in the countersink, shank at the major diameter."""
+    place = model.layout
+    head_top, tip = place.m2_head_top_z, place.m2_tip_z
+    head = Pos(x, y, head_top + M2_HEAD_HEIGHT / 2) * Cone(
+        M2_HEAD_DIAMETER / 2, M2_MAJOR / 2, M2_HEAD_HEIGHT
+    )
+    shank_low = head_top + M2_HEAD_HEIGHT
+    shank = Pos(x, y, (shank_low + tip) / 2) * Cylinder(M2_MAJOR / 2, tip - shank_low)
+    return head + shank
 
 
 def _screw(model: Model, x: float, y: float) -> Part:
@@ -644,25 +709,46 @@ def check_retention(model: Model) -> Measured:
     """Every fitted item is held: pushed HOLD_REACH in any direction it meets its holder.
 
     The gaps of gate 2 only show that nothing touches. Here the base, the board
-    and the antenna are pushed each way, and a rim, seat, catch, wall, rail,
-    stop, cradle or the base plate must be in the way. Blind spot: any overlap
-    counts; the strength of what holds is not assessed.
+    and the antenna are pushed each way, and a rim, seat, wall, rail, stop,
+    cradle, the base plate or an M2 screw threaded into the shell must be in
+    the way. A head that only sits in the countersink does not count. Blind
+    spot: any overlap counts; the strength of what holds is not assessed.
     """
+    anchored = _anchored_screws(model)
     measured: Measured = {"reach_mm": HOLD_REACH}
     for item, holders in _HELD:
         measured[item] = {
-            direction: _holder(model, item, holders, direction) for direction in _DIRECTIONS
+            direction: _holder(model, item, holders, direction, anchored)
+            for direction in _DIRECTIONS
         }
     return measured
 
 
-def _holder(model: Model, item: str, holders: Sequence[str], direction: str) -> str:
-    """The printed part that stops `item` when it moves HOLD_REACH toward `direction`."""
+def _anchored_screws(model: Model) -> list[Part]:
+    """Lid screws whose thread bites the shell. One of them holds the whole plate."""
+    shell = model.printed["shell"]
+    anchored = []
+    for x, y in model.layout.lid_screw_places:
+        screw = _lid_screw(model, x, y)
+        if overlap_volume(screw, shell) > M2_BITE:
+            anchored.append(screw)
+    return anchored
+
+
+def _holder(
+    model: Model, item: str, holders: Sequence[str], direction: str, anchored: Sequence[Part]
+) -> str:
+    """What stops `item` when it moves HOLD_REACH toward `direction`."""
     step = HOLD_REACH if direction[0] == "+" else -HOLD_REACH
     moved = Pos(*(step * component for component in _AXES[direction[1]])) * model.solids[item]
     for name in holders:
         if overlap_volume(moved, model.printed[name]) > VOLUME_TOLERANCE:
             return name
+    held_by_screw = item == "base" and any(
+        overlap_volume(moved, screw) > VOLUME_TOLERANCE for screw in anchored
+    )
+    if held_by_screw:
+        return "m2_screw"
     raise GateFailure(
         f"{item}: moved {HOLD_REACH} mm toward {direction} it meets no printed part: "
         "nothing holds it there"
@@ -681,7 +767,7 @@ MODEL_GATES: tuple[Gate, ...] = (
     (3, "board, antenna and base can be put in by hand", check_insertion),
     (4, "minimum wall thickness holds", check_walls),
     (5, "the port is the only opening", check_closed_shell),
-    (6, "keyholes hold a screw and keep away from the antenna", check_keyholes),
+    (6, "keyholes and M2 lid screws hold, and keyholes keep away from the antenna", check_keyholes),
     (7, "the port takes one straight plug that clears the table", check_port),
     (8, "each part prints in its orientation without support", check_printability),
     (10, "each part fits the build volume with a brim", check_build_volume),

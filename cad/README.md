@@ -22,14 +22,14 @@ guesses. A pass is about geometry only.
 
 ## Size
 
-One flat square puck, 80.5 mm on a side and 18.56 mm tall. Corner radius
+One flat square puck, 80.5 mm on a side and 19.16 mm tall. Corner radius
 16.91 mm. It is meant for a Bambu Lab A1 mini (180 × 180 × 180 mm). The side
 is the smallest multiple of 0.5 mm that holds the hardware, and on the nominal
 values it is driven by the antenna cable loop.
 
 | Zone, bottom to top | Height (mm) | Driven by |
 | --- | --- | --- |
-| Base plate | 2.2 | `base.thickness` |
+| Base plate | 2.8 | `base.thickness` |
 | Gap under the board | 0.4 | `manufacturing.board_gap` |
 | Tallest component | 3.26 | the taller of the USB socket, module, antenna plug and `board.component_height` |
 | PCB | 1.6 | `board.pcb_thickness` |
@@ -41,8 +41,8 @@ Across the depth, front to back: front wall 3.0, antenna lane 4.05, cable turn
 and cradle 12.91, PCB 57.15, socket gap 0.4, back wall 3.0. `validate` prints
 this split as `size_mm`.
 
-Over the tolerance ends the side stays between 78.5 and 85.5 mm and the height
-between 17.51 and 19.61 mm. That range is layout only. The high end of every
+Over the tolerance ends the side stays between 79.0 and 85.5 mm and the height
+between 18.11 and 20.21 mm. That range is layout only. The high end of every
 board dimension at once does not pass the gates: the board and the antenna
 intersect, and part of the antenna sits behind the board. `validate` fails
 on that corner. The other five group corners pass.
@@ -89,8 +89,8 @@ Reference solids are never written as STL.
 
 | Part | On the bed | Size (mm) | Notes |
 | --- | --- | --- | --- |
-| `shell` | Roof. The shell lies upside down, open side up | 80.5 × 80.5 × 18.56 | 0.2 mm layers. The roof edge is a chamfer so it does not overhang |
-| `base` | Outer face. Hooks and keyhole pockets point up | inside the shell, 2.2 mm plate plus hooks | 0.2 mm layers. The hooks bend across the layers |
+| `shell` | Roof. The shell lies upside down, open side up | 80.5 × 80.5 × 19.16 | 0.2 mm layers. The roof edge is a chamfer so it does not overhang |
+| `base` | Outer face. Countersunk M2 holes and keyhole pockets point up | inside the shell, 2.8 mm plate | 0.2 mm layers. The countersinks are 45 degrees |
 
 Both parts fit a 180 mm bed with 5 mm of brim margin. The shell is turned
 180 degrees about X. The base is not turned.
@@ -100,9 +100,9 @@ Both parts fit a 180 mm bed with 5 mm of brim margin. The shell is turned
 1. Lay the shell upside down, roof on the table.
 2. Board: pins down into the shell, between the two rails, USB end against the back wall.
 3. Antenna: sleeve into the two cradles along the front wall, cable loop beside the board, plug onto its socket.
-4. Base: press the plate in until its three hooks snap. To open, put a fingernail under the edge at the port and pull.
+4. Base: set the plate on the seat. Drive four M2×8 countersunk screws through the base into the lid. To open, remove the screws and lift at the port.
 5. USB plug: in from the back through the port, after the device stands or hangs.
-6. Wall: two keyholes in the base, 33.0 mm apart. The cable hangs down from the back notch.
+6. Wall: two keyholes in the base, 32.1 mm apart. The cable hangs down from the back notch.
 
 The one port serves the COM socket. The board is shifted so that socket's axis
 is at X = 0.
@@ -117,7 +117,7 @@ is at X = 0.
 | One USB-C port | A notch in the back wall and the base, centred on the COM socket | Gate 7 |
 | Antenna inside, lying flat | Sleeve in two cradles along the front wall, cable loop beside the board | Layout, gate 2 |
 | Wall mount | Two keyholes in the base, 15 mm clear of the antenna | Gate 6 |
-| Snap-in base | Three hooks, barb 0.3 mm, strain about 1.1 % (limit 1.5 %) | Layout, gate 3, gate 11 |
+| Screwed lid | Four M2×8 countersunk screws through the base into bosses in the lid | Layout, gate 6, gate 11 |
 | No opening except the port | Top, front and both sides are closed | Gate 5 |
 
 ## The checks
@@ -129,15 +129,15 @@ rebuilds at the tolerance ends. Every check measures the placed solids.
 | --- | --- | --- | --- |
 | 1 | Each printed part is one valid closed solid | Solid count, validity, manifold, volume | |
 | 2 | No intersections, stated clearances hold | Boolean overlap and exact distance. Shell and base rest on Z and must still move 0.24 mm in X and Y | |
-| 3 | Board, antenna and base go in from the open side | Seen along Z, nothing fitted earlier lies over the item. The base hooks may cover it by `hook_undercut`. Strain is reported | Straight path only, 0.1 mm grid. Strain is a beam formula |
+| 3 | Board, antenna and base go in from the open side | Seen along Z, nothing fitted earlier lies over the item. The screws go in after the base is seated | Straight path only, 0.1 mm grid |
 | 4 | Minimum wall 1.6 mm | Rays through the material from points 2 mm apart | A thin spot smaller than the spacing |
 | 5 | The port is the only opening | Floor under the device and a stopper in the port. The air around the board must not reach outside | The lowest 1 mm and the port stopper are what close the seam |
-| 6 | Two keyholes, each able to take a screw, clear of the antenna | Openings in the outer face of the base, then a screw in each seat | |
+| 6 | Two keyholes and four M2 holes, each able to take its screw. Keyholes clear the antenna | Openings in the outer face of the base, then a screw in each | |
 | 7 | The port takes one straight plug that clears the table | Plug body keeps `port_margin`, reaches the socket within the mouth gap, stays on X = 0, and a fingernail gets under the base | One socket, the COM socket |
 | 8 | Prints without support | Flat bed face, overhang at most 45 degrees, every level face a bridge held at both ends | Bridges probed 1.5 mm apart |
 | 9 | Passes at the tolerance limits | Each hardware group at its low and high end, gates 1 to 8, 10 and 11 again. Then each dimension that has a tolerance, alone, at each end: the model must build and the hardware must keep its gaps | Single moves do not rerun gates 3 to 6, 8, 10 and 11. Mixed corners are not covered |
 | 10 | Each part fits the printer with a brim | Print-oriented size against 180 mm, minus 5 mm of brim on X and Y | |
-| 11 | What is fitted is held | Base, board and antenna are pushed 0.8 mm each way. A shell or base feature must be in the way | Any overlap counts. Strength is not assessed |
+| 11 | What is fitted is held | Base, board and antenna are pushed 0.8 mm each way. A shell or base feature, or an M2 screw that bites the shell, must be in the way | Any overlap counts. Strength is not assessed |
 
 Each check has a test that breaks the geometry on purpose and expects the
 failure (`tests/test_assembly.py`).
@@ -205,10 +205,10 @@ socket on this module. Both values are placeholders.
 1. Hardware: 36 of 36 dimensions are unmeasured. Public material says a genuine
    ESP32-S3-WROOM-1 has no antenna socket at all. Check the module first.
 2. Radio: the antenna lies next to the board. Range is not modelled.
-3. Print: nothing is printed. Clearances and the snap of the hooks are untested.
-4. Hooks: they print standing, so they bend across the layers. The strain is
-   about 1.1 % (limit 1.5 %, beam formula). PETG is the safer guess. PLA is
-   untested.
+3. Print: nothing is printed. Clearances are untested.
+4. Lid screws: ISO 10642 M2×8 countersunk. Head sizes are the standard's
+   maximums, not a measured screw. The pilot is 1.6 mm and the screw forms the
+   thread. Strength in PLA or PETG is untested.
 5. The metal tongue of the USB plug is not modelled. Keyhole screw sizes are
    what the case accepts, not a measured screw.
 
@@ -228,11 +228,10 @@ the device stands on. The back wall carries the port.
 | `export.py`, `drawing.py`, `shading.py`, `cli.py` | STEP, STL, manifest, drawings, pictures, commands |
 
 Parameters are frozen dataclasses in six groups. `board`, `antenna` and
-`usb_plug` are hardware. `manufacturing` holds the print rules and the strain
-limit. `case` and `base` hold design values: chosen, not measured, so they
-carry no evidence tag. A few small design values are constants in the code,
-for example the barb crest. The manifest covers them with `source_sha256`, a
-hash of the model code.
+`usb_plug` are hardware. `manufacturing` holds the print rules. `case` and
+`base` hold design values: chosen, not measured, so they carry no evidence
+tag. A few small design values are constants in the code, for example the M2
+head. The manifest covers them with `source_sha256`, a hash of the model code.
 
 A hardware dimension carries a value, a ± tolerance, a source, a measuring
 instruction and one evidence tag:
@@ -270,3 +269,8 @@ uv run --frozen chillmate-case validate
 nominal gates pass. The high board corner fails, as above. It runs three
 single moves of gate 9. `validate` runs every dimension that has a tolerance.
 `uv.lock` fixes the dependency versions.
+
+## See also
+
+The repo map is the [root README](../README.md). How to build each part is
+[docs/develop.html](../docs/develop.html).

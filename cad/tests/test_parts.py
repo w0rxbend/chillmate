@@ -4,8 +4,8 @@ import pytest
 
 from chillmate_case._shapes import prism
 from chillmate_case.assembly import PRINTED_PARTS, build_model
-from chillmate_case.layout import BARB_CREST, Layout
-from chillmate_case.parameters import BaseParameters, HubParameters
+from chillmate_case.layout import Layout
+from chillmate_case.parameters import M2_MAJOR, BaseParameters, HubParameters
 from chillmate_case.printing import print_oriented
 
 # OCCT pads a bounding box by about 1e-7 mm; rounded edges add a little more.
@@ -124,20 +124,17 @@ def test_the_roof_follows_the_tallest_part_whichever_it_is():
     assert Layout(tall_module).height - Layout(params).height == pytest.approx(5.0 - nominal)
 
 
-def test_hook_strain_follows_the_beam_formula_and_stays_under_the_limit():
-    params = HubParameters()
-    place = Layout(params)
-    base = params.base
-    lever = place.hook_length - base.hook_root_gusset - place.barb_height - BARB_CREST
-    expected = 1.5 * place.barb_height * base.hook_thickness / lever**2
-    assert place.hook_strain == pytest.approx(expected)
-    assert place.hook_strain < params.manufacturing.maximum_snap_strain
+def test_four_m2_screws_sit_above_the_table_and_bite_two_diameters():
+    place = Layout(HubParameters())
+    assert len(place.lid_screw_places) == 4
+    assert place.m2_head_top_z > 0
+    assert place.m2_engagement >= 2 * M2_MAJOR
 
 
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
-        ({"base": BaseParameters(hook_undercut=0.6)}, "hook strain"),
+        ({"base": BaseParameters(m2_length=3.0)}, "M2 screw"),
         ({"antenna_cable_length": 40.0}, "cable_length"),
     ],
 )

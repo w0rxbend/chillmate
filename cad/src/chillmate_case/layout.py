@@ -8,19 +8,22 @@ takes the smallest side for which every side rule holds.
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from math import acos, ceil, cos, hypot, inf, pi, sin, sqrt
+from math import acos, ceil, cos, hypot, inf, isfinite, pi, sin, sqrt
 
-from .parameters import SOCKET_SIDES, HubParameters
+from .parameters import M2_HEAD_HEIGHT, M2_MAJOR, M2_PITCH, SOCKET_SIDES, HubParameters
 
 type Point2 = tuple[float, float]
 type Point3 = tuple[float, float, float]
 
-# Flat length of a hook barb and of its catch between their two 45 degree flanks.
-BARB_CREST = 0.6
-# Each catch is this much longer than its hook at both ends.
-CATCH_MARGIN = 1.0
 # The head pocket is this much wider than the entry hole, so the two never meet at a tangent.
 KEYHOLE_EASE = 0.6
+# A boss may merge into the wall by this much instead of standing a printed gap off it.
+BOSS_BITE = 0.5
+# Extra keep-out so a boss that clears these rules still clears the solid.
+SITE_MARGIN = 0.3
+# Search step and how many steps a screw may walk off its first guess.
+WALK_STEP = 0.5
+WALK_LIMIT = 25
 # The side is a multiple of this.
 SIDE_STEP = 0.5
 MAXIMUM_SIDE = 180.0
@@ -36,7 +39,7 @@ SIDE_RULES = {
     "antenna": "antenna length between the front corners",
     "cable": "antenna cable loop beside the board, inside the wall and the front corner",
     "keyholes": "two keyhole pockets beside the board",
-    "hooks": "hooks and catches on the flat part of the side walls",
+    "screws": "four M2 bosses clear of the antenna, the board, the cable and the keyholes",
 }
 
 
@@ -366,69 +369,188 @@ class Layout:
             for along, across in self.cable_route.plan_points(CABLE_SAMPLE_SPACING)
         ]
 
-    # ---- hooks and catches -------------------------------------------------------------
+    # ---- lid screws --------------------------------------------------------------------
 
     @property
-    def barb_height(self) -> float:
-        return self.params.base.hook_undercut + self.params.manufacturing.printed_part_gap
+    def m2_cone_depth(self) -> float:
+        return self.params.base.cone_depth()
 
     @property
-    def hook_face_x(self) -> float:
-        """Outer face of a hook arm on the +X side: one printed gap inside the catch crest."""
-        return self.inner_half - self.barb_height - self.params.manufacturing.printed_part_gap
+    def m2_head_top_z(self) -> float:
+        """Top of a seated M2 head. Above the table, so the puck still sits flat."""
+        return self.m2_cone_depth - M2_HEAD_HEIGHT
 
     @property
-    def hook_inner_x(self) -> float:
-        """Where the root gusset of a hook on the +X side ends."""
-        base = self.params.base
-        return self.hook_face_x - base.hook_thickness - base.hook_root_gusset
+    def m2_tip_z(self) -> float:
+        return self.m2_head_top_z + self.params.base.m2_length
 
     @property
-    def hook_tip_z(self) -> float:
-        return self.roof_inner_z - self.params.base.hook_tip_gap
+    def m2_boss_z(self) -> float:
+        """Face of a screw boss: one printed gap above the plate."""
+        return self.base_top_z + self.params.manufacturing.printed_part_gap
 
     @property
-    def hook_length(self) -> float:
-        return self.hook_tip_z - self.base_top_z
+    def m2_pilot_end_z(self) -> float:
+        """Blind hole ends one pitch past the screw tip."""
+        return self.m2_tip_z + M2_PITCH
 
     @property
-    def barb_end_z(self) -> float:
-        """Lower end of the barb, where its rear flank meets the arm."""
-        return self.hook_tip_z - 2 * self.barb_height - BARB_CREST
+    def m2_engagement(self) -> float:
+        """How far the screw tip reaches past the face of the boss."""
+        return self.m2_tip_z - self.m2_boss_z
 
     @property
-    def catch_z(self) -> float:
-        """Upper end of the catch crest: one printed gap between its flank and the barb's."""
-        return self.barb_end_z - self.params.manufacturing.printed_part_gap * (sqrt(2) - 1)
+    def lid_screw_places(self) -> tuple[Point2, ...]:
+        """Four M2 sites. Not cached: the side search changes `side` on this same object.
 
-    @property
-    def hook_strain(self) -> float:
-        """Peak strain at the root of a hook while its barb passes the catch (beam formula).
-
-        Worst case: the base sits off centre by the printed gap, so one side bends
-        by the whole barb. The lever runs from the top of the root gusset to the
-        near end of the barb crest.
+        The cable owns the front-left corner, so that corner has no screw.
         """
-        base = self.params.base
-        lever = self.hook_length - base.hook_root_gusset - self.barb_height - BARB_CREST
-        if lever <= 0:
-            # A hook no longer than its gusset and barb cannot bend at all.
-            return inf
-        return 1.5 * self.barb_height * base.hook_thickness / lever**2
+        sites = self._screw_sites()
+        if sites is None:
+            raise ValueError(
+                "no room for an M2 screw: the wall, the antenna or a keyhole is in the way"
+            )
+        return sites
 
-    @property
-    def hook_y(self) -> float:
-        """How far from the middle the hooks stand: at the ends of the flat part of a wall."""
-        return self.flat_half - self.params.base.hook_width / 2 - CATCH_MARGIN
+    def _screw_sites(self) -> tuple[Point2, Point2, Point2, Point2] | None:
+        back_left = self._walk_arc(-1, 1)
+        back_right = self._walk_arc(1, 1)
+        front_right = self._walk_arc(1, -1)
+        left = self._walk_left()
+        if back_left is None or back_right is None or front_right is None or left is None:
+            return None
+        return (back_left, back_right, front_right, left)
 
-    @property
-    def hook_places(self) -> tuple[tuple[int, float], ...]:
-        """Wall (+1 for +X, -1 for -X) and Y of each hook.
+    def _wall_inset(self) -> float:
+        """Boss centre inside the inner wall when the boss stands a printed gap off it.
 
-        The antenna cable lies along the front half of the -X wall, so that wall
-        carries one hook only.
+        A deeper bite does not leave room for the countersink mouth inside the chamfered edge.
         """
-        return ((1, -self.hook_y), (1, self.hook_y), (-1, self.hook_y))
+        return self.params.base.m2_boss / 2 + self.params.manufacturing.printed_part_gap
+
+    def _walk_arc(self, sx: int, sy: int) -> Point2 | None:
+        """From the corner bisector toward the vertical wall, until the site is clear."""
+        radius = self.inner_radius - self._wall_inset()
+        if radius <= 0:
+            return None
+        turn = 0.0
+        for _ in range(WALK_LIMIT + 1):
+            site = self._arc_point(sx, sy, turn)
+            if self._screw_site_clear(site):
+                return site
+            turn += WALK_STEP / radius
+        return None
+
+    def _arc_point(self, sx: int, sy: int, turn: float) -> Point2:
+        """On the inner arc. `turn` (radians) leaves the bisector toward the vertical wall."""
+        step = (self.inner_radius - self._wall_inset()) / sqrt(2)
+        # Positive turn rotates toward the vertical wall: clockwise in +Y, counter-clockwise in -Y.
+        angle = -sy * turn
+        cos_a, sin_a = cos(angle), sin(angle)
+        bx, by = sx * step, sy * step
+        rx = bx * cos_a - by * sin_a
+        ry = bx * sin_a + by * cos_a
+        center = self._corner_center
+        return (sx * center + rx, sy * center + ry)
+
+    def _walk_left(self) -> Point2 | None:
+        """On the -X wall, one gap off it, just behind the cable. Walks toward the back."""
+        boss_r = self.params.base.m2_boss / 2
+        gap = self.params.manufacturing.printed_part_gap
+        x = -(self.inner_half - boss_r - gap)
+        y = max(point[1] for point in self.cable_points) + self._cable_reach + boss_r + SITE_MARGIN
+        return self._walk((x, y), (0.0, WALK_STEP))
+
+    def _walk(self, start: Point2, step: Point2) -> Point2 | None:
+        x, y = start
+        for _ in range(WALK_LIMIT + 1):
+            if self._screw_site_clear((x, y)):
+                return (x, y)
+            x += step[0]
+            y += step[1]
+        return None
+
+    def _screw_site_clear(self, point: Point2) -> bool:
+        return (
+            self._hole_in_case(point)
+            and self._pocket_in_plate(point)
+            and self._boss_meets_wall(point)
+            and self._clear_of_antenna(point)
+            and self._clear_of_board(point)
+            and self._clear_of_keyholes(point)
+        )
+
+    def _hole_in_case(self, point: Point2) -> bool:
+        """The pilot stays minimum_wall inside the outer surface."""
+        clearance = self.params.base.m2_pilot / 2 + self.params.manufacturing.minimum_wall
+        return self._inside_rounded(point, clearance, self.side / 2, self.outer_radius)
+
+    def _pocket_in_plate(self, point: Point2) -> bool:
+        """The countersink mouth stays inside the chamfered bed edge of the plate."""
+        base, case = self.params.base, self.params.case
+        inset = base.seat_width - self.params.manufacturing.printed_part_gap
+        clearance = base.m2_pocket / 2 + case.bed_chamfer
+        return self._inside_rounded(
+            point, clearance, self.inner_half + inset, self.inner_radius + inset
+        )
+
+    def _boss_meets_wall(self, point: Point2) -> bool:
+        """Stands a printed gap off the wall, or bites it. A sliver between does neither."""
+        gap = self._inner_surface_distance(point) - self.params.base.m2_boss / 2
+        return gap >= self.params.manufacturing.printed_part_gap or gap <= -BOSS_BITE
+
+    def _inner_surface_distance(self, point: Point2) -> float:
+        """How far the point sits inside the inner wall. Negative when it is outside."""
+        x, y = abs(point[0]), abs(point[1])
+        if min(x, y) > self._corner_center:
+            return self.inner_radius - hypot(x - self._corner_center, y - self._corner_center)
+        return self.inner_half - max(x, y)
+
+    def _clear_of_antenna(self, point: Point2) -> bool:
+        boss_r = self.params.base.m2_boss / 2
+        antenna, case = self.params.antenna, self.params.case
+        sleeve_r = antenna.sleeve_diameter.value / 2
+        cable_r = antenna.cable_diameter.value / 2
+        extra = case.antenna_gap + boss_r + SITE_MARGIN
+        origin_x, origin_y, _ = self.antenna_origin
+        sleeve_end = self.sleeve_end_x
+        tip_end = sleeve_end + antenna.tip_length.value
+        spans = (
+            ((origin_x, origin_y), (sleeve_end, origin_y), sleeve_r),
+            ((sleeve_end, origin_y), (tip_end, origin_y), cable_r),
+        )
+        if any(
+            _segment_distance(point, start, end) < radius + extra for start, end, radius in spans
+        ):
+            return False
+        # Samples are a step apart, so a point between two of them needs half a step of pad.
+        sample = cable_r + CABLE_SAMPLE_SPACING / 2
+        return all(
+            hypot(point[0] - x, point[1] - y) >= sample + extra for x, y in self.cable_points
+        )
+
+    def _clear_of_board(self, point: Point2) -> bool:
+        needed = self.params.base.m2_boss / 2 + self.params.manufacturing.board_gap
+        return (
+            _rect_distance(
+                point,
+                (self.board_x - self.board_half_width, self.board_x + self.board_half_width),
+                (self.board_front_y, self.pcb_back_y),
+            )
+            >= needed
+        )
+
+    def _clear_of_keyholes(self, point: Point2) -> bool:
+        if any(not isfinite(seat_y) for seat_y in self.keyhole_seat_ys):
+            return False
+        pad = self.params.manufacturing.printed_part_gap + self.params.base.m2_boss / 2
+        half = self.keyhole_boss_half
+        span_x = (self.keyhole_x - half, self.keyhole_x + half)
+        for seat_y in self.keyhole_seat_ys:
+            span_y = (seat_y - half, seat_y + self.params.base.keyhole_travel + half)
+            if _rect_distance(point, span_x, span_y) < pad:
+                return False
+        return True
 
     # ---- keyholes ----------------------------------------------------------------------
 
@@ -442,7 +564,7 @@ class Layout:
 
     @property
     def _keyhole_x_span(self) -> tuple[float, float]:
-        """Where the keyhole centre line may lie: between the +X rail and the +X hooks."""
+        """Where the keyhole centre line may lie: between the +X rail and the inner wall."""
         gap = self.params.manufacturing.printed_part_gap
         rail_outer = (
             self.board_x
@@ -451,7 +573,7 @@ class Layout:
             + self.params.case.rib
         )
         reach = self.keyhole_boss_half + gap
-        return (rail_outer + reach, self.hook_inner_x - reach)
+        return (rail_outer + reach, self.inner_half - gap - self.keyhole_boss_half)
 
     @property
     def keyhole_x(self) -> float:
@@ -492,13 +614,17 @@ class Layout:
 
     def _inside(self, point: Point2, clearance: float) -> bool:
         """Whether a circle of radius `clearance` around the point lies inside the walls."""
+        return self._inside_rounded(point, clearance, self.inner_half, self.inner_radius)
+
+    def _inside_rounded(self, point: Point2, clearance: float, half: float, radius: float) -> bool:
+        """Whether a circle around the point lies inside a rounded square."""
         x, y = abs(point[0]), abs(point[1])
-        if max(x, y) > self.inner_half - clearance:
+        if max(x, y) > half - clearance:
             return False
-        if min(x, y) <= self._corner_center:
+        corner = half - radius
+        if min(x, y) <= corner:
             return True
-        from_center = hypot(x - self._corner_center, y - self._corner_center)
-        return from_center <= self.inner_radius - clearance
+        return hypot(x - corner, y - corner) <= radius - clearance
 
     def _side_rules(self) -> dict[str, bool]:
         """Whether the current side holds the hardware, by the names of SIDE_RULES."""
@@ -524,26 +650,16 @@ class Layout:
             "board": all(self._inside(corner, board_gap) for corner in board_corners)
             and abs(self.board_x) + board_reach + case.rib <= self.inner_half,
             "antenna": all(self._inside(corner, case.antenna_gap) for corner in antenna_corners),
-            "cable": all(
-                self._inside(point, cable_clearance) and not self._at_cable_side_hook(point)
-                for point in self.cable_points
-            ),
+            "cable": all(self._inside(point, cable_clearance) for point in self.cable_points),
             "keyholes": lowest_x <= highest_x and self.keyhole_spacing >= boss_length + case.rib,
-            "hooks": self.hook_y >= base.hook_width / 2 + CATCH_MARGIN + case.rib,
+            "screws": self._screw_sites() is not None,
         }
-
-    def _at_cable_side_hook(self, point: Point2) -> bool:
-        """Whether a cable point lies where the hook on the -X wall stands."""
-        beside_hook = -self.hook_inner_x + self._cable_reach
-        along_wall = self.params.base.hook_width / 2 + CATCH_MARGIN + self._cable_reach
-        return point[0] < beside_hook and abs(point[1] - self.hook_y) < along_wall
 
     # ---- fit rules ---------------------------------------------------------------------
 
     def _fit_rules(self) -> list[tuple[bool, str]]:
         params = self.params
         board, antenna, case = params.board, params.antenna, params.case
-        strain_limit = params.manufacturing.maximum_snap_strain
         cable_radius = antenna.cable_diameter.value / 2
         rail_from_axis = (
             self.board_half_width - board.usb_socket_pitch / 2 + params.manufacturing.board_gap
@@ -577,11 +693,44 @@ class Layout:
                 "the port notch reaches a rounded corner of the back wall",
             ),
             (
-                self.hook_strain <= strain_limit,
-                f"hook strain {self.hook_strain:.4f} exceeds maximum_snap_strain: "
-                "reduce hook_undercut, hook_tip_gap or hook_root_gusset",
+                self.m2_head_top_z > 0 and self.m2_pilot_end_z < self.roof_inner_z,
+                "M2 screw: the head is proud of the table or the pilot meets the roof. "
+                "Change base.thickness or m2_length",
+            ),
+            (
+                self.m2_engagement >= 2 * M2_MAJOR,
+                "M2 screw reaches less than two diameters into the lid: lengthen m2_length",
             ),
         ]
+
+
+def _segment_distance(point: Point2, start: Point2, end: Point2) -> float:
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0:
+        return hypot(point[0] - start[0], point[1] - start[1])
+    along = ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / length_sq
+    along = min(1.0, max(0.0, along))
+    nearest_x = start[0] + along * dx
+    nearest_y = start[1] + along * dy
+    return hypot(point[0] - nearest_x, point[1] - nearest_y)
+
+
+def _rect_distance(
+    point: Point2, x_span: tuple[float, float], y_span: tuple[float, float]
+) -> float:
+    """Distance to a rectangle. Negative when the point is inside."""
+    dx = max(x_span[0] - point[0], 0.0, point[0] - x_span[1])
+    dy = max(y_span[0] - point[1], 0.0, point[1] - y_span[1])
+    if dx == 0 and dy == 0:
+        inset = min(
+            point[0] - x_span[0],
+            x_span[1] - point[0],
+            point[1] - y_span[0],
+            y_span[1] - point[1],
+        )
+        return -inset
+    return hypot(dx, dy)
 
 
 def _largest_angle(limit: float, budget: float) -> float:

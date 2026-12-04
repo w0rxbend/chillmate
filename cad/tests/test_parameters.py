@@ -213,10 +213,20 @@ def test_a_keyhole_slot_as_wide_as_the_head_is_rejected():
     [
         {"case": CaseParameters(rib=1.2)},
         {"case": CaseParameters(roof=1.2)},
-        {"base": BaseParameters(hook_thickness=1.2)},
+        {"base": BaseParameters(m2_boss=4.0)},
         {"base": BaseParameters(thickness=1.2)},
     ],
 )
 def test_every_printed_wall_respects_the_minimum_wall(thin):
     with pytest.raises(ValueError, match="minimum_wall"):
         HubParameters(**thin)
+
+
+def test_a_countersink_that_cannot_hold_the_m2_head_is_rejected():
+    with pytest.raises(ValueError, match="m2_pocket"):
+        HubParameters(base=BaseParameters(m2_pocket=2.6))
+
+
+def test_a_countersink_that_leaves_a_thin_floor_is_rejected():
+    with pytest.raises(ValueError, match="countersink"):
+        HubParameters(base=BaseParameters(thickness=2.2))

@@ -6,7 +6,7 @@ default below without also editing its evidence and source.
 """
 
 from dataclasses import dataclass, field, fields, replace
-from math import inf
+from math import inf, sqrt
 from typing import TYPE_CHECKING, Literal, get_args
 
 from ._validation import finite, nonnegative, positive
@@ -531,8 +531,6 @@ class ManufacturingParameters:
     minimum_wall: float = 1.6
     maximum_overhang_deg: float = 45.0
     maximum_bridge: float = 40.0
-    # Largest strain a snap arm may see while it bends (hooks of the base).
-    maximum_snap_strain: float = 0.015
     build_width: float = 180.0
     build_depth: float = 180.0
     build_height: float = 180.0
@@ -591,25 +589,27 @@ class CaseParameters:
             raise ValueError("top_chamfer must be smaller than roof and shell_wall")
 
 
+# ISO 10642 M2 countersunk head, actual maximums, and the coarse pitch.
+M2_MAJOR = 2.0
+M2_HEAD_DIAMETER = 4.09
+M2_HEAD_HEIGHT = 1.35
+M2_PITCH = 0.4
+
+
 @dataclass(frozen=True)
 class BaseParameters:
-    """Design values of the base plate: seat, snap hooks and keyholes. Chosen, not measured.
+    """Design values of the base plate: seat, M2 lid screws and keyholes. Chosen, not measured.
 
+    The lid screws are M2 x `m2_length` countersunk (ISO 10642). The hole is the ISO 273
+    medium clearance. The pilot is the M2 tap drill: the screw forms the thread in the plastic.
     The keyholes take a wall screw with a head up to `keyhole_head` - 1 mm across and a
     shank up to `keyhole_slot` - 0.5 mm; the owner picks screws to match.
     """
 
-    thickness: float = 2.2
+    # 2.8 mm so a 90 degree M2 countersink leaves minimum_wall above the cone.
+    thickness: float = 2.8
     # Width of the step in the shell wall that the plate rests on.
     seat_width: float = 0.8
-    hook_width: float = 6.0
-    hook_thickness: float = 1.6
-    # How far each hook barb reaches behind its catch.
-    hook_undercut: float = 0.3
-    # 45 degree gusset on the inner side of each hook root: no sharp corner where it bends most.
-    hook_root_gusset: float = 1.5
-    # From the hook tips to the underside of the roof.
-    hook_tip_gap: float = 0.5
     # 45 degree relief under the plate edge at the port, for a fingernail.
     nail_relief: float = 1.0
     keyhole_head: float = 9.0
@@ -618,6 +618,16 @@ class BaseParameters:
     keyhole_travel: float = 8.0
     # Depth of the closed pocket above the plate that takes the screw head.
     keyhole_depth: float = 4.0
+    # ISO 273 medium clearance, tap drill, boss diameter, countersink mouth, screw length.
+    m2_clearance: float = 2.4
+    m2_pilot: float = 1.6
+    m2_boss: float = 6.0
+    m2_pocket: float = 5.4
+    m2_length: float = 8.0
+
+    def cone_depth(self) -> float:
+        """Depth of the 90 degree countersink. The mouth is this much wider than the hole."""
+        return (self.m2_pocket - self.m2_clearance) / 2
 
     def __post_init__(self) -> None:
         _require_positive_numbers(self)
@@ -625,6 +635,12 @@ class BaseParameters:
             raise ValueError("keyhole_slot must be narrower than keyhole_head")
         if self.nail_relief >= self.thickness:
             raise ValueError("nail_relief must be smaller than thickness")
+        if self.m2_clearance <= M2_MAJOR:
+            raise ValueError("m2_clearance must be wider than the M2 major diameter")
+        if self.m2_pilot >= M2_MAJOR:
+            raise ValueError("m2_pilot must be narrower than the M2 major diameter")
+        if self.m2_pocket <= self.m2_clearance:
+            raise ValueError("m2_pocket must be wider than m2_clearance")
 
 
 @dataclass(frozen=True)
@@ -647,7 +663,7 @@ class HubParameters:
             ),
             "roof": case.roof,
             "rib": case.rib,
-            "hook_thickness": base.hook_thickness,
+            "M2 boss wall": (base.m2_boss - base.m2_pilot) / 2,
             "thickness": base.thickness,
         }
         for name, thickness in walls.items():
@@ -656,6 +672,12 @@ class HubParameters:
                 raise ValueError(f"{name} must not be thinner than minimum_wall")
         if case.bed_chamfer >= base.thickness:
             raise ValueError("bed_chamfer must be smaller than the base thickness")
+        depth = base.cone_depth()
+        if depth < M2_HEAD_HEIGHT:
+            raise ValueError("m2_pocket leaves the M2 head proud of the countersink")
+        # The mesh counts the cone against the plate top: the gap is the normal, not the vertical.
+        if (base.thickness - depth) * sqrt(2) < self.manufacturing.minimum_wall - 1e-9:
+            raise ValueError("countersink leaves less than minimum_wall above the cone")
 
 
 HARDWARE_GROUPS = ("board", "antenna", "usb_plug")

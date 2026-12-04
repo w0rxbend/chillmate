@@ -15,7 +15,7 @@ class PrintSetup:
 
 PRINT_SETUPS = {
     "shell": PrintSetup("roof; the shell lies upside down, open side up", (180, 0, 0)),
-    "base": PrintSetup("outer face; hooks and keyhole pockets point up", (0, 0, 0)),
+    "base": PrintSetup("outer face; countersunk M2 holes and keyhole pockets point up", (0, 0, 0)),
 }
 
 

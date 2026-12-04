@@ -1,22 +1,23 @@
-"""Base: the plate that closes the shell from below, with snap hooks and keyholes.
+"""Base: the plate that closes the shell from below, with M2 holes and keyholes.
 
 Built in the device frame (see layout.py). Print orientation: as it lies in the
-device, outer face on the bed, hooks and keyhole pockets rising from the plate.
+device, outer face on the bed, countersinks and keyhole pockets opening upward.
 """
 
-from build123d import Axis, Circle, Part, Plane, Pos, Rectangle, chamfer, mirror
+from build123d import Axis, Circle, Cone, Cylinder, Part, Pos, Rectangle, chamfer
 
 from ._shapes import OVERCUT, OVERLAP, box, centered, extruded, fuse, prism, rounded_slab
-from .layout import BARB_CREST, Layout
+from .layout import Layout
 from .parameters import HubParameters
 
 
 def build_base(params: HubParameters) -> Part:
     place = Layout(params)
-    hooks = [_hook(place, side, y) for side, y in place.hook_places]
-    solid = fuse("base", [_plate(place), *_keyhole_bosses(place), *hooks])
+    solid = fuse("base", [_plate(place), *_keyhole_bosses(place)])
     for seat_y in place.keyhole_seat_ys:
         solid -= _keyhole(place, seat_y)
+    for hole in _lid_holes(place):
+        solid -= hole
     solid.label = "base"
     return solid
 
@@ -53,29 +54,23 @@ def _nail_relief(place: Layout) -> Part:
     return prism("X", below_slope, (-half, half))
 
 
-def _hook(place: Layout, side: int, center_y: float) -> Part:
-    """Cantilever arm beside a side wall; its barb points at the wall, both flanks at 45 degrees."""
+def _lid_holes(place: Layout) -> list[Part]:
+    """Countersink from the outer face, then a clearance hole through the plate.
+
+    The cone continues past the outer face so the cut does not end on that face.
+    It is 45 degrees, so the mouth at z = 0 is still `m2_pocket`.
+    """
     base = place.params.base
-    face, tip, barb = place.hook_face_x, place.hook_tip_z, place.barb_height
-    inner, root, gusset = face - base.hook_thickness, place.base_top_z, base.hook_root_gusset
-    along = centered(center_y, base.hook_width)
-    arm = box((inner, face), along, (root - OVERLAP, tip))
-    barb_outline = [
-        (face - OVERLAP, tip),
-        (face, tip),
-        (face + barb, tip - barb),
-        (face + barb, tip - barb - BARB_CREST),
-        (face, tip - 2 * barb - BARB_CREST),
-        (face - OVERLAP, tip - 2 * barb - BARB_CREST),
-    ]
-    # The gusset lies on the inner side; the outer side must pass the catch.
-    gusset_outline = [
-        (inner - gusset - OVERLAP, root - OVERLAP),
-        (inner + OVERLAP, root + gusset + OVERLAP),
-        (inner + OVERLAP, root - OVERLAP),
-    ]
-    hook = arm + prism("Y", barb_outline, along) + prism("Y", gusset_outline, along)
-    return hook if side > 0 else mirror(hook, Plane.YZ)
+    depth = place.m2_cone_depth
+    mouth, hole = base.m2_pocket / 2, base.m2_clearance / 2
+    cone_height = depth + OVERCUT
+    low, high = depth - OVERLAP, place.base_top_z + OVERCUT
+    holes = []
+    for x, y in place.lid_screw_places:
+        cone = Pos(x, y, -OVERCUT + cone_height / 2) * Cone(mouth + OVERCUT, hole, cone_height)
+        bore = Pos(x, y, (low + high) / 2) * Cylinder(hole, high - low)
+        holes.append(cone + bore)
+    return holes
 
 
 def _keyhole_bosses(place: Layout) -> list[Part]:

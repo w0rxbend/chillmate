@@ -107,7 +107,7 @@ def test_report_lists_every_gate_and_admits_what_is_unmeasured(report):
     count = len(dimensions)
     assert f"{count} of {count} hardware dimensions are not measured" in report["scope"]
     assert report["size_mm"]["side"] == 80.5
-    assert report["size_mm"]["height"]["total"] == pytest.approx(18.56)
+    assert report["size_mm"]["height"]["total"] == pytest.approx(19.16)
 
 
 def test_gate_9_passes_for_the_sampled_single_moves(report):
@@ -190,10 +190,8 @@ def test_gate_3_rejects_a_bar_across_the_way_in(model):
         check_insertion(with_printed(model, "shell", model.printed["shell"] + bar))
 
 
-def test_gate_3_reports_the_hook_strain(model):
-    measured = check_insertion(model)
-    assert measured["base"]["snap_mm"] == model.params.base.hook_undercut
-    assert 0 < measured["base"]["snap_strain"] < measured["maximum_snap_strain"]
+def test_gate_3_reports_the_base_is_clear_to_enter(model):
+    assert check_insertion(model)["base"]["blocked_mm"] == 0
 
 
 def test_gate_4_rejects_a_fin_thinner_than_the_minimum_wall(model):
@@ -221,9 +219,9 @@ def test_gate_5_rejects_a_hole_in_a_side_wall(model):
         check_closed_shell(with_printed(model, "shell", opened))
 
 
-def test_gate_6_rejects_a_third_opening_in_the_base(model):
+def test_gate_6_rejects_an_extra_hole_in_the_base(model):
     extra = Pos(0, 0, 1) * Cylinder(2, 4)
-    with pytest.raises(GateFailure, match="3 openings"):
+    with pytest.raises(GateFailure, match="5 M2 holes"):
         check_keyholes(with_printed(model, "base", model.printed["base"] - extra))
 
 
@@ -287,12 +285,14 @@ def test_manufacturing_build_volume_still_accepts_the_a1_mini():
 def test_gate_11_holds_the_base_the_board_and_the_antenna(model):
     measured = check_retention(model)
     assert set(measured["base"]) == {"+X", "-X", "+Y", "-Y", "+Z", "-Z"}
+    assert measured["base"]["-Z"] == "m2_screw"
     assert set(measured["board"]) == {"+X", "-X", "+Y", "-Y", "+Z", "-Z"}
     assert set(measured["antenna"]) == {"+X", "-X", "+Y", "-Y", "+Z", "-Z"}
 
 
-def test_gate_11_rejects_a_shell_that_lost_its_catches(monkeypatch):
-    monkeypatch.setattr(shell_module, "_catches", lambda place: [])
+def test_gate_11_rejects_a_shell_that_lost_its_screw_bosses(monkeypatch):
+    monkeypatch.setattr(shell_module, "_screw_bosses", lambda place: [])
+    monkeypatch.setattr(shell_module, "_pilot_holes", lambda place: [])
     with pytest.raises(GateFailure, match="base: moved"):
         check_retention(build_model(HubParameters()))
 
