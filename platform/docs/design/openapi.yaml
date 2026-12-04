@@ -1,0 +1,1659 @@
+openapi: 3.1.0
+info:
+  title: Chillmate API
+  version: 1.0.0
+  description: |
+    Resource-oriented HTTP JSON API for hubs, sensors, samples, and scrapes.
+    Any client may call it. It is not a backend for one screen.
+
+    v1 has no authentication. The firmware `GET /metrics` endpoint has none
+    (`platform/docs/research/firmware-metrics.md`). This service binds to a
+    loopback interface. That bind is the access boundary. v1 defines no
+    OAuth flow, no API key, and no other credential. `security` is empty on
+    purpose. A deployment that listens on a non-loopback address breaks this
+    assumption. Every method is then open to that network, including hub
+    deletion and the server-side fetch performed by `:scrape`.
+
+    Paths are under `/v1/`. A break in the contract ships as `/v2/`. Adding
+    an optional response field is not a break. Clients must ignore response
+    fields they do not know. Removing a field, changing a type, or changing
+    the meaning of a page token is a break.
+
+    The machine-readable contract is this file. Human behavior notes are in
+    `platform/docs/design/api.md`. If a sentence there disagrees with this
+    file, this file wins.
+
+    JSON field names are `snake_case`. Resource `name` values are relative
+    resource names with no leading slash and no version
+    (https://google.aip.dev/122). The HTTP path is `/v1/` plus that name.
+    Path variables are the id segment (`hub`, `sensor`, `sample`, `scrape`),
+    not the full resource name. Collection identifiers are plural
+    (`hubs`, `sensors`, `samples`, `scrapes`).
+
+    Timestamps are RFC 3339 `date-time` values
+    (https://www.rfc-editor.org/rfc/rfc3339#section-5.6) with a timezone
+    offset. `T` and `Z` are uppercase, which that section permits a
+    profile to require. The service writes UTC and the `Z` suffix.
+    Clients may send `Z` or a numeric offset. A seconds field of 60 is
+    rejected even though the RFC 3339 grammar allows a leap second.
+    Fractional seconds are allowed on input. The service compares
+    instants.
+
+    Success bodies are `application/json`. Error bodies are
+    `application/problem+json` (RFC 9457,
+    https://www.rfc-editor.org/rfc/rfc9457). Errors never include a stack
+    trace, SQL, an exception class, or an upstream response body.
+servers:
+  - url: /
+    description: |
+      Same host as this service. v1 listens on a loopback address only.
+      The port is a deployment choice and is not part of this contract.
+security: []
+tags:
+  - name: Hub
+    description: |
+      Scrape target. Configuration. Clients may create, get, list, update,
+      and delete hubs.
+  - name: Sensor
+    description: |
+      A sensor observed on a hub. The scraper creates sensors. Clients may
+      only list and get them. Get includes the latest stored sample of each
+      metric.
+  - name: Sample
+    description: |
+      One stored gauge reading. The scraper creates samples. Clients may
+      only list and get them. History lives here, not on the sensor.
+  - name: Scrape
+    description: |
+      One recorded fetch of a hub's `/metrics` exposition. The scraper
+      creates scrapes. The only client call that creates one is
+      `POST /v1/hubs/{hub}:scrape`.
+paths:
+  /v1/hubs:
+    get:
+      operationId: listHubs
+      tags: [Hub]
+      summary: List hubs
+      description: |
+        Standard List (https://google.aip.dev/132). Returns hubs ordered by
+        hub id ascending. `page_size` and `page_token` follow AIP-132 and
+        AIP-158 (https://google.aip.dev/158). Omitted `page_size` or `0`
+        means 50. A value above 1000 is coerced to 1000. A negative value
+        is `INVALID_ARGUMENT`. A `page_token` is opaque. Clients must not
+        decode it. It is not a credential. Changing any list argument other
+        than `page_size` from the call that issued the token is
+        `INVALID_ARGUMENT`. A new `page_size` is honored. `next_page_token`
+        is present only when another page exists. It is omitted on the last
+        page. It is never an empty string. This follows AIP-132 ("must not
+        be set"). AIP-158's empty-string wording is not used.
+      parameters:
+        - $ref: "#/components/parameters/pageSize"
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: One page of hubs. The array is empty when none exist.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListHubsResponse"
+              examples:
+                lastPage:
+                  summary: One hub, no further page
+                  value:
+                    hubs:
+                      - name: hubs/hall
+                        metrics_url: http://192.168.1.50/metrics
+                        create_time: "2026-12-02T15:00:00Z"
+                        update_time: "2026-12-02T15:00:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/Internal"
+    post:
+      operationId: createHub
+      tags: [Hub]
+      summary: Create hub
+      description: |
+        Standard Create (https://google.aip.dev/133). `hub_id` is the
+        user-specified id and is a query parameter, as AIP-133 states for
+        REST. It is not a field of the resource. The body contains only
+        writable fields. `name` in the body is rejected, not ignored.
+        Duplicate `hub_id` is `ALREADY_EXISTS` (HTTP 409;
+        https://github.com/googleapis/googleapis/blob/master/google/rpc/code.proto).
+        Success is 201 with `Location` set to the HTTP path. A later GET
+        sees the hub (AIP-133 strong consistency for this configuration
+        resource). `Idempotency-Key` is optional. Without it, a retry after
+        a lost 201 is `ALREADY_EXISTS` for that same `hub_id`. Treat that
+        409 as "already created" only when this client just created that
+        id, then GET the hub.
+      parameters:
+        - $ref: "#/components/parameters/hubId"
+        - $ref: "#/components/parameters/idempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HubCreate"
+            examples:
+              hall:
+                summary: Create the hall hub
+                value:
+                  metrics_url: http://192.168.1.50/metrics
+      responses:
+        "201":
+          description: The hub was created.
+          headers:
+            Location:
+              description: HTTP path of the hub. Not the relative resource name.
+              schema:
+                type: string
+                examples:
+                  - /v1/hubs/hall
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Hub"
+              examples:
+                hall:
+                  summary: Created hub
+                  value:
+                    name: hubs/hall
+                    metrics_url: http://192.168.1.50/metrics
+                    create_time: "2026-12-02T15:00:00Z"
+                    update_time: "2026-12-02T15:00:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequestBody"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: |
+            Either the hub id is already taken (`ALREADY_EXISTS`) or the
+            same `Idempotency-Key` is still running (`ABORTED`). Read
+            `code`. Do not treat every 409 as success.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+              examples:
+                duplicate:
+                  summary: Hub id taken
+                  value:
+                    type: "tag:chillmate,2026-12-02:already-exists"
+                    title: Already exists
+                    status: 409
+                    detail: A hub with that hub_id already exists.
+                    instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                    code: ALREADY_EXISTS
+                    errors:
+                      - detail: A hub with that hub_id already exists.
+                        parameter: hub_id
+                        code: ALREADY_EXISTS
+                inFlight:
+                  summary: First create still running
+                  value:
+                    type: "tag:chillmate,2026-12-02:aborted"
+                    title: Request aborted
+                    status: 409
+                    detail: A request with this Idempotency-Key is still running.
+                    instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                    code: ABORTED
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/IdempotencyMismatch"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /v1/hubs/{hub}:
+    parameters:
+      - $ref: "#/components/parameters/hub"
+    get:
+      operationId: getHub
+      tags: [Hub]
+      summary: Get hub
+      description: |
+        Standard Get (https://google.aip.dev/131). Returns the hub. Does
+        not contact the device. A hub id that fails the id pattern is
+        `INVALID_ARGUMENT` (400), not 404. A well-formed id that is absent
+        is 404.
+      responses:
+        "200":
+          description: The hub.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Hub"
+              examples:
+                hall:
+                  summary: Hall hub
+                  value:
+                    name: hubs/hall
+                    metrics_url: http://192.168.1.50/metrics
+                    create_time: "2026-12-02T15:00:00Z"
+                    update_time: "2026-12-02T15:00:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+    patch:
+      operationId: updateHub
+      tags: [Hub]
+      summary: Update hub
+      description: |
+        Standard Update (https://google.aip.dev/134). Partial update.
+        `update_mask` is optional. Omitted means every populated writable
+        field. Today the only writable field is `metrics_url`. An empty
+        mask, or a mask omitted with an empty object, is a no-op and
+        returns the hub unchanged. `*` replaces every mutable field and
+        does not clear `name`, `create_time`, or `update_time`. Any other
+        mask value is `INVALID_ARGUMENT`. The body is the writable view,
+        not the whole resource. Unknown fields, including `name`, are
+        rejected (allow-list). A missing hub is 404. There is no
+        `allow_missing` create-on-update. The response is the full hub.
+        A later GET sees the update.
+      parameters:
+        - $ref: "#/components/parameters/updateMask"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HubPatch"
+            examples:
+              changeUrl:
+                summary: Point the hub at a new metrics URL
+                value:
+                  metrics_url: http://192.168.1.51/metrics
+      responses:
+        "200":
+          description: The hub after the update.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Hub"
+              examples:
+                updated:
+                  summary: URL changed
+                  value:
+                    name: hubs/hall
+                    metrics_url: http://192.168.1.51/metrics
+                    create_time: "2026-12-02T15:00:00Z"
+                    update_time: "2026-12-02T16:00:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequestBody"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "500":
+          $ref: "#/components/responses/Internal"
+    delete:
+      operationId: deleteHub
+      tags: [Hub]
+      summary: Delete hub
+      description: |
+        Standard Delete (https://google.aip.dev/135). Success is 204 with
+        no body (empty result). A missing hub is 404. A second delete is
+        therefore 404. The resource stays gone.
+
+        Child sensors, samples, and scrapes block the delete. AIP-135
+        requires `FAILED_PRECONDITION` when children exist and `force` is
+        not true. HTTP 400 matches `google.rpc.Code.FAILED_PRECONDITION`.
+        `force=true` deletes the hub and those children in one commit.
+        That delete is permanent. There is no undelete. A later GET of the
+        hub, or of a child, is 404.
+      parameters:
+        - $ref: "#/components/parameters/force"
+      responses:
+        "204":
+          description: The hub is gone. The body is empty.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "400":
+          description: |
+            `INVALID_ARGUMENT` when `hub` or `force` is malformed.
+            `FAILED_PRECONDITION` when the hub still has children and
+            `force` is not true. Read `code`.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+              examples:
+                children:
+                  summary: Delete blocked by children
+                  value:
+                    type: "tag:chillmate,2026-12-02:failed-precondition"
+                    title: Failed precondition
+                    status: 400
+                    detail: The hub still has sensors, samples, or scrapes. Retry with force=true to delete them, or leave the hub.
+                    instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                    code: FAILED_PRECONDITION
+                badForce:
+                  summary: force is not true or false
+                  value:
+                    type: "tag:chillmate,2026-12-02:invalid-argument"
+                    title: Invalid argument
+                    status: 400
+                    detail: force must be true or false.
+                    instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                    code: INVALID_ARGUMENT
+                    errors:
+                      - detail: force must be true or false.
+                        parameter: force
+                        code: INVALID_ARGUMENT
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+  "/v1/hubs/{hub}:scrape":
+    parameters:
+      - $ref: "#/components/parameters/hub"
+    post:
+      operationId: scrapeHub
+      tags: [Scrape]
+      summary: Scrape hub
+      description: |
+        Custom method (https://google.aip.dev/136). The colon verb is
+        `:scrape`. POST is required because the call has side effects.
+        Clients send a literal colon. The server also accepts `%3A` as the
+        same method.
+
+        The call fetches that hub's `metrics_url` and stores the result.
+        It returns the Scrape resource, including a scrape whose `state`
+        is `FAILED`. HTTP 201 means the scrape record was stored, not that
+        the gauges moved. `Location` is the scrape's HTTP path. There is
+        no `POST /v1/hubs/{hub}/scrapes`.
+
+        The fetch is synchronous. No 202. Connect timeout is 5 seconds.
+        Read timeout is 10 seconds. Redirects are not followed. A 3xx is
+        `UPSTREAM_STATUS`. The upstream body cap is 1048576 bytes. The
+        service does not log that body and does not copy it into
+        `error_detail`.
+
+        One scrape commits all of its samples or none. A failure leaves
+        previous samples in place. Gauges repeat the last stored value
+        until a later successful scrape writes a new sample
+        (`platform/docs/research/firmware-metrics.md`). A missing metric
+        line does not clear a previous sample. A sensor that disappears
+        from one exposition is not deleted.
+
+        `Idempotency-Key` is optional. Without it, a retry stores a second
+        scrape. That second scrape is a new observation, even when the
+        gauge numbers are unchanged.
+
+        Exposition rules. The upstream `Content-Type` must start with
+        `text/plain` (the firmware sends `text/plain; version=0.0.4` and
+        no charset). Sample lines are the lines documented in
+        `platform/docs/research/firmware-metrics.md`. `# HELP` and
+        `# TYPE` lines are not samples. A metric name outside the six
+        families is skipped, not a failure. A sample line that lacks
+        `name` or `mac`, a label value that contains a quote, a
+        backslash, or a newline, a `display_name` over 128 characters, a
+        `mac` over 64 characters, a body over 1048576 bytes, or any other
+        parse failure fails the whole scrape as `EXPOSITION_INVALID`.
+        No sample from that scrape is stored. The same sensor id with a
+        different `mac` than the sensor already stored on this hub is
+        `SENSOR_CONFLICT`. No sample from that scrape is stored. Every
+        sample written by one scrape shares one `observed_at`.
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
+      requestBody:
+        required: false
+        description: |
+          Omit the body, or send an empty JSON object. Do not mix those
+          two shapes across retries of the same `Idempotency-Key`. Any
+          field is `INVALID_ARGUMENT`.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmptyObject"
+            examples:
+              empty:
+                summary: Empty object
+                value: {}
+      responses:
+        "201":
+          description: |
+            The scrape record was stored. Read `state` before treating
+            gauges as fresh.
+          headers:
+            Location:
+              description: HTTP path of the scrape.
+              schema:
+                type: string
+                examples:
+                  - /v1/hubs/hall/scrapes/b2c3d4e5f67890123456
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Scrape"
+              examples:
+                succeeded:
+                  summary: Exposition stored
+                  value:
+                    name: hubs/hall/scrapes/b2c3d4e5f67890123456
+                    state: SUCCEEDED
+                    started_at: "2026-12-02T15:04:04Z"
+                    finished_at: "2026-12-02T15:04:05Z"
+                    metrics_url: http://192.168.1.50/metrics
+                    http_status: 200
+                    sensor_count: 1
+                    sample_count: 6
+                upstreamUnavailable:
+                  summary: Hub did not answer. No samples written.
+                  value:
+                    name: hubs/hall/scrapes/c3d4e5f6789012345678
+                    state: FAILED
+                    started_at: "2026-12-02T15:10:00Z"
+                    finished_at: "2026-12-02T15:10:05Z"
+                    metrics_url: http://192.168.1.50/metrics
+                    sensor_count: 0
+                    sample_count: 0
+                    error_code: UPSTREAM_UNAVAILABLE
+                    error_detail: The hub could not be reached.
+        "400":
+          $ref: "#/components/responses/BadRequestBody"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyInFlight"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/IdempotencyMismatch"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /v1/hubs/{hub}/sensors:
+    parameters:
+      - $ref: "#/components/parameters/hub"
+    get:
+      operationId: listSensors
+      tags: [Sensor]
+      summary: List sensors
+      description: |
+        Standard List. Parent is the hub in the path. A missing hub is
+        404, not an empty page. Sensors are ordered by sensor id ascending.
+        Each element is a full Sensor, including `latest_samples`, so List
+        and Get use one schema (https://google.aip.dev/121). Pagination
+        rules match List hubs.
+      parameters:
+        - $ref: "#/components/parameters/pageSize"
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: One page of sensors.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListSensorsResponse"
+              examples:
+                lastPage:
+                  summary: One sensor, latest sample of each stored metric
+                  value:
+                    sensors:
+                      - name: hubs/hall/sensors/living-room
+                        display_name: living-room
+                        mac: "A4:C1:38:02:83:F4"
+                        latest_samples:
+                          - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901234
+                            metric: mijia_temperature_celsius
+                            value: 23.4
+                            observed_at: "2026-12-02T15:04:05Z"
+                            scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                          - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901235
+                            metric: mijia_humidity_percent
+                            value: 46.7
+                            observed_at: "2026-12-02T15:04:05Z"
+                            scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                          - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901236
+                            metric: mijia_battery_percent
+                            value: 87
+                            observed_at: "2026-12-02T15:04:05Z"
+                            scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                          - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901237
+                            metric: mijia_weight_kilograms
+                            value: 71.5
+                            observed_at: "2026-12-02T15:04:05Z"
+                            scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                          - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901238
+                            metric: mijia_rssi_dbm
+                            value: -70
+                            observed_at: "2026-12-02T15:04:05Z"
+                            scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                          - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901239
+                            metric: mijia_reading_age_seconds
+                            value: 12
+                            observed_at: "2026-12-02T15:04:05Z"
+                            scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /v1/hubs/{hub}/sensors/{sensor}:
+    parameters:
+      - $ref: "#/components/parameters/hub"
+      - $ref: "#/components/parameters/sensor"
+    get:
+      operationId: getSensor
+      tags: [Sensor]
+      summary: Get sensor
+      description: |
+        Standard Get. Does not contact the device and does not create a
+        scrape. `latest_samples` holds the newest stored Sample for each
+        metric that has one. The schema of each element is Sample, the
+        same schema List and Get use on the samples collection. Metrics
+        the sensor has never reported are omitted. The array is ordered
+        as the firmware families are written: temperature, humidity,
+        battery, weight, RSSI, age. A thermometer that has never sent
+        weight has no weight element.
+
+        `mijia_reading_age_seconds` is the number stored at scrape time.
+        It does not tick on this GET. The exposition recomputes age on
+        each firmware GET. This API does not. Use `observed_at` to judge
+        how old the stored gauge is.
+
+        History is not in this resource. Read the samples collection.
+      responses:
+        "200":
+          description: The sensor and its latest stored sample per metric.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Sensor"
+              examples:
+                livingRoom:
+                  summary: Latest sample of each metric from the quoted firmware body
+                  value:
+                    name: hubs/hall/sensors/living-room
+                    display_name: living-room
+                    mac: "A4:C1:38:02:83:F4"
+                    latest_samples:
+                      - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901234
+                        metric: mijia_temperature_celsius
+                        value: 23.4
+                        observed_at: "2026-12-02T15:04:05Z"
+                        scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                      - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901235
+                        metric: mijia_humidity_percent
+                        value: 46.7
+                        observed_at: "2026-12-02T15:04:05Z"
+                        scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                      - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901236
+                        metric: mijia_battery_percent
+                        value: 87
+                        observed_at: "2026-12-02T15:04:05Z"
+                        scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                      - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901237
+                        metric: mijia_weight_kilograms
+                        value: 71.5
+                        observed_at: "2026-12-02T15:04:05Z"
+                        scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                      - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901238
+                        metric: mijia_rssi_dbm
+                        value: -70
+                        observed_at: "2026-12-02T15:04:05Z"
+                        scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                      - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901239
+                        metric: mijia_reading_age_seconds
+                        value: 12
+                        observed_at: "2026-12-02T15:04:05Z"
+                        scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /v1/hubs/{hub}/sensors/{sensor}/samples:
+    parameters:
+      - $ref: "#/components/parameters/hub"
+      - $ref: "#/components/parameters/sensor"
+    get:
+      operationId: listSamples
+      tags: [Sample]
+      summary: List samples
+      description: |
+        Standard List of stored history. A missing hub or sensor is 404.
+        Filters `metric`, `interval_start`, and `interval_end` are
+        optional. They are extra list fields required by this API. AIP-132
+        says a List should not add optional fields beyond pagination.
+        These three are the exception.
+
+        `interval_start` is inclusive. `interval_end` is exclusive.
+        Comparison is on `observed_at`. Either bound may be omitted. If
+        both are set and `interval_end` is earlier than `interval_start`,
+        the call is `INVALID_ARGUMENT`. Equal bounds are a valid empty
+        range and return no samples.
+
+        Order is `observed_at` ascending, then `metric` ascending, then
+        sample id ascending. Pagination rules match List hubs. The token
+        also binds `metric` and both interval bounds.
+      parameters:
+        - $ref: "#/components/parameters/metric"
+        - $ref: "#/components/parameters/intervalStart"
+        - $ref: "#/components/parameters/intervalEnd"
+        - $ref: "#/components/parameters/pageSize"
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: One page of samples.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListSamplesResponse"
+              examples:
+                hasNext:
+                  summary: Temperature history, more remain
+                  value:
+                    samples:
+                      - name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901234
+                        metric: mijia_temperature_celsius
+                        value: 23.4
+                        observed_at: "2026-12-02T15:04:05Z"
+                        scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+                    next_page_token: Af9k2QmL8s
+                lastPage:
+                  summary: Last page omits next_page_token
+                  value:
+                    samples:
+                      - name: hubs/hall/sensors/living-room/samples/d4e5f6789012345678ab
+                        metric: mijia_temperature_celsius
+                        value: 23.4
+                        observed_at: "2026-12-02T16:04:05Z"
+                        scrape: hubs/hall/scrapes/e5f6789012345678abcd
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /v1/hubs/{hub}/sensors/{sensor}/samples/{sample}:
+    parameters:
+      - $ref: "#/components/parameters/hub"
+      - $ref: "#/components/parameters/sensor"
+      - $ref: "#/components/parameters/sample"
+    get:
+      operationId: getSample
+      tags: [Sample]
+      summary: Get sample
+      description: |
+        Standard Get of one immutable sample. The body does not change
+        after it is stored. A missing parent or sample is 404.
+      responses:
+        "200":
+          description: The sample.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              description: |
+                Samples are immutable. Clients and private caches may
+                retain this response. They must not reuse the header on
+                a sensor or a list.
+              schema:
+                type: string
+                examples:
+                  - private, max-age=31536000, immutable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Sample"
+              examples:
+                temperature:
+                  summary: One temperature sample
+                  value:
+                    name: hubs/hall/sensors/living-room/samples/a1b2c3d4e5f678901234
+                    metric: mijia_temperature_celsius
+                    value: 23.4
+                    observed_at: "2026-12-02T15:04:05Z"
+                    scrape: hubs/hall/scrapes/b2c3d4e5f67890123456
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /v1/hubs/{hub}/scrapes:
+    parameters:
+      - $ref: "#/components/parameters/hub"
+    get:
+      operationId: listScrapes
+      tags: [Scrape]
+      summary: List scrapes
+      description: |
+        Standard List. A missing hub is 404. Order is `started_at`
+        descending, then scrape id descending. Pagination rules match
+        List hubs. This list does not embed samples.
+      parameters:
+        - $ref: "#/components/parameters/pageSize"
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: One page of scrapes.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListScrapesResponse"
+              examples:
+                lastPage:
+                  summary: Newest scrape only
+                  value:
+                    scrapes:
+                      - name: hubs/hall/scrapes/b2c3d4e5f67890123456
+                        state: SUCCEEDED
+                        started_at: "2026-12-02T15:04:04Z"
+                        finished_at: "2026-12-02T15:04:05Z"
+                        metrics_url: http://192.168.1.50/metrics
+                        http_status: 200
+                        sensor_count: 1
+                        sample_count: 6
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /v1/hubs/{hub}/scrapes/{scrape}:
+    parameters:
+      - $ref: "#/components/parameters/hub"
+      - $ref: "#/components/parameters/scrape"
+    get:
+      operationId: getScrape
+      tags: [Scrape]
+      summary: Get scrape
+      description: |
+        Standard Get. Does not contact the device. Does not embed samples.
+        Samples from this scrape are found by listing samples and reading
+        each sample's `scrape` field, or by using the scrape's
+        `started_at` and `finished_at` as a hint for `interval_start` and
+        `interval_end`. Those bounds are not a guaranteed exact filter.
+        The sample's `scrape` field is exact.
+      responses:
+        "200":
+          description: The scrape.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Scrape"
+              examples:
+                succeeded:
+                  summary: Stored exposition
+                  value:
+                    name: hubs/hall/scrapes/b2c3d4e5f67890123456
+                    state: SUCCEEDED
+                    started_at: "2026-12-02T15:04:04Z"
+                    finished_at: "2026-12-02T15:04:05Z"
+                    metrics_url: http://192.168.1.50/metrics
+                    http_status: 200
+                    sensor_count: 1
+                    sample_count: 6
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+components:
+  parameters:
+    hub:
+      name: hub
+      in: path
+      required: true
+      description: Hub id. Last segment of `hubs/{hub}`.
+      schema:
+        $ref: "#/components/schemas/HubId"
+      examples:
+        hall:
+          value: hall
+    sensor:
+      name: sensor
+      in: path
+      required: true
+      description: Sensor id. Last segment of `.../sensors/{sensor}`.
+      schema:
+        $ref: "#/components/schemas/SensorId"
+      examples:
+        livingRoom:
+          value: living-room
+    sample:
+      name: sample
+      in: path
+      required: true
+      description: Sample id. Server-assigned. Opaque to clients.
+      schema:
+        $ref: "#/components/schemas/OpaqueId"
+      examples:
+        one:
+          value: a1b2c3d4e5f678901234
+    scrape:
+      name: scrape
+      in: path
+      required: true
+      description: Scrape id. Server-assigned. Opaque to clients.
+      schema:
+        $ref: "#/components/schemas/OpaqueId"
+      examples:
+        one:
+          value: b2c3d4e5f67890123456
+    hubId:
+      name: hub_id
+      in: query
+      required: true
+      description: |
+        User-specified hub id (AIP-133). 4 to 63 characters. Lowercase
+        letters, digits, and hyphens. Must start with a letter and end
+        with a letter or digit. No uppercase. AIP-122 says resource ids
+        should use DNS characters and should not use uppercase
+        (https://google.aip.dev/122, RFC 1123).
+      schema:
+        $ref: "#/components/schemas/HubId"
+      examples:
+        hall:
+          value: hall
+    pageSize:
+      name: page_size
+      in: query
+      required: false
+      description: |
+        Maximum number of resources in this page. Not required (AIP-158).
+        Omitted or `0` selects the default 50. The server coerces a value
+        above 1000 down to 1000. A negative value, a fraction, or a
+        non-integer is `INVALID_ARGUMENT` (AIP-132). The default may change
+        in a later minor revision. The maximum 1000 will not shrink inside
+        v1.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 2147483647
+        default: 50
+      examples:
+        defaultSize:
+          value: 50
+    pageToken:
+      name: page_token
+      in: query
+      required: false
+      description: |
+        Opaque continuation from `next_page_token`. Not required. Not a
+        credential. Clients must not parse it. Base64 of a readable cursor
+        is not an allowed server implementation
+        (https://google.aip.dev/158). A token from another list, another
+        parent, or another filter set is `INVALID_ARGUMENT`.
+      schema:
+        type: string
+        maxLength: 2048
+        pattern: "^[A-Za-z0-9_-]*$"
+      examples:
+        next:
+          value: Af9k2QmL8s
+    metric:
+      name: metric
+      in: query
+      required: false
+      description: |
+        If set, only samples of this metric. Names match the firmware
+        families in `platform/docs/research/firmware-metrics.md`. Units
+        live in the name. There is no unit field.
+      schema:
+        $ref: "#/components/schemas/Metric"
+      examples:
+        temperature:
+          value: mijia_temperature_celsius
+    intervalStart:
+      name: interval_start
+      in: query
+      required: false
+      description: |
+        Inclusive lower bound on `observed_at`. RFC 3339 with an offset.
+      schema:
+        $ref: "#/components/schemas/Timestamp"
+      examples:
+        start:
+          value: "2026-12-02T15:00:00Z"
+    intervalEnd:
+      name: interval_end
+      in: query
+      required: false
+      description: |
+        Exclusive upper bound on `observed_at`. RFC 3339 with an offset.
+      schema:
+        $ref: "#/components/schemas/Timestamp"
+      examples:
+        end:
+          value: "2026-12-02T16:00:00Z"
+    updateMask:
+      name: update_mask
+      in: query
+      required: false
+      description: |
+        AIP-134 field mask. Omitted means all populated writable fields.
+        Empty means no-op. `metrics_url` updates that field. `*` replaces
+        every mutable field. No other value is valid.
+      schema:
+        type: string
+        pattern: "^(\\*|metrics_url)?$"
+      examples:
+        url:
+          value: metrics_url
+    force:
+      name: force
+      in: query
+      required: false
+      description: |
+        AIP-135 cascade switch. Omitted or `false` refuses to delete a hub
+        that still has sensors, samples, or scrapes. `true` deletes those
+        children with the hub. The only accepted literals are `true` and
+        `false`.
+      schema:
+        type: boolean
+        default: false
+      examples:
+        cascade:
+          value: true
+    idempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Optional on `POST /v1/hubs` and `POST /v1/hubs/{hub}:scrape`.
+        Lowercase UUID. The first request is stored with the HTTP method,
+        path, raw query, and raw body. The store write and the side effect
+        commit together. TTL is 24 hours from when the first request is
+        received. A finished retry with the same key and the same request
+        bytes replays the stored status and body and does not repeat the
+        side effect. A retry while the first call is still running is
+        `ABORTED` (HTTP 409). The same key with different request bytes is
+        HTTP 422. The server does not canonicalize the query before
+        hashing. Retry byte for byte. v1 has no caller identity, so the
+        key is process-wide. Any local caller who can read the key can
+        replay it. The problem body never includes the key. Rules follow
+        `designing-apis/references/rest-operations.md`. This header is not
+        required. AIP-155 was not used.
+      schema:
+        type: string
+        pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      examples:
+        one:
+          value: 6f1c2a8e-4b1d-4a43-9b7e-2f6d0c1e9a10
+  headers:
+    XRequestId:
+      description: |
+        Correlation id. If the request sent `X-Request-Id` and the value
+        matches `^[A-Za-z0-9._-]{1,128}$`, the response echoes it.
+        Otherwise the server generates one. An invalid incoming value is
+        ignored. It is not an error. Logs use this id. Error bodies do
+        not include a stack trace.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: "^[A-Za-z0-9._-]{1,128}$"
+      examples:
+        one:
+          value: 6f1c2a8e4b1d4a43
+    CacheControlNoStore:
+      description: Lists, hubs, sensors, and scrapes change. Do not cache.
+      schema:
+        type: string
+        examples:
+          - no-store
+  schemas:
+    HubId:
+      type: string
+      minLength: 4
+      maxLength: 63
+      pattern: "^[a-z][a-z0-9-]{2,61}[a-z0-9]$"
+      description: Lowercase DNS-style hub id. 4 to 63 characters.
+    SensorId:
+      type: string
+      minLength: 4
+      maxLength: 63
+      pattern: "^([a-z][a-z0-9-]{2,61}[a-z0-9]|s[0-9a-f]{20})$"
+      description: |
+        Sensor id. When the Prometheus `name` label matches `HubId`, that
+        label is the id (`living-room`). Otherwise the server assigns
+        `s` plus 20 lowercase hex digits and reuses it for the same hub,
+        `display_name`, and `mac`.
+    OpaqueId:
+      type: string
+      minLength: 20
+      maxLength: 20
+      pattern: "^[a-z0-9]{20}$"
+      description: Server-assigned id. 20 lowercase letters or digits.
+    Timestamp:
+      type: string
+      format: date-time
+      minLength: 20
+      maxLength: 40
+      description: RFC 3339 date-time with a timezone offset.
+    Metric:
+      type: string
+      description: |
+        Firmware gauge family. Integer families (`mijia_battery_percent`,
+        `mijia_rssi_dbm`, `mijia_reading_age_seconds`) are whole numbers.
+        The other three are decimal gauges. The service emits a JSON
+        number. Clients must accept `87` and `87.0`.
+      enum:
+        - mijia_temperature_celsius
+        - mijia_humidity_percent
+        - mijia_battery_percent
+        - mijia_weight_kilograms
+        - mijia_rssi_dbm
+        - mijia_reading_age_seconds
+    MetricsUrl:
+      type: string
+      format: uri
+      minLength: 15
+      maxLength: 2048
+      pattern: "^http://[^/?#@\\s]+/metrics$"
+      description: |
+        Absolute `http` URL whose parsed path is `/metrics`, with no
+        userinfo, query, or fragment (RFC 3986,
+        https://www.rfc-editor.org/rfc/rfc3986). Scheme and the word
+        `metrics` are lowercase. Host is a registered name, an IPv4
+        address, or a bracketed IPv6 literal. A port, if present, is an
+        integer from 1 to 65535. The pattern above is a fast reject.
+        The parsed-URI rules are also normative. The server fetches this
+        URL on `:scrape` and does not follow redirects. v1 does not apply
+        a host allow-list. A caller who can reach this loopback API can
+        point the fetch at any such URL.
+    Hub:
+      type: object
+      description: |
+        Scrape target. `name` is the only identifier. There is no `id`
+        field and no self link (AIP-122). Clients must ignore unknown
+        fields.
+      required: [name, metrics_url, create_time, update_time]
+      properties:
+        name:
+          type: string
+          pattern: "^hubs/[a-z][a-z0-9-]{2,61}[a-z0-9]$"
+          description: Relative resource name, for example `hubs/hall`.
+        metrics_url:
+          $ref: "#/components/schemas/MetricsUrl"
+        create_time:
+          $ref: "#/components/schemas/Timestamp"
+        update_time:
+          $ref: "#/components/schemas/Timestamp"
+    HubCreate:
+      type: object
+      additionalProperties: false
+      required: [metrics_url]
+      description: Writable fields for Create. Any other field is rejected.
+      properties:
+        metrics_url:
+          $ref: "#/components/schemas/MetricsUrl"
+    HubPatch:
+      type: object
+      additionalProperties: false
+      description: |
+        Writable fields for Update. `metrics_url` may be omitted when the
+        mask is empty or omitted (no-op).
+      properties:
+        metrics_url:
+          $ref: "#/components/schemas/MetricsUrl"
+    EmptyObject:
+      type: object
+      additionalProperties: false
+      description: Object with no fields.
+    Sample:
+      type: object
+      description: |
+        One stored gauge line. Immutable. `observed_at` is the scraper
+        clock when the exposition was read. The firmware text has no
+        timestamp. Every sample from one scrape shares one `observed_at`.
+        `value` is the parsed gauge. A repeated number is still a new
+        sample. `scrape` is the relative name of the scrape that wrote
+        it. Clients must ignore unknown fields.
+      required: [name, metric, value, observed_at, scrape]
+      properties:
+        name:
+          type: string
+          description: "`hubs/{hub}/sensors/{sensor}/samples/{sample}`."
+        metric:
+          $ref: "#/components/schemas/Metric"
+        value:
+          type: number
+          description: |
+            Parsed gauge. Temperature may be negative. RSSI is negative
+            in the firmware example (`-70`). The service does not clamp
+            to a physical range.
+        observed_at:
+          $ref: "#/components/schemas/Timestamp"
+        scrape:
+          type: string
+          description: Relative resource name of the scrape.
+    Sensor:
+      type: object
+      description: |
+        A sensor seen in a stored exposition. `display_name` is the
+        Prometheus `name` label, copied as reported. `mac` is the `mac`
+        label, copied as reported. The field is not called `name` because
+        `name` is the resource name (AIP-122). `latest_samples` has one
+        Sample per metric that has ever been stored, newest `observed_at`
+        wins, and a tie uses the greater sample id. The array is never
+        empty. A sensor is created only when at least one sample line is
+        stored. Clients must ignore unknown fields.
+      required: [name, display_name, mac, latest_samples]
+      properties:
+        name:
+          type: string
+          description: "`hubs/{hub}/sensors/{sensor}`."
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        mac:
+          type: string
+          minLength: 1
+          maxLength: 64
+        latest_samples:
+          type: array
+          minItems: 1
+          maxItems: 6
+          items:
+            $ref: "#/components/schemas/Sample"
+    Scrape:
+      type: object
+      description: |
+        Record of one fetch. `SUCCEEDED` omits `error_code` and
+        `error_detail`. `FAILED` includes `error_code`. `error_detail` is
+        a short human sentence, at most 256 characters, with no stack and
+        no exposition text. Clients must not parse `error_detail`.
+        `sensor_count` and `sample_count` are the counts committed. Both
+        are 0 when `state` is `FAILED`. `metrics_url` is the URL fetched,
+        copied at scrape time. A later hub update does not rewrite it.
+        `http_status` is omitted when no HTTP status was received.
+        Clients must ignore unknown fields.
+      required:
+        - name
+        - state
+        - started_at
+        - finished_at
+        - metrics_url
+        - sensor_count
+        - sample_count
+      properties:
+        name:
+          type: string
+          description: "`hubs/{hub}/scrapes/{scrape}`."
+        state:
+          type: string
+          enum: [SUCCEEDED, FAILED]
+        started_at:
+          $ref: "#/components/schemas/Timestamp"
+        finished_at:
+          $ref: "#/components/schemas/Timestamp"
+        metrics_url:
+          $ref: "#/components/schemas/MetricsUrl"
+        http_status:
+          type: integer
+          minimum: 100
+          maximum: 599
+        sensor_count:
+          type: integer
+          minimum: 0
+        sample_count:
+          type: integer
+          minimum: 0
+        error_code:
+          type: string
+          enum:
+            - UPSTREAM_UNAVAILABLE
+            - UPSTREAM_STATUS
+            - EXPOSITION_INVALID
+            - SENSOR_CONFLICT
+        error_detail:
+          type: string
+          minLength: 1
+          maxLength: 256
+    ListHubsResponse:
+      type: object
+      required: [hubs]
+      description: Clients must ignore unknown fields. `next_page_token` is absent on the last page.
+      properties:
+        hubs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Hub"
+        next_page_token:
+          $ref: "#/components/schemas/NextPageToken"
+    ListSensorsResponse:
+      type: object
+      required: [sensors]
+      description: Clients must ignore unknown fields. `next_page_token` is absent on the last page.
+      properties:
+        sensors:
+          type: array
+          items:
+            $ref: "#/components/schemas/Sensor"
+        next_page_token:
+          $ref: "#/components/schemas/NextPageToken"
+    ListSamplesResponse:
+      type: object
+      required: [samples]
+      description: Clients must ignore unknown fields. `next_page_token` is absent on the last page.
+      properties:
+        samples:
+          type: array
+          items:
+            $ref: "#/components/schemas/Sample"
+        next_page_token:
+          $ref: "#/components/schemas/NextPageToken"
+    ListScrapesResponse:
+      type: object
+      required: [scrapes]
+      description: Clients must ignore unknown fields. `next_page_token` is absent on the last page.
+      properties:
+        scrapes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Scrape"
+        next_page_token:
+          $ref: "#/components/schemas/NextPageToken"
+    NextPageToken:
+      type: string
+      minLength: 1
+      maxLength: 2048
+      pattern: "^[A-Za-z0-9_-]+$"
+      description: Present only when another page exists. Opaque. URL-safe.
+    Problem:
+      type: object
+      description: |
+        RFC 9457 problem details. `type` is a tag URI (RFC 4151,
+        https://www.rfc-editor.org/rfc/rfc4151) because v1 has no public
+        host that can serve HTML for the type. Consumers must not fetch
+        `type`. `status`, when present, matches the HTTP status. `title`
+        is stable per type. `detail` is for this occurrence. Do not parse
+        `detail`. `instance` identifies this occurrence. It is not a
+        route. `code` is the machine-readable class. `errors` lists field
+        problems. A pointer into a JSON body is a RFC 6901 JSON Pointer
+        (https://www.rfc-editor.org/rfc/rfc6901). A query, path, or header
+        problem sets `parameter` instead. Clients must ignore unknown
+        members (RFC 9457).
+      required: [type, title, status, code]
+      properties:
+        type:
+          type: string
+          format: uri
+          enum:
+            - "tag:chillmate,2026-12-02:invalid-argument"
+            - "tag:chillmate,2026-12-02:not-found"
+            - "tag:chillmate,2026-12-02:method-not-allowed"
+            - "tag:chillmate,2026-12-02:already-exists"
+            - "tag:chillmate,2026-12-02:failed-precondition"
+            - "tag:chillmate,2026-12-02:aborted"
+            - "tag:chillmate,2026-12-02:idempotency-key-reused"
+            - "tag:chillmate,2026-12-02:payload-too-large"
+            - "tag:chillmate,2026-12-02:unsupported-media-type"
+            - "tag:chillmate,2026-12-02:internal"
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          enum:
+            - INVALID_ARGUMENT
+            - NOT_FOUND
+            - METHOD_NOT_ALLOWED
+            - ALREADY_EXISTS
+            - FAILED_PRECONDITION
+            - ABORTED
+            - IDEMPOTENCY_KEY_REUSED
+            - PAYLOAD_TOO_LARGE
+            - UNSUPPORTED_MEDIA_TYPE
+            - INTERNAL
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/FieldProblem"
+    FieldProblem:
+      type: object
+      additionalProperties: false
+      required: [detail]
+      properties:
+        detail:
+          type: string
+        pointer:
+          type: string
+          description: JSON Pointer into the request body.
+        parameter:
+          type: string
+          description: Query, path, or header name.
+        code:
+          type: string
+  responses:
+    BadRequest:
+      description: |
+        The call is invalid regardless of stored state
+        (`INVALID_ARGUMENT`, HTTP 400). Includes a bad id, a bad page
+        token, a negative `page_size`, a bad timestamp, an inverted
+        interval, or an unknown query parameter.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            pageSize:
+              summary: Negative page_size
+              value:
+                type: "tag:chillmate,2026-12-02:invalid-argument"
+                title: Invalid argument
+                status: 400
+                detail: page_size must be an integer greater than or equal to 0.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: INVALID_ARGUMENT
+                errors:
+                  - detail: page_size must be an integer greater than or equal to 0.
+                    parameter: page_size
+                    code: INVALID_ARGUMENT
+    BadRequestBody:
+      description: |
+        The JSON body is malformed, uses an unknown field, or fails a
+        field rule. Same problem type as any other `INVALID_ARGUMENT`.
+        The body does not echo `metrics_url`.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            metricsUrl:
+              summary: metrics_url rejected
+              value:
+                type: "tag:chillmate,2026-12-02:invalid-argument"
+                title: Invalid argument
+                status: 400
+                detail: metrics_url must be an http URL with path /metrics and no userinfo.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: INVALID_ARGUMENT
+                errors:
+                  - detail: metrics_url must be an http URL with path /metrics and no userinfo.
+                    pointer: "#/metrics_url"
+                    code: INVALID_ARGUMENT
+    MethodNotAllowed:
+      description: |
+        The method is not listed for a path this contract does list
+        (`METHOD_NOT_ALLOWED`, HTTP 405). `Allow` is that path's method
+        list (https://www.rfc-editor.org/rfc/rfc9110#section-15.5.6).
+        `/v1/hubs` allows `GET, POST`. `/v1/hubs/{hub}` allows
+        `GET, PATCH, DELETE`. `/v1/hubs/{hub}:scrape` allows `POST`.
+        Every other path in this file allows `GET`.
+      headers:
+        Allow:
+          description: Methods listed for this path.
+          schema:
+            type: string
+          required: true
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            wrongMethod:
+              summary: POST on a hub resource
+              value:
+                type: "tag:chillmate,2026-12-02:method-not-allowed"
+                title: Method not allowed
+                status: 405
+                detail: This method is not allowed on this path.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: METHOD_NOT_ALLOWED
+    NotFound:
+      description: |
+        The resource, or a parent named in the path, does not exist
+        (`NOT_FOUND`, HTTP 404). v1 has no caller identity, so AIP-135's
+        permission-before-existence check does not apply.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            missing:
+              summary: No such resource
+              value:
+                type: "tag:chillmate,2026-12-02:not-found"
+                title: Not found
+                status: 404
+                detail: The resource does not exist.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: NOT_FOUND
+    IdempotencyInFlight:
+      description: |
+        The same `Idempotency-Key` is already running (`ABORTED`, HTTP
+        409). Retry later. Do not start a second scrape or create.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            inFlight:
+              summary: First call still running
+              value:
+                type: "tag:chillmate,2026-12-02:aborted"
+                title: Request aborted
+                status: 409
+                detail: A request with this Idempotency-Key is still running.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: ABORTED
+    IdempotencyMismatch:
+      description: |
+        The `Idempotency-Key` was reused with different method, path,
+        query, or body bytes. HTTP 422. This code is not a `google.rpc.Code`.
+        The stored call is unchanged.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            reused:
+              summary: Key reused
+              value:
+                type: "tag:chillmate,2026-12-02:idempotency-key-reused"
+                title: Idempotency key reused
+                status: 422
+                detail: Idempotency-Key was reused with a different request.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: IDEMPOTENCY_KEY_REUSED
+                errors:
+                  - detail: Idempotency-Key was reused with a different request.
+                    parameter: Idempotency-Key
+                    code: IDEMPOTENCY_KEY_REUSED
+    PayloadTooLarge:
+      description: |
+        The request body is larger than 4096 bytes. HTTP 413
+        (https://www.rfc-editor.org/rfc/rfc9110#section-15.5.14). No
+        resource was written.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            tooLarge:
+              summary: Body over 4096 bytes
+              value:
+                type: "tag:chillmate,2026-12-02:payload-too-large"
+                title: Payload too large
+                status: 413
+                detail: The request body must be at most 4096 bytes.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: PAYLOAD_TOO_LARGE
+    UnsupportedMediaType:
+      description: |
+        A body was sent without `Content-Type: application/json` or
+        `application/json; charset=utf-8`. HTTP 415
+        (https://www.rfc-editor.org/rfc/rfc9110#section-15.5.16).
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            media:
+              summary: Wrong content type
+              value:
+                type: "tag:chillmate,2026-12-02:unsupported-media-type"
+                title: Unsupported media type
+                status: 415
+                detail: Content-Type must be application/json.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: UNSUPPORTED_MEDIA_TYPE
+    Internal:
+      description: |
+        The service failed. HTTP 500. `detail` is a fixed sentence. The
+        body has no stack trace, SQL, or hostname. The side effect did
+        not commit. A scrape that fails before its record commits uses
+        this response and leaves no scrape. A hub that was unreachable
+        is not this response. That case is a stored `FAILED` scrape.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            internal:
+              summary: Stored failure
+              value:
+                type: "tag:chillmate,2026-12-02:internal"
+                title: Internal error
+                status: 500
+                detail: The service failed. Retry if the method is safe to retry.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: INTERNAL

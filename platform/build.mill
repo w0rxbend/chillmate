@@ -1,0 +1,70 @@
+//| mill-version: 1.4.1
+//| mill-jvm-version: zulu:25
+
+package build
+
+import mill.*, scalalib.*, scalajslib.*
+import mill.scalajslib.api.ModuleKind
+
+object api extends ScalaModule:
+  def scalaVersion = "3.9.0"
+  def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")
+  def mvnDeps = Seq(
+    mvn"org.wvlet.uni::uni:2026.4.3",
+    mvn"org.postgresql:postgresql:42.7.15"
+  )
+
+  object test extends ScalaTests:
+    def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")
+    def mvnDeps = super.mvnDeps() ++ Seq(mvn"org.wvlet.uni::uni-test:2026.4.3")
+    def testFramework = "wvlet.uni.test.Framework"
+
+object web extends ScalaJSModule:
+  def scalaVersion = "3.9.0"
+  def scalaJSVersion = "1.22.0"
+  def moduleKind = ModuleKind.ESModule
+  def scalaJSUseMainModuleInitializer = true
+  def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")
+  def mvnDeps = Seq(
+    mvn"org.wvlet.uni::uni::2026.4.3",
+    mvn"org.scala-js::scalajs-dom::2.8.1"
+  )
+
+  object test extends ScalaJSTests, TestModule.Utest:
+    def utestVersion = "0.8.9"
+    def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")
+
+object board extends ScalaModule:
+  def scalaVersion = "3.9.0"
+  def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")
+  def mvnDeps = Seq(mvn"org.wvlet.uni::uni:2026.4.3")
+
+  object test extends ScalaTests:
+    def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")
+    def mvnDeps = super.mvnDeps() ++ Seq(mvn"org.wvlet.uni::uni-test:2026.4.3")
+    def testFramework = "wvlet.uni.test.Framework"
+
+object uniCli extends ScalaModule:
+  def moduleDeps = Seq(board)
+  def scalaVersion = "3.9.0"
+  def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")
+  def mvnDeps = Seq(mvn"org.wvlet.uni::uni:2026.4.3")
+
+  object test extends ScalaTests:
+    def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")
+    def mvnDeps = super.mvnDeps() ++ Seq(mvn"org.wvlet.uni::uni-test:2026.4.3")
+    def testFramework = "wvlet.uni.test.Framework"
+
+// tui-dsl 0.20.0 is the newest jar on Maven Central. The site names 0.21.1; that pom is 404.
+object glyphora extends ScalaModule:
+  def moduleDeps = Seq(board)
+  def scalaVersion = "3.9.0"
+  def mvnDeps = Seq(mvn"com.worxbend::tui-dsl:0.20.0")
+
+  object test extends ScalaTests:
+    def repositories = super.repositories() ++ Seq("https://repo.wvlet.org/maven2")
+    def mvnDeps = super.mvnDeps() ++ Seq(
+      mvn"org.wvlet.uni::uni-test:2026.4.3",
+      mvn"com.worxbend::tui-test:0.20.0"
+    )
+    def testFramework = "wvlet.uni.test.Framework"

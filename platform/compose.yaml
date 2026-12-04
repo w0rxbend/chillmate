@@ -1,0 +1,9 @@
+services:
+  timescale:
+    image: timescale/timescaledb-ha:pg18.7-ts2.32.2-oss@sha256:b9f4564beb6e231a8ba6cbf5e28c28cd97ccb6c8f38b18bc7467b961ace1261c
+    environment:
+      POSTGRES_PASSWORD: chillmate
+      POSTGRES_USER: chillmate
+      POSTGRES_DB: chillmate
+    ports:
+      - "127.0.0.1:5432:5432"
