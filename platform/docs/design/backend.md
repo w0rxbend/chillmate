@@ -19,7 +19,7 @@ New code stays under `platform/`. One production module, `api`, in `platform/bui
 
 `def repositories` appends `https://repo.wvlet.org/maven2`, the Mill line on the [installation page](https://wvlet.org/uni/guide/installation.md). `def mvnDeps` uses Mill's `mvn"..."` form ([module configuration](https://mill-build.org/mill/scalalib/module-config.html)). The test module sets `testFramework` to `wvlet.uni.test.Framework`. Mill documents that task for a framework without a `TestModule.*` alias ([testing Scala](https://mill-build.org/mill/scalalib/testing.html)). There is no `TestModule.UniTest` on that page.
 
-Package root is `chillmate.platform`, not `chillmate.platform.api`. The Mill module name and the package root are different.
+Package root is `com.worxbend.chillmate.platform`, not `com.worxbend.chillmate.platform.api`. The Mill module name and the package root are different.
 
 ## Layers
 
@@ -179,7 +179,9 @@ A page token is the last returned `time` for that gauge or hub. Two rows of one 
 
 ## Design bindings
 
-`chillmate.platform.ApiDesign.design` returns a `wvlet.uni.design.Design`. Classes take dependencies in the constructor. Business code does not call `Design` to look something up. That is the constructor rule on [Design](https://wvlet.org/uni/core/design.md). `bindImpl[A, B]` binds the port to the adapter as a singleton. `bindSingleton` is for the two classes that are not hidden behind a port.
+`com.worxbend.chillmate.platform.ApiDesign.design` returns a `wvlet.uni.design.Design`. Classes take dependencies in the constructor. Business code does not call `Design` to look something up. That is the constructor rule on [Design](https://wvlet.org/uni/core/design.md). `bindImpl[A, B]` binds the port to the adapter as a singleton. `bindSingleton` is for the two classes that are not hidden behind a port.
+
+This snippet and the Application table are the first design. They are kept as history. The code binds `config.ServerConfig`, not `ScrapeConfig`, and has no `ScrapePass` or `ScrapeLoop`. The live wiring is `ApiDesign.scala`.
 
 ```scala
 Design.newDesign

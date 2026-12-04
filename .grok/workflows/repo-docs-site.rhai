@@ -91,13 +91,13 @@ survey_jobs.push(#{
     output_schema: note_schema,
 });
 survey_jobs.push(#{
-    prompt: rules + "Survey the platform process. Read platform/api/src/chillmate/platform/Main.scala, PlatformServer.start, compose.yaml, sql/schema.sql, and the mill launcher header. Record the listen default, required env, the database env names, the exact mill test command from platform/docs/PLAN.md if present, and that the server does not start HubScrapeLoop. Record uniCli and glyphora run commands from build.mill module names. summary under 800 words.",
+    prompt: rules + "Survey the platform process. Read platform/api/src/com/worxbend/chillmate/platform/Main.scala, PlatformServer.start, compose.yaml, sql/schema.sql, and the mill launcher header. Record the listen default, required env, the database env names, the exact mill test command from platform/docs/PLAN.md if present, and that the server does not start HubScrapeLoop. Record dashUni and dashGlyphora run commands from build.mill module names. summary under 800 words.",
     label: "survey:platform",
     capability_mode: "read-only",
     output_schema: note_schema,
 });
 survey_jobs.push(#{
-    prompt: rules + "Survey the existing public words. Read README.md, firmware/README.md, cad/README.md, and platform/web/index.html plus platform/web/src/chillmate/platform/panel/PanelApp.scala enough to say what the web panel shows. List what a newcomer cannot do from the root README today. summary under 600 words.",
+    prompt: rules + "Survey the existing public words. Read README.md, firmware/README.md, cad/README.md, and platform/web/index.html plus platform/web/src/com/worxbend/chillmate/platform/panel/PanelApp.scala enough to say what the web panel shows. List what a newcomer cannot do from the root README today. summary under 600 words.",
     label: "survey:words",
     capability_mode: "read-only",
     output_schema: note_schema,
@@ -159,7 +159,7 @@ phase("Write");
 let user_prompt = rules;
 user_prompt += "Write " + root + "/docs/users/use.md and " + root + "/docs/users/deploy.md. ";
 user_prompt += "use.md: what the hub does, how to flash from firmware/README.md, how to open /metrics, how to read the two TUIs and the web panel. ";
-user_prompt += "Commands from the files you open. TUI launch, from platform/: ./mill -j 1 uniCli.run and ./mill -j 1 glyphora.run. Empty args use http://127.0.0.1:8080. q quits. r reloads. They call GET /v1 only. ";
+user_prompt += "Commands from the files you open. TUI launch, from platform/: ./mill -j 1 dashUni.run and ./mill -j 1 dashGlyphora.run. Empty args use http://127.0.0.1:8080. q quits. r reloads. They call GET /v1 only. ";
 user_prompt += "deploy.md: compose file path, schema path, env vars from Main.scala, that the process does not apply DDL, that Docker must be started by the operator, listen port, no auth, loopback. ";
 user_prompt += "Say the timer scrape is not started. Say /uni is not served. Do not tell the reader to resume any workflow. ";
 user_prompt += "Outline lead:\n" + outline_text;
@@ -171,7 +171,7 @@ let user_docs = agent(user_prompt, #{
 
 let dev_prompt = rules;
 dev_prompt += "Write " + root + "/docs/developers/architecture.md, " + root + "/docs/developers/build.md, and " + root + "/docs/developers/decisions/0001-github-pages.md. ";
-dev_prompt += "architecture.md: firmware, CAD, platform/api, platform/web, board, uniCli, glyphora. Link the existing platform/docs/design/openapi.yaml as the API contract. Do not paste the spec. ";
+dev_prompt += "architecture.md: firmware, CAD, platform/api, platform/web, dash, dashUni, dashGlyphora. Link the existing platform/docs/design/openapi.yaml as the API contract. Do not paste the spec. ";
 dev_prompt += "State which Uni controls run on POST :scrape and which types are on disk but not mounted. Read PlatformServer and ScrapeService before you write that paragraph. ";
 dev_prompt += "build.md: one command per module, serial, ./mill -j 1 from platform/. CAD commands from cad/README.md, one at a time. Firmware pio commands from firmware/README.md. ";
 dev_prompt += "ADR 0001: static HTML in docs/ uploaded by GitHub Actions. No Jekyll and no docs framework, because the deploy contract is the docs directory itself and the visual design is custom. Status Accepted. Date 2026-12-04. ";

@@ -8,4 +8,4 @@ Repo copy of the developer pages. The site serves the HTML, not these files.
 | [`build.md`](build.md) | Commands for each part |
 | [`decisions/`](decisions/README.md) | Architecture decision records |
 
-The HTML for this material is [`../develop.html`](../develop.html). Mill module notes are under [`../../platform/`](../../platform/README.md). `platform/board` is the shared terminal screen, not the ESP32.
+The HTML for this material is [`../develop.html`](../develop.html). Mill module notes are under [`../../platform/`](../../platform/README.md). `platform/dash` is the shared terminal screen.

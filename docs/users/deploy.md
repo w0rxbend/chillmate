@@ -1,6 +1,6 @@
 # Deploy
 
-Start Docker yourself. This repo does not start it. Apply `platform/sql/schema.sql` out of band. Then start `chillmate.platform.Main` with `CHILLMATE_DB_PASSWORD` set.
+Start Docker yourself. This repo does not start it. Apply `platform/sql/schema.sql` out of band. Then start `com.worxbend.chillmate.platform.Main` with `CHILLMATE_DB_PASSWORD` set.
 
 This pass did not start Docker, did not apply the schema, did not start the API, and did not run Mill. `127.0.0.1` below is a design note, not a socket this pass saw.
 
@@ -16,7 +16,7 @@ Tables in that file: `hub`, `sensor`, `scrape`, `sample`, `idempotency_key`, and
 
 ## API process
 
-The entry is `chillmate.platform.Main` in `platform/api/src/chillmate/platform/Main.scala`.
+The entry is `com.worxbend.chillmate.platform.Main` in `platform/api/src/com/worxbend/chillmate/platform/Main.scala`.
 
 `CHILLMATE_DB_PASSWORD` is required. Empty is rejected. There is no fallback. Set it to the database password.
 
@@ -36,7 +36,7 @@ Design notes say the Uni default bind is `127.0.0.1`. Sources: `platform/docs/de
 
 `platform/docs/design/api.md`, heading Access, says the loopback bind is the access boundary. A non-loopback listen removes that boundary. Every method is then open on that network, including hub deletion and the fetch inside `:scrape`.
 
-`ApiDesign.design` binds `PlatformServer` and calls `start` on start. It does not bind `UniRouterSurface`, `UniDispatch`, or `HubScrapeLoop`.
+`ApiDesign.design` binds `PlatformServer` and calls `start` on start. It does not bind `HubScrapeLoop`.
 
 `platform/docs/PLAN.md` prints `./mill api.test` and `./mill --no-daemon api.test` from `platform/`. It does not print a server run command. Do not guess `./mill api.run`. Start `Main` with the env names above. Those Mill lines were not run.
 
@@ -50,7 +50,7 @@ Create, from `createHub` in `PlatformServer.scala`:
 
 1. `POST /v1/hubs` with required query `hub_id`.
 2. Send a JSON object whose only field is `metrics_url`. Unknown fields are rejected. `metrics_url` is required.
-3. `hub_id` must match `IdPattern.hub` in `platform/api/src/chillmate/platform/domain/Model.scala`: `^[a-z][a-z0-9-]{2,61}[a-z0-9]$`, length 4 to 63.
+3. `hub_id` must match `IdPattern.hub` in `platform/api/src/com/worxbend/chillmate/platform/domain/Model.scala`: `^[a-z][a-z0-9-]{2,61}[a-z0-9]$`, length 4 to 63.
 
 `metrics_url` must pass `MetricsUrl.accept`. The rejection text is `metrics_url must be an http URL with path /metrics and no userinfo.` Scheme is `http` only. Path is `/metrics`. No userinfo, query, or fragment. Host is a DNS name, an IPv4 address, or a bracketed IPv6 literal. Port, if set, is 1 through 65535.
 
@@ -66,10 +66,10 @@ Optional header on create and scrape: `Idempotency-Key`. Absent is allowed. If p
 
 ## The timer scrape is not started
 
-`HubScrapeLoop` is not started by `Main` or `ApiDesign`. The only `new HubScrapeLoop` calls are in `platform/api/test/src/chillmate/platform/scrape/HubControlsTest.scala`. The class comment says its period is a chosen default until a schedule resource exists. That resource does not exist. `platform/docs/design/api.md` says a timer that calls `:scrape` is outside v1. Do not add a schedule.
+`HubScrapeLoop` is not started by `Main` or `ApiDesign`. The only `new HubScrapeLoop` calls are in `platform/api/test/src/com/worxbend/chillmate/platform/scrape/HubControlsTest.scala`. The class comment says its period is a chosen default until a schedule resource exists. That resource does not exist. `platform/docs/design/api.md` says a timer that calls `:scrape` is outside v1. Do not add a schedule.
 
 ## `/uni` is not served
 
-`UniRouterSurface` defines `GET /uni/router.yaml`. `ApiDesign` does not bind that surface. `matchPath` has no `/uni` route. `UniHttpTest` expects status `404` and `application/problem+json` for `GET /uni/router.yaml`. The live route is 404. Do not open that URL for the contract.
+`matchPath` has no `/uni` route. `UniHttpTest` expects status `404` and `application/problem+json` for `GET /uni/router.yaml`. The live route is 404. Do not open that URL for the contract.
 
 The contract page is `platform/docs/design/openapi.yaml`, named from `platform/docs/design/api.md`.

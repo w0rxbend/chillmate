@@ -139,18 +139,18 @@ The web test trait is `TestModule.Utest` because that is the trait on the Mill S
 
 ## Packages
 
-JVM package root is `chillmate.platform`. The Mill module name `api` is not a package segment.
+JVM package root is `com.worxbend.chillmate.platform`. The Mill module name `api` is not a package segment.
 
 | Package | Types |
 | --- | --- |
-| `chillmate.platform` | `ApiDesign`, `Main` |
-| `chillmate.platform.domain` | Hub, sensor, sample, scrape records. No I/O. |
-| `chillmate.platform.parse` | `ExpositionParser`, `PrometheusTextParser` |
-| `chillmate.platform.http` | Path match, problem documents, list pages |
-| `chillmate.platform.scrape` | `MetricsFetcher`, `HubMetricsScraper` (slice 2) |
-| `chillmate.platform.store` | `ReadingStore`. In-memory in slice 1. JDBC in slice 2. |
+| `com.worxbend.chillmate.platform` | `ApiDesign`, `Main` |
+| `com.worxbend.chillmate.platform.domain` | Hub, sensor, sample, scrape records. No I/O. |
+| `com.worxbend.chillmate.platform.parse` | `ExpositionParser`, `PrometheusTextParser` |
+| `com.worxbend.chillmate.platform.http` | Path match, problem documents, list pages |
+| `com.worxbend.chillmate.platform.scrape` | `MetricsFetcher`, `HubMetricsScraper` (slice 2) |
+| `com.worxbend.chillmate.platform.store` | `ReadingStore`. In-memory in slice 1. JDBC in slice 2. |
 
-Scala.js package is `chillmate.platform.panel`. Decode types live there. They copy JSON names. They are not the resource definition. No shared JVM/JS module in these slices.
+Scala.js package is `com.worxbend.chillmate.platform.panel`. Decode types live there. They copy JSON names. They are not the resource definition. No shared JVM/JS module in these slices.
 
 JSON object fields that `derives Weaver` are the wire names. The documented codec writes the Scala field name (`https://wvlet.org/uni/core/json.md`, the `User` example). Use `metrics_url`, `create_time`, `observed_at`, `error_code`. Do not add a rename annotation. The book notes do not show one. `` `type` `` is the problem member `type`.
 
@@ -158,13 +158,13 @@ If Weaver emits `null` or `""` for an absent `next_page_token`, `error_code`, `e
 
 ## Wiring
 
-`chillmate.platform.ApiDesign.design` returns `wvlet.uni.design.Design`. Business code does not call `Design` to look up a service. Constructor arguments only (`https://wvlet.org/uni/core/design.md`).
+`com.worxbend.chillmate.platform.ApiDesign.design` returns `wvlet.uni.design.Design`. Business code does not call `Design` to look up a service. Constructor arguments only (`https://wvlet.org/uni/core/design.md`).
 
 Slice 1 binds config, `java.time.Clock`, the parser, and the in-memory store. Slice 2 adds the sync client and the data source.
 
 ```scala
 Design.newDesign
-  .bindInstance[ScrapeConfig](config)
+  .bindInstance[ServerConfig](config)
   .bindInstance[java.time.Clock](clock)
   .bindInstance[javax.sql.DataSource](dataSource)          // slice 2
   .bindInstance[wvlet.uni.http.HttpSyncClient](syncClient) // slice 2

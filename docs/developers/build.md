@@ -50,15 +50,15 @@ From `platform/`. One module at a time. `./mill -j 1` keeps that run serial. The
 ```sh
 ./mill -j 1 api.test
 ./mill -j 1 web.test
-./mill -j 1 board.test
-./mill -j 1 uniCli.test
-./mill -j 1 glyphora.test
+./mill -j 1 dash.test
+./mill -j 1 dashUni.test
+./mill -j 1 dashGlyphora.test
 ```
 
 `platform/docs/PLAN.md` prints `./mill api.test` and `./mill --no-daemon api.test` without `-j 1`. It also names `./mill web.fastLinkJS`. It does not print a server run command. Do not invent `./mill api.run`.
 
-`./mill uniCli.run` and `./mill glyphora.run` match those object names. They were not run. This page does not say what they print.
+`./mill dashUni.run` and `./mill dashGlyphora.run` match those object names. They were not run. This page does not say what they print.
 
-`platform/mill` is script version `1.4.1`. `platform/build.mill` sets mill-version `1.4.1` and mill-jvm-version `zulu:25`. Scala is `3.9.0` on `api`, `web`, `board`, `uniCli`, and `glyphora`. `api` depends on `org.wvlet.uni::uni:2026.4.3` and `org.postgresql:postgresql:42.7.15`.
+`platform/mill` is script version `1.4.1`. `platform/build.mill` sets mill-version `1.4.1` and mill-jvm-version `zulu:25`. Scala is `3.9.0` on `api`, `web`, `dash`, `dashUni`, and `dashGlyphora`. `api` depends on `org.wvlet.uni::uni:2026.4.3` and `org.postgresql:postgresql:42.7.15`.
 
 `platform/web/main.js` imports `../out/web/fastLinkJS.dest/main.js`. `platform/web/vite.config.js` is only `base: "./"`. This page does not name an npm version or a Vite port.

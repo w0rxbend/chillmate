@@ -76,15 +76,15 @@ The port constant is `kMetricsPort` in `firmware/src/main.cpp`. The value is `80
 
 ## Read the two TUIs
 
-The shared screen is the Mill module `platform/board`. The name means that instrument panel. It is not the ESP32. The folder note is `platform/board/README.md`.
+The shared screen is the Mill module `platform/dash`. The folder note is `platform/dash/README.md`.
 
-Both screens read the platform with `GET` under `/v1` only. `PlatformRead` sends `Request.get` and no other method. The calls are `GET /v1/hubs?page_size=100` and `GET /v1/{name}/sensors?page_size=100`. A list past that page is not fetched. The screen then says `more pages were not loaded`.
+Both screens read the platform with `GET` under `/v1` only. `ApiClient` sends `Request.get` and no other method. The calls are `GET /v1/hubs?page_size=100` and `GET /v1/{name}/sensors?page_size=100`. A list past that page is not fetched. The screen then says `more pages were not loaded`.
 
-From `platform/`, the Mill objects are `uniCli` and `glyphora` in `platform/build.mill`. These launch lines were not run:
+From `platform/`, the Mill objects are `dashUni` and `dashGlyphora` in `platform/build.mill`. These launch lines were not run:
 
 ```sh
-./mill -j 1 uniCli.run
-./mill -j 1 glyphora.run
+./mill -j 1 dashUni.run
+./mill -j 1 dashGlyphora.run
 ```
 
 Empty args use `http://127.0.0.1:8080`. That string is `OriginChoice.DefaultOrigin`. It is the client default, not a socket this pass saw. Pass one origin argument to use another base. `UniDash` passes that argument as `base`. `GlyphDash` uses `OriginChoice.pick`.
@@ -93,9 +93,9 @@ Empty args use `http://127.0.0.1:8080`. That string is `OriginChoice.DefaultOrig
 
 The screen title is `chillmate`. A hub line is the hub name and its metrics URL. A sensor line is the display name and the MAC. Gauge labels are `temperature C`, `humidity %`, `battery %`, `weight kg`, `rssi dBm`, and `age s`.
 
-Other lines from `BoardFrame`: `reading hubs`, `no hubs stored`, `no sensors stored`, and `no gauges stored`. If the platform cannot be reached, the text is `The platform could not be reached.`
+Other lines from `DashText`: `reading hubs`, `no hubs stored`, `no sensors stored`, and `no gauges stored`. If the platform cannot be reached, the text is `The platform could not be reached.`
 
-If uni has no TTY, it writes the board once and does not wait for keys. If glyphora fails to start, it prints `glyphora: ` plus the error and exits `1`.
+If uni has no TTY, it writes the screen once and does not wait for keys. If glyphora fails to start, it prints `glyphora: ` plus the error and exits `1`.
 
 ## Read the Readings panel
 
@@ -118,6 +118,6 @@ How to read it:
 2. Choose a hub. Sensor buttons use `display_name`.
 3. Read Now. Temperature, when present, is the large number. Its unit is °C. It is not repeated as a line.
 4. Read the other latest lines: Humidity, Battery, Weight, Signal, and Age. Units are %, %, kg, dBm, and seconds.
-5. Read Samples. It is a table of Time and Value for one metric. Windows are 1 hour, 24 hours, and 7 days. The default selection is `PanelClock.Day`, labeled 24 hours.
+5. Read Samples. It is a table of Time and Value for one metric. Windows are 1 hour, 24 hours, and 7 days. The default selection is `Window.Day`, labeled 24 hours.
 
 `Next` appears only when the payload has `next_page_token`. `Try again` appears when a region fails.

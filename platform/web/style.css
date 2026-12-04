@@ -64,6 +64,11 @@ p {
   margin: 0 0 var(--space-stack);
 }
 
+/* A section keeps its status line while it has nothing to say. */
+[role="status"]:empty {
+  margin: 0;
+}
+
 .reading {
   margin: 0;
   font-size: var(--size-reading);

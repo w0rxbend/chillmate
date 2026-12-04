@@ -1,0 +1,13 @@
+package com.worxbend.chillmate.platform.domain
+
+import java.time.Instant
+
+final case class SampleRecord(
+    hubId: HubId,
+    sensorId: SensorId,
+    sampleId: ResourceId,
+    metric: String,
+    value: Double,
+    observedAt: Instant,
+    scrapeId: ResourceId,
+)

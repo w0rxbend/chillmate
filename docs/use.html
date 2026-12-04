@@ -137,16 +137,16 @@
       <p>The port constant is <code>kMetricsPort</code> in <code>firmware/src/main.cpp</code>. The value is <code>80</code>. The only <code>metricsServer.on</code> registration is <code>GET /metrics</code>. <code>serveMetrics</code> sends status <code>200</code> and content type <code>text/plain; version=0.0.4</code>, then the Prometheus text. <code>version=0.0.4</code> is that content type. It is not a firmware version. The handler checks no credential.</p>
 
       <h2>Read the two TUIs</h2>
-      <p>The shared screen is the Mill module <code>platform/board</code>. The name means that instrument panel. It is not the ESP32. The folder note is <code>platform/board/README.md</code>.</p>
-      <p>Both screens read the platform with <code>GET</code> under <code>/v1</code> only. <code>PlatformRead</code> sends <code>Request.get</code> and no other method. The calls are <code>GET /v1/hubs?page_size=100</code> and <code>GET /v1/{name}/sensors?page_size=100</code>. A list past that page is not fetched. The screen then says <code>more pages were not loaded</code>.</p>
-      <p>From <code>platform/</code>, the Mill objects are <code>uniCli</code> and <code>glyphora</code> in <code>platform/build.mill</code>. These launch lines were not run:</p>
-      <pre><code>./mill -j 1 uniCli.run
-./mill -j 1 glyphora.run</code></pre>
+      <p>The shared screen is the Mill module <code>platform/dash</code>. The folder note is <code>platform/dash/README.md</code>.</p>
+      <p>Both screens read the platform with <code>GET</code> under <code>/v1</code> only. <code>ApiClient</code> sends <code>Request.get</code> and no other method. The calls are <code>GET /v1/hubs?page_size=100</code> and <code>GET /v1/{name}/sensors?page_size=100</code>. A list past that page is not fetched. The screen then says <code>more pages were not loaded</code>.</p>
+      <p>From <code>platform/</code>, the Mill objects are <code>dashUni</code> and <code>dashGlyphora</code> in <code>platform/build.mill</code>. These launch lines were not run:</p>
+      <pre><code>./mill -j 1 dashUni.run
+./mill -j 1 dashGlyphora.run</code></pre>
       <p>Empty args use <code>http://127.0.0.1:8080</code>. That string is <code>OriginChoice.DefaultOrigin</code>. It is the client default, not a socket this pass saw. Pass one origin argument to use another base. <code>UniDash</code> passes that argument as <code>base</code>. <code>GlyphDash</code> uses <code>OriginChoice.pick</code>.</p>
       <p><code>q</code> quits. <code>r</code> reloads. On the uni screen, <code>Q</code> and <code>R</code> do the same. The uni key line is <code>q quit    r reload</code>. The glyphora status bar uses the same two bindings. Reload on glyphora runs off the render thread.</p>
       <p>The screen title is <code>chillmate</code>. A hub line is the hub name and its metrics URL. A sensor line is the display name and the MAC. Gauge labels are <code>temperature C</code>, <code>humidity %</code>, <code>battery %</code>, <code>weight kg</code>, <code>rssi dBm</code>, and <code>age s</code>.</p>
-      <p>Other lines from <code>BoardFrame</code>: <code>reading hubs</code>, <code>no hubs stored</code>, <code>no sensors stored</code>, and <code>no gauges stored</code>. If the platform cannot be reached, the text is <code>The platform could not be reached.</code></p>
-      <p>If uni has no TTY, it writes the board once and does not wait for keys. If glyphora fails to start, it prints <code>glyphora: </code> plus the error and exits <code>1</code>.</p>
+      <p>Other lines from <code>DashText</code>: <code>reading hubs</code>, <code>no hubs stored</code>, <code>no sensors stored</code>, and <code>no gauges stored</code>. If the platform cannot be reached, the text is <code>The platform could not be reached.</code></p>
+      <p>If uni has no TTY, it writes the screen once and does not wait for keys. If glyphora fails to start, it prints <code>glyphora: </code> plus the error and exits <code>1</code>.</p>
 
       <h2>Read the Readings panel</h2>
       <p>The page is <code>platform/web/index.html</code>. The title is Readings. The noscript line says the page needs JavaScript. There is no login and no chart. <code>platform/web</code> has no chart code. <code>platform/docs/PLAN.md</code> says no chart package and no login screen.</p>
@@ -165,7 +165,7 @@
         <li>Choose a hub. Sensor buttons use <code>display_name</code>.</li>
         <li>Read Now. Temperature, when present, is the large number. Its unit is °C. It is not repeated as a line.</li>
         <li>Read the other latest lines: Humidity, Battery, Weight, Signal, and Age. Units are %, %, kg, dBm, and seconds.</li>
-        <li>Read Samples. It is a table of Time and Value for one metric. Windows are 1 hour, 24 hours, and 7 days. The default selection is <code>PanelClock.Day</code>, labeled 24 hours.</li>
+        <li>Read Samples. It is a table of Time and Value for one metric. Windows are 1 hour, 24 hours, and 7 days. The default selection is <code>Window.Day</code>, labeled 24 hours.</li>
       </ol>
       <p><code>Next</code> appears only when the payload has <code>next_page_token</code>. <code>Try again</code> appears when a region fails.</p>
     </div>
