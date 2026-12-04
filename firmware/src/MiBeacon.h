@@ -24,7 +24,7 @@ struct Device {
 
 enum class Status {
   Ok,
-  NoMeasurement,         // valid frame without temperature, humidity or battery
+  NoMeasurement,         // valid frame without any reading this hub reports
   BindkeyRequired,       // encrypted frame, no bindkey configured
   NotEncrypted,          // clear frame for a sensor that has a bindkey
   AuthenticationFailed,  // wrong bindkey or corrupted frame

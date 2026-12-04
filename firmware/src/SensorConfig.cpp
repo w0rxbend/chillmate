@@ -12,6 +12,10 @@ using mibeacon::kMacLength;
 constexpr size_t kMaxNameLength = 32;
 constexpr size_t kMacTextLength = kMacLength * 3 - 1;  // "A4:" per byte
 constexpr size_t kBindkeyTextLength = kBindkeyLength * 2;
+// describe() states these limits in its messages.
+static_assert(kMaxNameLength == 32, "update the Name message in describe()");
+static_assert(kBindkeyTextLength == 32,
+              "update the Bindkey message in describe()");
 
 std::optional<uint8_t> hexDigit(char digit) {
   if (digit >= '0' && digit <= '9') return digit - '0';

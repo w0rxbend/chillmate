@@ -9,6 +9,7 @@ int main() {
   UNITY_BEGIN();
   runMiBeaconTests();
   runSensorConfigTests();
+  runSensorStateTests();
   runReportTests();
   return UNITY_END();
 }

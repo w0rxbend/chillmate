@@ -10,11 +10,9 @@ from a Xiaomi Body Composition Scale S400 (MJTZC01YM).
 
 ## Hardware
 
-The board is described in the [repo overview](../README.md#hardware). In this
-folder, board means that PCB. The Mill module
-[`platform/board`](../platform/board/README.md) is a terminal screen, not this
-hardware. Connect the USB-C port marked `COM` on the back of the board. That
-port carries both upload and the serial log.
+The board is described in the [repo overview](../README.md#hardware). Connect
+the USB-C port marked `COM` on the back of the board. That port carries both
+upload and the serial log.
 
 ## Quick start
 

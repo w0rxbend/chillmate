@@ -17,6 +17,7 @@
 #include "MiBeacon.h"
 #include "Report.h"
 #include "SensorConfig.h"
+#include "SensorState.h"
 
 #if !__has_include("config.h")
 #error "Copy include/config.example.h to include/config.h and fill it in."
@@ -47,9 +48,7 @@ struct Advert {
 
 struct Sensor {
   mibeacon::Device device;
-  SensorReading reading;
-  std::optional<uint8_t> lastCounter;
-  std::optional<uint32_t> lastHeardSeconds;
+  SensorState state;
 };
 
 constexpr size_t kSensorCount = std::size(SENSORS);
@@ -83,8 +82,8 @@ void loadSensors() {
       haltOnBadConfig(SENSORS[i], parsed.error);
     }
     sensors[i].device = parsed.device;
-    sensors[i].reading.name = SENSORS[i].name;
-    sensors[i].reading.mac = SENSORS[i].mac;
+    sensors[i].state.reading.name = SENSORS[i].name;
+    sensors[i].state.reading.mac = SENSORS[i].mac;
   }
 }
 
@@ -136,16 +135,13 @@ void recordAdvert(const Advert& advert) {
   // Sensors also advertise frames that carry no reading.
   if (frame.status == mibeacon::Status::NoMeasurement) return;
   if (frame.status != mibeacon::Status::Ok) {
-    log_w("%s: %s", sensor.reading.name, mibeacon::describe(frame.status));
+    log_w("%s: %s", sensor.state.reading.name,
+          mibeacon::describe(frame.status));
     return;
   }
-
-  sensor.reading.rssiDbm = advert.rssiDbm;
-  sensor.lastHeardSeconds = uptimeSeconds();
-  if (sensor.lastCounter == frame.counter) return;  // repeat, already published
-  sensor.lastCounter = frame.counter;
-  sensor.reading.measurement.merge(frame.measurement);
-  publish(sensor.reading);
+  if (applyFrame(sensor.state, frame, advert.rssiDbm, uptimeSeconds())) {
+    publish(sensor.state.reading);
+  }
 }
 
 std::optional<uint8_t> findSensor(const uint8_t* macLittleEndian) {
@@ -285,11 +281,7 @@ std::vector<SensorReading> snapshotReadings() {
   std::vector<SensorReading> readings;
   readings.reserve(kSensorCount);
   for (const Sensor& sensor : sensors) {
-    SensorReading reading = sensor.reading;
-    if (sensor.lastHeardSeconds) {
-      reading.ageSeconds = now - *sensor.lastHeardSeconds;
-    }
-    readings.push_back(reading);
+    readings.push_back(readingAt(sensor.state, now));
   }
   return readings;
 }

@@ -19,6 +19,8 @@ constexpr uint16_t kHasObjects = 0x0040;
 constexpr unsigned kVersionShift = 12;
 constexpr unsigned kFirstCcmVersion = 4;  // v2 and v3 use an older cipher
 constexpr uint8_t kCapabilityHasIo = 0x20;
+constexpr size_t kCapabilityLength = 1;
+constexpr size_t kCapabilityWithIoLength = 2;  // an IO byte follows
 
 constexpr size_t kFixedHeaderLength = 5;
 constexpr size_t kProductIdOffset = 2;
@@ -26,12 +28,9 @@ constexpr size_t kCounterOffset = 4;
 constexpr size_t kProductIdAndCounterLength = 3;
 constexpr size_t kExtendedCounterLength = 3;
 constexpr size_t kTrailerLength = kExtendedCounterLength + kTagLength;
-constexpr size_t kObjectHeaderLength = 3;  // object id (2), value length (1)
-
-static_assert(kMacLength + kProductIdAndCounterLength +
-                      kExtendedCounterLength ==
-                  kNonceLength,
-              "nonce is MAC, product id, counter, extended counter");
+// Object header: object id (2), then value length (1).
+constexpr size_t kObjectValueLengthOffset = 2;
+constexpr size_t kObjectHeaderLength = kObjectValueLengthOffset + 1;
 
 struct FrameView {
   const uint8_t* bytes;
@@ -39,6 +38,23 @@ struct FrameView {
   const uint8_t* objects;  // followed by the trailer in an encrypted frame
   size_t objectsLength;    // includes that trailer
 };
+
+static_assert(kMacLength + kProductIdAndCounterLength +
+                      kExtendedCounterLength ==
+                  kNonceLength,
+              "nonce is MAC, product id, counter, extended counter");
+
+std::array<uint8_t, kNonceLength> nonceFor(const FrameView& view,
+                                           const Device& device,
+                                           const uint8_t* extendedCounter) {
+  std::array<uint8_t, kNonceLength> nonce;
+  std::memcpy(nonce.data(), device.macLittleEndian.data(), kMacLength);
+  std::memcpy(nonce.data() + kMacLength, view.bytes + kProductIdOffset,
+              kProductIdAndCounterLength);
+  std::memcpy(nonce.data() + kMacLength + kProductIdAndCounterLength,
+              extendedCounter, kExtendedCounterLength);
+  return nonce;
+}
 
 uint16_t readUint16(const uint8_t* bytes) {
   return static_cast<uint16_t>(bytes[0] | (bytes[1] << 8));
@@ -108,7 +124,7 @@ std::optional<Measurement> readObjects(const uint8_t* objects, size_t length) {
   while (offset < length) {
     if (length - offset < kObjectHeaderLength) return std::nullopt;
     const uint16_t id = readUint16(objects + offset);
-    const size_t valueLength = objects[offset + 2];
+    const size_t valueLength = objects[offset + kObjectValueLengthOffset];
     const uint8_t* value = objects + offset + kObjectHeaderLength;
     offset += kObjectHeaderLength + valueLength;
     if (offset > length) return std::nullopt;
@@ -128,7 +144,8 @@ std::optional<size_t> findObjectsOffset(const uint8_t* frame, size_t length,
   if (control & kHasMac) offset += kMacLength;
   if (control & kHasCapability) {
     if (offset >= length) return std::nullopt;
-    offset += (frame[offset] & kCapabilityHasIo) ? 2 : 1;
+    offset += (frame[offset] & kCapabilityHasIo) ? kCapabilityWithIoLength
+                                                 : kCapabilityLength;
   }
   if (offset > length) return std::nullopt;
   return offset;
@@ -150,14 +167,10 @@ Frame decodeEncrypted(const FrameView& view, const Device& device) {
 
   const size_t sealedLength = view.objectsLength - kTrailerLength;
   const uint8_t* extendedCounter = view.objects + sealedLength;
-  uint8_t nonce[kNonceLength];
-  std::memcpy(nonce, device.macLittleEndian.data(), kMacLength);
-  std::memcpy(nonce + kMacLength, view.bytes + kProductIdOffset,
-              kProductIdAndCounterLength);
-  std::memcpy(nonce + kMacLength + kProductIdAndCounterLength, extendedCounter,
-              kExtendedCounterLength);
+  const std::array<uint8_t, kNonceLength> nonce =
+      nonceFor(view, device, extendedCounter);
 
-  const SealedObjects sealed{device.bindkey->data(), nonce, view.objects,
+  const SealedObjects sealed{device.bindkey->data(), nonce.data(), view.objects,
                              sealedLength,
                              extendedCounter + kExtendedCounterLength};
   uint8_t plaintext[kMaxFrameLength];

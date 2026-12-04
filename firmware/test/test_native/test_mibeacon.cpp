@@ -4,6 +4,7 @@
 #include <iterator>
 
 #include "MiBeacon.h"
+#include "expect.h"
 #include "suites.h"
 
 using mibeacon::Device;
@@ -27,6 +28,9 @@ const Device kClearSquareSensor{{0x4c, 0x94, 0xb4, 0x38, 0xc1, 0xa4},
 const uint8_t kClearSquareFrame[] = {0x50, 0x30, 0x5b, 0x05, 0x03, 0x4c,
                                      0x94, 0xb4, 0x38, 0xc1, 0xa4, 0x0d,
                                      0x10, 0x04, 0x10, 0x01, 0xea, 0x01};
+// Synthetic: the header of the clear frame with the object flag cleared.
+const uint8_t kIdleFrame[] = {0x10, 0x30, 0x5b, 0x05, 0x03, 0x4c,
+                              0x94, 0xb4, 0x38, 0xc1, 0xa4};
 
 // Reference: LYWSD03MMC A4:C1:38:02:83:F4 on stock firmware, MiBeacon v5
 // encrypted with bindkey e9ea895fac7cca6d30532432a516f3a8.
@@ -53,24 +57,31 @@ const uint8_t kScaleImpedanceFrame[] = {
     0x48, 0x59, 0xd5, 0x3b, 0x0b, 0xd6, 0xef, 0x0b, 0x25, 0xdb, 0x72, 0x78,
     0x5e, 0x7e, 0x2f, 0x46, 0xd6, 0x00, 0x00, 0x00, 0xd8, 0x64, 0x2d, 0xf6};
 
+// Compares enum values; the description only names the actual status.
+void assertStatus(Status expected, Status actual) {
+  TEST_ASSERT_EQUAL_INT_MESSAGE(static_cast<int>(expected),
+                                static_cast<int>(actual),
+                                mibeacon::describe(actual));
+}
+
 void test_clear_frame_yields_temperature_humidity_and_battery() {
   const Frame frame = mibeacon::decode(kRoundSensorFrame,
                                        sizeof(kRoundSensorFrame), kRoundSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::Ok);
+  assertStatus(Status::Ok, frame.status);
   TEST_ASSERT_EQUAL_UINT8(0xa3, frame.counter);
-  TEST_ASSERT_EQUAL_FLOAT(18.0f, *frame.measurement.temperatureCelsius);
-  TEST_ASSERT_EQUAL_FLOAT(66.1f, *frame.measurement.humidityPercent);
-  TEST_ASSERT_EQUAL_UINT8(59, *frame.measurement.batteryPercent);
+  TEST_ASSERT_EQUAL_FLOAT(18.0f, valueOf(frame.measurement.temperatureCelsius));
+  TEST_ASSERT_EQUAL_FLOAT(66.1f, valueOf(frame.measurement.humidityPercent));
+  TEST_ASSERT_EQUAL_UINT8(59, valueOf(frame.measurement.batteryPercent));
 }
 
 void test_clear_square_sensor_frame_yields_temperature_and_humidity() {
   const Frame frame = mibeacon::decode(
       kClearSquareFrame, sizeof(kClearSquareFrame), kClearSquareSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::Ok);
-  TEST_ASSERT_EQUAL_FLOAT(27.2f, *frame.measurement.temperatureCelsius);
-  TEST_ASSERT_EQUAL_FLOAT(49.0f, *frame.measurement.humidityPercent);
+  assertStatus(Status::Ok, frame.status);
+  TEST_ASSERT_EQUAL_FLOAT(27.2f, valueOf(frame.measurement.temperatureCelsius));
+  TEST_ASSERT_EQUAL_FLOAT(49.0f, valueOf(frame.measurement.humidityPercent));
   TEST_ASSERT_FALSE(frame.measurement.batteryPercent.has_value());
 }
 
@@ -82,17 +93,18 @@ void test_temperature_below_zero_keeps_its_sign() {
   const Frame frame =
       mibeacon::decode(frostFrame, sizeof(frostFrame), kClearSquareSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::Ok);
-  TEST_ASSERT_EQUAL_FLOAT(-10.0f, *frame.measurement.temperatureCelsius);
+  assertStatus(Status::Ok, frame.status);
+  TEST_ASSERT_EQUAL_FLOAT(-10.0f,
+                          valueOf(frame.measurement.temperatureCelsius));
 }
 
 void test_encrypted_frame_is_opened_with_the_bindkey() {
   const Frame frame = mibeacon::decode(kEncryptedFrame, sizeof(kEncryptedFrame),
                                        kStockSquareSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::Ok);
+  assertStatus(Status::Ok, frame.status);
   TEST_ASSERT_EQUAL_UINT8(0x50, frame.counter);
-  TEST_ASSERT_EQUAL_FLOAT(46.7f, *frame.measurement.humidityPercent);
+  TEST_ASSERT_EQUAL_FLOAT(46.7f, valueOf(frame.measurement.humidityPercent));
   TEST_ASSERT_FALSE(frame.measurement.temperatureCelsius.has_value());
 }
 
@@ -100,9 +112,9 @@ void test_scale_frame_yields_weight() {
   const Frame frame =
       mibeacon::decode(kScaleWeightFrame, sizeof(kScaleWeightFrame), kScale);
 
-  TEST_ASSERT_TRUE(frame.status == Status::Ok);
+  assertStatus(Status::Ok, frame.status);
   TEST_ASSERT_EQUAL_UINT8(0x0a, frame.counter);
-  TEST_ASSERT_EQUAL_FLOAT(69.9f, *frame.measurement.weightKilograms);
+  TEST_ASSERT_EQUAL_FLOAT(69.9f, valueOf(frame.measurement.weightKilograms));
   TEST_ASSERT_FALSE(frame.measurement.temperatureCelsius.has_value());
 }
 
@@ -110,7 +122,7 @@ void test_scale_frame_without_mass_has_no_measurement() {
   const Frame frame = mibeacon::decode(kScaleImpedanceFrame,
                                        sizeof(kScaleImpedanceFrame), kScale);
 
-  TEST_ASSERT_TRUE(frame.status == Status::NoMeasurement);
+  assertStatus(Status::NoMeasurement, frame.status);
 }
 
 void test_inspect_names_the_scale() {
@@ -128,7 +140,7 @@ void test_encrypted_frame_with_wrong_bindkey_fails_authentication() {
   const Frame frame = mibeacon::decode(kEncryptedFrame, sizeof(kEncryptedFrame),
                                        wrongKeySensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::AuthenticationFailed);
+  assertStatus(Status::AuthenticationFailed, frame.status);
   TEST_ASSERT_TRUE(frame.measurement.empty());
 }
 
@@ -139,7 +151,7 @@ void test_encrypted_frame_from_another_mac_fails_authentication() {
   const Frame frame =
       mibeacon::decode(kEncryptedFrame, sizeof(kEncryptedFrame), otherSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::AuthenticationFailed);
+  assertStatus(Status::AuthenticationFailed, frame.status);
 }
 
 void test_encrypted_frame_without_bindkey_asks_for_one() {
@@ -149,7 +161,7 @@ void test_encrypted_frame_without_bindkey_asks_for_one() {
   const Frame frame =
       mibeacon::decode(kEncryptedFrame, sizeof(kEncryptedFrame), keylessSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::BindkeyRequired);
+  assertStatus(Status::BindkeyRequired, frame.status);
 }
 
 void test_clear_frame_for_a_sensor_with_bindkey_is_refused() {
@@ -160,7 +172,7 @@ void test_clear_frame_for_a_sensor_with_bindkey_is_refused() {
   const Frame frame = mibeacon::decode(kClearSquareFrame,
                                        sizeof(kClearSquareFrame), keyedSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::NotEncrypted);
+  assertStatus(Status::NotEncrypted, frame.status);
   TEST_ASSERT_TRUE(frame.measurement.empty());
 }
 
@@ -173,25 +185,21 @@ void test_legacy_encryption_is_reported_unsupported() {
   const Frame frame =
       mibeacon::decode(legacyFrame, sizeof(legacyFrame), kStockSquareSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::Unsupported);
+  assertStatus(Status::Unsupported, frame.status);
 }
 
 void test_frame_without_objects_has_no_measurement() {
-  // Synthetic: the header of the clear frame with the object flag cleared.
-  const uint8_t idleFrame[] = {0x10, 0x30, 0x5b, 0x05, 0x03, 0x4c,
-                               0x94, 0xb4, 0x38, 0xc1, 0xa4};
-
   const Frame frame =
-      mibeacon::decode(idleFrame, sizeof(idleFrame), kClearSquareSensor);
+      mibeacon::decode(kIdleFrame, sizeof(kIdleFrame), kClearSquareSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::NoMeasurement);
+  assertStatus(Status::NoMeasurement, frame.status);
 }
 
 void test_frame_cut_inside_an_object_is_malformed() {
   const Frame frame = mibeacon::decode(
       kClearSquareFrame, sizeof(kClearSquareFrame) - 1, kClearSquareSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::Malformed);
+  assertStatus(Status::Malformed, frame.status);
   TEST_ASSERT_TRUE(frame.measurement.empty());
 }
 
@@ -199,13 +207,13 @@ void test_frame_shorter_than_its_header_is_malformed() {
   const Frame frame =
       mibeacon::decode(kClearSquareFrame, 4, kClearSquareSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::Malformed);
+  assertStatus(Status::Malformed, frame.status);
 }
 
 void test_encrypted_frame_too_short_for_its_trailer_is_malformed() {
   const Frame frame = mibeacon::decode(kEncryptedFrame, 14, kStockSquareSensor);
 
-  TEST_ASSERT_TRUE(frame.status == Status::Malformed);
+  assertStatus(Status::Malformed, frame.status);
 }
 
 void test_inspect_reads_model_and_encryption_without_a_bindkey() {
@@ -228,15 +236,62 @@ void test_inspect_tells_a_clear_frame_from_an_encrypted_one() {
 }
 
 void test_inspect_sees_that_a_frame_carries_no_objects() {
-  // Synthetic: the header of the clear frame with the object flag cleared.
-  const uint8_t idleFrame[] = {0x10, 0x30, 0x5b, 0x05, 0x03, 0x4c,
-                               0x94, 0xb4, 0x38, 0xc1, 0xa4};
-
   const std::optional<mibeacon::Announcement> heard =
-      mibeacon::inspect(idleFrame, sizeof(idleFrame));
+      mibeacon::inspect(kIdleFrame, sizeof(kIdleFrame));
 
   TEST_ASSERT_TRUE(heard.has_value());
   TEST_ASSERT_FALSE(heard->carriesObjects);
+}
+
+// Synthetic clear frames from kClearSquareSensor with frame control 0x3070:
+// MAC, capability and objects. Each ends in object 0x1004 at 23.4 degrees.
+void test_capability_byte_without_io_is_skipped() {
+  const uint8_t frame[] = {0x70, 0x30, 0x5b, 0x05, 0x08, 0x4c, 0x94, 0xb4, 0x38,
+                           0xc1, 0xa4, 0x08, 0x04, 0x10, 0x02, 0xea, 0x00};
+
+  const Frame decoded =
+      mibeacon::decode(frame, sizeof(frame), kClearSquareSensor);
+
+  assertStatus(Status::Ok, decoded.status);
+  TEST_ASSERT_EQUAL_FLOAT(23.4f,
+                          valueOf(decoded.measurement.temperatureCelsius));
+}
+
+void test_capability_with_io_skips_its_extra_byte() {
+  const uint8_t frame[] = {0x70, 0x30, 0x5b, 0x05, 0x08, 0x4c,
+                           0x94, 0xb4, 0x38, 0xc1, 0xa4, 0x28,
+                           0x00, 0x04, 0x10, 0x02, 0xea, 0x00};
+
+  const Frame decoded =
+      mibeacon::decode(frame, sizeof(frame), kClearSquareSensor);
+
+  assertStatus(Status::Ok, decoded.status);
+  TEST_ASSERT_EQUAL_FLOAT(23.4f,
+                          valueOf(decoded.measurement.temperatureCelsius));
+}
+
+void test_frame_cut_before_its_capability_is_malformed() {
+  const uint8_t frame[] = {0x70, 0x30, 0x5b, 0x05, 0x08, 0x4c,
+                           0x94, 0xb4, 0x38, 0xc1, 0xa4};
+
+  const Frame decoded =
+      mibeacon::decode(frame, sizeof(frame), kClearSquareSensor);
+
+  assertStatus(Status::Malformed, decoded.status);
+}
+
+void test_unknown_object_is_skipped() {
+  // Synthetic: object 0x2001 of one byte, then object 0x1004 at 23.4 degrees.
+  const uint8_t frame[] = {0x50, 0x30, 0x5b, 0x05, 0x09, 0x4c, 0x94,
+                           0xb4, 0x38, 0xc1, 0xa4, 0x01, 0x20, 0x01,
+                           0x7f, 0x04, 0x10, 0x02, 0xea, 0x00};
+
+  const Frame decoded =
+      mibeacon::decode(frame, sizeof(frame), kClearSquareSensor);
+
+  assertStatus(Status::Ok, decoded.status);
+  TEST_ASSERT_EQUAL_FLOAT(23.4f,
+                          valueOf(decoded.measurement.temperatureCelsius));
 }
 
 void test_inspect_rejects_a_frame_shorter_than_its_header() {
@@ -271,4 +326,8 @@ void runMiBeaconTests() {
   RUN_TEST(test_frame_cut_inside_an_object_is_malformed);
   RUN_TEST(test_frame_shorter_than_its_header_is_malformed);
   RUN_TEST(test_encrypted_frame_too_short_for_its_trailer_is_malformed);
+  RUN_TEST(test_capability_byte_without_io_is_skipped);
+  RUN_TEST(test_capability_with_io_skips_its_extra_byte);
+  RUN_TEST(test_frame_cut_before_its_capability_is_malformed);
+  RUN_TEST(test_unknown_object_is_skipped);
 }
