@@ -2,3 +2,6 @@
 .vscode
 firmware/include/config.h
 platform/out/
+platform/web/node_modules/
+platform/web/.vite/
+platform/.env

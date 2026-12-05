@@ -1,9 +1,99 @@
+# Local stack: Timescale, the API, the Readings panel, and a scrape timer.
+#
+# Build first, from platform/:
+#   ./mill -j 1 api.assembly
+#   ./mill -j 1 web.fastLinkJS
+# Then copy .env.example to .env, set CHILLMATE_HUB_URL, and run:
+#   docker compose up -d
+# Open http://127.0.0.1:<CHILLMATE_PANEL_PORT>, 5173 by default.
+#
+# The API binds loopback only (no host setting), so api, panel and scraper use the
+# host network. Only the panel can listen beyond 127.0.0.1, when CHILLMATE_PANEL_HOST
+# says so; its proxy passes GET only, so LAN devices can read but not change data.
+
 services:
   timescale:
     image: timescale/timescaledb-ha:pg18.7-ts2.32.2-oss@sha256:b9f4564beb6e231a8ba6cbf5e28c28cd97ccb6c8f38b18bc7467b961ace1261c
+    # The -oss image has no TSL library; without this, CREATE EXTENSION fails.
+    command: ["postgres", "-c", "timescaledb.license=apache"]
     environment:
       POSTGRES_PASSWORD: chillmate
       POSTGRES_USER: chillmate
       POSTGRES_DB: chillmate
     ports:
       - "127.0.0.1:5432:5432"
+    volumes:
+      - timescale-data:/home/postgres/pgdata
+      # Runs once, when the data volume is first created.
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chillmate -d chillmate"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  api:
+    image: eclipse-temurin:25-jre
+    network_mode: host
+    depends_on:
+      timescale:
+        condition: service_healthy
+    environment:
+      CHILLMATE_DB_PASSWORD: chillmate
+      CHILLMATE_LISTEN_PORT: ${CHILLMATE_API_PORT:-8080}
+    volumes:
+      - ./out/api/assembly.dest/out.jar:/app/api.jar:ro
+    command: ["java", "-jar", "/app/api.jar"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c \"</dev/tcp/127.0.0.1/$$CHILLMATE_LISTEN_PORT\""]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  panel:
+    image: node:22-alpine
+    network_mode: host
+    user: node
+    working_dir: /platform/web
+    environment:
+      CHILLMATE_API_PORT: ${CHILLMATE_API_PORT:-8080}
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./web:/platform/web
+      - ./out/web/fastLinkJS.dest:/platform/out/web/fastLinkJS.dest:ro
+    command: ["npx", "--yes", "vite@6.3.5", "--host", "${CHILLMATE_PANEL_HOST:-127.0.0.1}", "--port", "${CHILLMATE_PANEL_PORT:-5173}", "--strictPort"]
+
+  # shortcut: the API has no schedule yet, so this loop calls :scrape on a timer.
+  # Replace it once HubScrapeLoop is wired into Main.
+  scraper:
+    image: curlimages/curl:8.11.1
+    network_mode: host
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      HUB_ID: ${CHILLMATE_HUB_ID:-home}
+      HUB_URL: ${CHILLMATE_HUB_URL:-}
+      SCRAPE_SECONDS: ${CHILLMATE_SCRAPE_SECONDS:-60}
+      API_PORT: ${CHILLMATE_API_PORT:-8080}
+    entrypoint:
+      - sh
+      - -c
+      - |
+        api=http://127.0.0.1:$$API_PORT
+        if [ -z "$$HUB_URL" ]; then
+          echo "set CHILLMATE_HUB_URL to http://<hub-address>/metrics" >&2
+          exit 1
+        fi
+        # 409 means the hub is already registered; its stored URL is kept.
+        curl -s -o /dev/null -w "create $$HUB_ID: %{http_code}\n" -X POST "$$api/v1/hubs?hub_id=$$HUB_ID" \
+          -H 'Content-Type: application/json' -d "{\"metrics_url\":\"$$HUB_URL\"}"
+        while true; do
+          curl -s -o /dev/null -w "scrape $$HUB_ID: %{http_code}\n" -X POST "$$api/v1/hubs/$$HUB_ID:scrape"
+          sleep "$$SCRAPE_SECONDS"
+        done
+
+volumes:
+  timescale-data:
