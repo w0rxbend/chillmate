@@ -25,7 +25,7 @@
     <p class="limit">The case is a design proposal. It is not printed. Hardware dimensions are not measured.</p>
     <div class="prose">
       <p>Flash from <code>firmware/</code>, then open the <code>/metrics</code> URL in the <code>Wi-Fi up</code> log.</p>
-      <p>The commands below are copied from the repo. This pass did not flash a board, did not run Mill, and did not open the Readings page.</p>
+      <p>The commands below are copied from the repo. This pass did not flash a board and did not run Mill.</p>
 
       <h2>What the hub does</h2>
       <p>The firmware is an ESP32 hub for Xiaomi Mijia BLE sensors. It listens to advertisements. Each new reading can go to MQTT, to an HTTP POST, and to Prometheus <code>GET /metrics</code>. MQTT stays off while <code>MQTT_URI</code> is empty. HTTP POST stays off while <code>POST_URL</code> is empty.</p>
@@ -148,26 +148,23 @@
       <p>Other lines from <code>DashText</code>: <code>reading hubs</code>, <code>no hubs stored</code>, <code>no sensors stored</code>, and <code>no gauges stored</code>. If the platform cannot be reached, the text is <code>The platform could not be reached.</code></p>
       <p>If uni has no TTY, it writes the screen once and does not wait for keys. If glyphora fails to start, it prints <code>glyphora: </code> plus the error and exits <code>1</code>.</p>
 
-      <h2>Read the Readings panel</h2>
-      <p>The page is <code>platform/web/index.html</code>. The title is Readings. The noscript line says the page needs JavaScript. There is no login and no chart. <code>platform/web</code> has no chart code. <code>platform/docs/PLAN.md</code> says no chart package and no login screen.</p>
-      <p><code>platform/docs/PLAN.md</code> prints <code>./mill web.fastLinkJS</code> from <code>platform/</code>. <code>main.js</code> imports <code>./style.css</code> and <code>../out/web/fastLinkJS.dest/main.js</code>. <code>platform/docs/design/frontend.md</code> names dev as <code>npx vite</code> from <code>platform/web</code>. That note pins no npm version and no port. <code>vite.config.js</code> is only <code>base: "./"</code>. This pass did not run those commands and did not open the page.</p>
-      <p>The API matcher does not serve this HTML. <code>PlatformServer.scala</code> sets no CORS header. <code>platform/docs/design/api.md</code> says a browser page on another origin cannot call this API. This page does not add a proxy.</p>
-      <p>The page only sends <code>GET</code>. <code>PanelClient.get</code> uses <code>Request.get</code>. Paths from <code>PanelPaths</code>:</p>
+      <h2>Read the dashboard and the TV screen</h2>
+      <p>Two pages in <code>platform/web</code>, both Scala.js with no chart package: rings and lines are hand-drawn SVG. <code>index.html</code> is the dashboard. <code>tv.html</code> is the view-only TV screen. Both need JavaScript and have no login.</p>
+      <p><code>docker compose up -d</code> in <code>platform/</code> serves both pages with Vite and forwards <code>/v1</code> to the API. The forward passes <code>GET</code> only; any other method gets a 404. <code>PlatformServer.scala</code> sets no CORS header, so the pages must come from that same origin. <a href="https://github.com/w0rxbend/chillmate/blob/main/platform/web/README.md"><code>platform/web/README.md</code></a> shows how to open the TV screen from another device on the LAN.</p>
+      <p>The pages only send <code>GET</code>. Paths from <code>PanelPaths</code>, each with <code>page_size=1000</code>, following <code>next_page_token</code>:</p>
       <ul>
         <li><code>/v1/hubs</code></li>
         <li><code>/v1/hubs/{hub}/sensors</code></li>
-        <li><code>/v1/hubs/{hub}/sensors/{sensor}</code></li>
         <li><code>/v1/hubs/{hub}/sensors/{sensor}/samples</code> with <code>metric</code>, <code>interval_start</code>, and <code>interval_end</code></li>
       </ul>
-      <p>How to read it:</p>
+      <p>How to read the dashboard:</p>
       <ol>
-        <li>Wait until Hubs finishes loading. Hub buttons use the resource name.</li>
-        <li>Choose a hub. Sensor buttons use <code>display_name</code>.</li>
-        <li>Read Now. Temperature, when present, is the large number. Its unit is °C. It is not repeated as a line.</li>
-        <li>Read the other latest lines: Humidity, Battery, Weight, Signal, and Age. Units are %, %, kg, dBm, and seconds.</li>
-        <li>Read Samples. It is a table of Time and Value for one metric. Windows are 1 hour, 24 hours, and 7 days. The default selection is <code>Window.Day</code>, labeled 24 hours.</li>
+        <li>Read the header: the clock, the mean temperature and humidity across rooms, the warmest and coolest room, and how many sensors are live.</li>
+        <li>Read a room card. The large number is temperature in °C. The ring is humidity. The battery level is top right. The dot and its words say how recently the hub heard the sensor: Live up to 5 minutes, then the time since, then No signal after 30 minutes.</li>
+        <li>Read the line under it: the last 24 hours of temperature, with the low and the high.</li>
+        <li>Open a card for rings of temperature, humidity, battery, and signal, and a chart of one gauge over 1 hour, 24 hours, or 7 days. Hover the chart for one reading. Show as a table lists the same numbers.</li>
       </ol>
-      <p><code>Next</code> appears only when the payload has <code>next_page_token</code>. <code>Try again</code> appears when a region fails.</p>
+      <p>The TV screen shows the clock, the same header figures, and the same cards. It takes no input. Both pages refresh rooms every minute and trends every five minutes. When a refresh fails, the status line says so and the last readings stay on screen.</p>
     </div>
   </main>
   <footer class="foot">

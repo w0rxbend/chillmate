@@ -16,10 +16,6 @@ object GaugeTextTest extends TestSuite:
     test("a number past the Long range keeps the double text") {
       assert(GaugeText.number(1e21) == "1e+21")
     }
-    test("a known metric has a label and a unit") {
-      assert(GaugeText.label("mijia_temperature_celsius") == "Temperature")
-      assert(GaugeText.unit("mijia_temperature_celsius") == "°C")
-    }
     test("each known metric keeps its label and unit") {
       val metrics = Vector(
         "mijia_temperature_celsius",
@@ -29,11 +25,21 @@ object GaugeTextTest extends TestSuite:
         "mijia_rssi_dbm",
         "mijia_reading_age_seconds"
       )
-      val shown = metrics.map(metric => s"${GaugeText.label(metric)} ${GaugeText.unit(metric)}")
+      val shown = metrics.flatMap(Gauge.of).map(gauge => s"${gauge.label} ${gauge.unit}")
       assert(shown == Vector("Temperature °C", "Humidity %", "Battery %", "Weight kg", "Signal dBm", "Age seconds"))
     }
-    test("an unknown metric shows its own name and no unit") {
-      assert(GaugeText.label("other_metric") == "other_metric")
-      assert(GaugeText.unit("other_metric") == "")
+    test("an unknown metric has no gauge") {
+      assert(Gauge.of("other_metric").isEmpty)
+    }
+    test("a value keeps the decimals its gauge shows") {
+      assert(GaugeText.value(Gauge.Temperature, 21.04) == "21.0")
+      assert(GaugeText.value(Gauge.Humidity, 48.6) == "49")
+    }
+    test("a value that rounds to zero drops the minus sign") {
+      assert(GaugeText.value(Gauge.Temperature, -0.04) == "0.0")
+    }
+    test("elapsed time reads in the largest whole unit") {
+      val shown = Vector(30d, 125d, 7300d, 200000d).map(GaugeText.elapsed)
+      assert(shown == Vector("just now", "2 min ago", "2 h ago", "2 d ago"))
     }
   }

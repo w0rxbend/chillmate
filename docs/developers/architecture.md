@@ -62,7 +62,7 @@ This type is in `platform/api` and is not bound by `ApiDesign` or `PlatformServe
 
 ## Web
 
-`platform/web` is the Mill module `web`, package `com.worxbend.chillmate.platform.panel`. The page title is Readings. It needs JavaScript. It only GETs hubs, one hub's sensors, one sensor, and that sensor's samples. There is no login and no chart. The API matcher does not serve this HTML. `PlatformServer` sets no CORS header. `platform/docs/design/api.md` says a browser page on another origin cannot call this API.
+`platform/web` is the Mill module `web`, package `com.worxbend.chillmate.platform.panel`. It serves two pages: `index.html`, the dashboard, and `tv.html`, a view-only TV screen. Both need JavaScript. They only GET hubs, each hub's sensors, and sensor samples. There is no login. Charts are hand-drawn SVG, with no chart package. The API matcher does not serve this HTML; the Vite dev server forwards `/v1` and passes GET only. `PlatformServer` sets no CORS header. `platform/docs/design/api.md` says a browser page on another origin cannot call this API.
 
 ## dash
 

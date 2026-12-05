@@ -4,7 +4,7 @@ Flash from `firmware/`, then open the `/metrics` URL in the `Wi-Fi up` log.
 
 The case is a design proposal. It is not printed. Hardware dimensions are not measured.
 
-The commands below are copied from the repo. This pass did not flash a board, did not run Mill, and did not open the Readings page.
+The commands below are copied from the repo. This pass did not flash a board and did not run Mill.
 
 ## What the hub does
 
@@ -97,27 +97,23 @@ Other lines from `DashText`: `reading hubs`, `no hubs stored`, `no sensors store
 
 If uni has no TTY, it writes the screen once and does not wait for keys. If glyphora fails to start, it prints `glyphora: ` plus the error and exits `1`.
 
-## Read the Readings panel
+## Read the dashboard and the TV screen
 
-The page is `platform/web/index.html`. The title is Readings. The noscript line says the page needs JavaScript. There is no login and no chart. `platform/web` has no chart code. `platform/docs/PLAN.md` says no chart package and no login screen.
+Two pages in `platform/web`, both Scala.js with no chart package: rings and lines are hand-drawn SVG. `index.html` is the dashboard. `tv.html` is the view-only TV screen. Both need JavaScript and have no login.
 
-`platform/docs/PLAN.md` prints `./mill web.fastLinkJS` from `platform/`. `main.js` imports `./style.css` and `../out/web/fastLinkJS.dest/main.js`. `platform/docs/design/frontend.md` names dev as `npx vite` from `platform/web`. That note pins no npm version and no port. `vite.config.js` is only `base: "./"`. This pass did not run those commands and did not open the page.
+`docker compose up -d` in `platform/` serves both pages with Vite and forwards `/v1` to the API. The forward passes `GET` only; any other method gets a 404. `PlatformServer.scala` sets no CORS header, so the pages must come from that same origin. [`platform/web/README.md`](../../platform/web/README.md) shows how to open the TV screen from another device on the LAN.
 
-The API matcher does not serve this HTML. `PlatformServer.scala` sets no CORS header. `platform/docs/design/api.md` says a browser page on another origin cannot call this API. This page does not add a proxy.
-
-The page only sends `GET`. `PanelClient.get` uses `Request.get`. Paths from `PanelPaths`:
+The pages only send `GET`. Paths from `PanelPaths`, each with `page_size=1000`, following `next_page_token`:
 
 - `/v1/hubs`
 - `/v1/hubs/{hub}/sensors`
-- `/v1/hubs/{hub}/sensors/{sensor}`
 - `/v1/hubs/{hub}/sensors/{sensor}/samples` with `metric`, `interval_start`, and `interval_end`
 
-How to read it:
+How to read the dashboard:
 
-1. Wait until Hubs finishes loading. Hub buttons use the resource name.
-2. Choose a hub. Sensor buttons use `display_name`.
-3. Read Now. Temperature, when present, is the large number. Its unit is °C. It is not repeated as a line.
-4. Read the other latest lines: Humidity, Battery, Weight, Signal, and Age. Units are %, %, kg, dBm, and seconds.
-5. Read Samples. It is a table of Time and Value for one metric. Windows are 1 hour, 24 hours, and 7 days. The default selection is `Window.Day`, labeled 24 hours.
+1. Read the header: the clock, the mean temperature and humidity across rooms, the warmest and coolest room, and how many sensors are live.
+2. Read a room card. The large number is temperature in °C. The ring is humidity. The battery level is top right. The dot and its words say how recently the hub heard the sensor: Live up to 5 minutes, then the time since, then No signal after 30 minutes.
+3. Read the line under it: the last 24 hours of temperature, with the low and the high.
+4. Open a card for rings of temperature, humidity, battery, and signal, and a chart of one gauge over 1 hour, 24 hours, or 7 days. Hover the chart for one reading. Show as a table lists the same numbers.
 
-`Next` appears only when the payload has `next_page_token`. `Try again` appears when a region fails.
+The TV screen shows the clock, the same header figures, and the same cards. It takes no input. Both pages refresh rooms every minute and trends every five minutes. When a refresh fails, the status line says so and the last readings stay on screen.

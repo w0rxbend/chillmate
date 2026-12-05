@@ -1,136 +1,925 @@
 @font-face {
-  font-family: "Atkinson Hyperlegible";
-  src: url("./fonts/AtkinsonHyperlegible-Regular.woff2") format("woff2");
-  font-weight: 400;
+  font-family: "Onest";
+  src: url("./fonts/Onest.woff2") format("woff2");
+  font-weight: 400 700;
   font-style: normal;
   font-display: swap;
 }
 
-@font-face {
-  font-family: "Atkinson Hyperlegible";
-  src: url("./fonts/AtkinsonHyperlegible-Bold.woff2") format("woff2");
-  font-weight: 700;
-  font-style: normal;
-  font-display: swap;
-}
-
+/* Night theme. Room accents come from Scala as --accent, one validated slot per room. */
 :root {
-  --font: "Atkinson Hyperlegible", sans-serif;
-  --size-reading: 2.5rem;
-  --size-title: 1.25rem;
-  --size-body: 1rem;
-  --size-label: 0.875rem;
-  --panel: #d5d8d2;
-  --ink: #161a17;
-  --quiet: #3a463f;
-  --fault: #6e2c24;
-  --space-tight: 0.5rem;
-  --space-stack: 1rem;
-  --space-section: 2rem;
+  color-scheme: dark;
+  --font: "Onest", system-ui, sans-serif;
+  --page: #0e0f13;
+  --surface: #17181e;
+  --raised: #20222a;
+  --track: #2c2e37;
+  --line: rgba(255, 255, 255, 0.08);
+  --ink: #f1f0f4;
+  --muted: #a3a1ad;
+  --faint: #6f6d7a;
+  --live: #53c556;
+  --late: #fbb315;
+  --silent: #eb6263;
+  --radius-card: 1.75rem;
+  --radius-control: 999px;
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-12: 3rem;
+}
+
+* {
+  box-sizing: border-box;
 }
 
 body {
   margin: 0;
-  background: var(--panel);
+  min-height: 100vh;
+  background: var(--page);
   color: var(--ink);
   font-family: var(--font);
-  font-size: var(--size-body);
-  font-weight: 400;
+  font-size: 1rem;
   line-height: 1.5;
-}
-
-main {
-  max-width: 40rem;
-  padding: var(--space-stack);
-}
-
-h1,
-h2 {
-  margin: 0 0 var(--space-stack);
-  font-size: var(--size-title);
-  font-weight: 700;
-  line-height: 1.3;
-}
-
-section {
-  margin-top: var(--space-section);
-}
-
-section:first-of-type {
-  margin-top: 0;
-}
-
-p {
-  margin: 0 0 var(--space-stack);
-}
-
-/* A section keeps its status line while it has nothing to say. */
-[role="status"]:empty {
-  margin: 0;
-}
-
-.reading {
-  margin: 0;
-  font-size: var(--size-reading);
-  font-weight: 700;
-  line-height: 1.15;
   font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
 }
 
-.quiet {
-  color: var(--quiet);
-  font-size: var(--size-label);
-  line-height: 1.4;
-}
-
-.fault {
-  color: var(--fault);
-}
-
-button,
-label {
-  min-height: 24px;
-  min-width: 24px;
-  font: inherit;
-  color: inherit;
-  background: transparent;
-  border: 0;
-  text-align: left;
-}
-
-button[aria-current="true"] {
-  font-weight: 700;
+p,
+h1,
+h2,
+h3,
+dl,
+dd,
+figure {
+  margin: 0;
 }
 
 :focus-visible {
   outline: 2px solid var(--ink);
-  outline-offset: 2px;
+  outline-offset: 3px;
 }
 
-#samples {
-  overflow-x: auto;
+/* Page frame */
+
+.app {
+  max-width: 84rem;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-6) var(--space-12);
 }
 
-table {
-  border-collapse: collapse;
-  width: 100%;
+.top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  margin-bottom: var(--space-8);
 }
 
-th,
-td {
-  padding: 0 var(--space-tight) var(--space-tight) 0;
+.brand {
+  flex: 1;
+}
+
+.brand-name {
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.day {
+  color: var(--muted);
+}
+
+.clock {
+  font-size: 2rem;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+}
+
+.tv-link {
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-control);
+  background: var(--raised);
+  color: var(--ink);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.tv-link:hover {
+  background: var(--track);
+}
+
+.status:empty {
+  display: none;
+}
+
+.status {
+  margin-bottom: var(--space-6);
+  padding: var(--space-3) var(--space-4);
+  border-radius: 1rem;
+  background: var(--raised);
+  color: var(--muted);
+}
+
+.section-title {
+  margin: var(--space-8) 0 var(--space-4);
+  font-size: 1.125rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+/* Home summary */
+
+.summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-6) var(--space-12);
+}
+
+.summary-label {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.summary-temp {
+  display: flex;
+  align-items: flex-start;
+  line-height: 1;
+}
+
+.summary-number {
+  font-size: clamp(4rem, 9vw, 6.5rem);
+  font-weight: 500;
+  letter-spacing: -0.05em;
+}
+
+.summary-unit {
+  margin-top: 0.6rem;
+  margin-left: var(--space-1);
+  font-size: 1.5rem;
+  color: var(--muted);
+}
+
+.summary-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-8);
+  padding-bottom: var(--space-2);
+}
+
+.fact-name {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.fact-value {
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+
+/* Room cards */
+
+.rooms {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+  gap: var(--space-4);
+}
+
+.card {
+  --tint: color-mix(in oklab, var(--accent) 16%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-6);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: linear-gradient(160deg, var(--tint), var(--surface) 70%);
+  color: var(--ink);
+  font: inherit;
   text-align: left;
-  font-variant-numeric: tabular-nums;
 }
 
-fieldset {
-  margin: 0 0 var(--space-stack);
-  padding: 0;
+button.card {
+  cursor: pointer;
+  transition: border-color 160ms ease, transform 160ms ease;
+}
+
+button.card:hover {
+  border-color: color-mix(in oklab, var(--accent) 50%, transparent);
+}
+
+button.card:active {
+  transform: scale(0.99);
+}
+
+.card.silent {
+  --tint: var(--surface);
+}
+
+.card.silent .temp,
+.card.silent .ring-holder,
+.card.silent .card-trend {
+  opacity: 0.45;
+}
+
+.card-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.badge {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+}
+
+.badge-icon {
+  width: 1.375rem;
+  height: 1.375rem;
+}
+
+.card-words {
+  display: block;
+  flex: 1;
+  min-width: 0;
+}
+
+.card-title {
+  display: block;
+  overflow: hidden;
+  font-size: 1.125rem;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.fresh {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.fresh-dot {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--faint);
+}
+
+.live .fresh-dot {
+  background: var(--live);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--live) 25%, transparent);
+}
+
+.late .fresh-dot {
+  background: var(--late);
+}
+
+.silent .fresh-dot {
+  background: var(--silent);
+}
+
+.battery {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.battery.low {
+  color: var(--late);
+}
+
+.battery-icon {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.card-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.temp {
+  display: flex;
+  align-items: flex-start;
+  line-height: 1;
+}
+
+.temp-number {
+  font-size: 4.5rem;
+  font-weight: 500;
+  letter-spacing: -0.05em;
+}
+
+.temp-unit {
+  margin-top: 0.4rem;
+  margin-left: var(--space-1);
+  font-size: 1.25rem;
+  color: var(--muted);
+}
+
+.card-trend {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.trend {
+  display: block;
+  width: 100%;
+  height: 3.5rem;
+}
+
+.trend-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.trend-area {
+  fill: color-mix(in oklab, var(--accent) 18%, transparent);
+}
+
+.trend-range {
+  display: block;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+/* Ring gauge */
+
+.ring {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.ring-holder {
+  position: relative;
+  width: var(--ring-size, 6.5rem);
+  aspect-ratio: 1;
+}
+
+.ring-shape {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ring-track,
+.ring-value {
+  fill: none;
+  stroke-linecap: round;
+  stroke-width: 8;
+}
+
+.ring-track {
+  stroke: var(--track);
+}
+
+.ring-value {
+  stroke: var(--accent);
+}
+
+.ring-middle {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.1rem;
+  line-height: 1;
+}
+
+.ring-number {
+  font-size: calc(var(--ring-size, 6.5rem) * 0.26);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+
+.ring-unit {
+  font-size: calc(var(--ring-size, 6.5rem) * 0.13);
+  color: var(--muted);
+}
+
+.ring-name {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.ring-small {
+  --ring-size: 6.5rem;
+}
+
+.ring-large {
+  --ring-size: 8rem;
+}
+
+/* Units such as dBm are too wide beside the number, so the sheet stacks them like a watch face. */
+.ring-large .ring-middle {
+  flex-direction: column;
+}
+
+.ring-large .ring-unit {
+  font-size: calc(var(--ring-size) * 0.11);
+}
+
+/* Room sheet */
+
+.sheet {
+  width: min(48rem, calc(100% - 2rem));
+  max-height: calc(100vh - 2rem);
+  padding: var(--space-6);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.sheet::backdrop {
+  background: rgba(5, 6, 9, 0.7);
+  backdrop-filter: blur(6px);
+}
+
+.sheet[open] {
+  animation: sheet-in 200ms ease-out;
+}
+
+@keyframes sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(1rem);
+  }
+}
+
+.sheet-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.sheet-words {
+  flex: 1;
+  min-width: 0;
+}
+
+.sheet-title {
+  font-size: 1.5rem;
+  font-weight: 600;
+}
+
+.icon-button {
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
   border: 0;
+  border-radius: 50%;
+  background: var(--raised);
+  color: var(--ink);
+  cursor: pointer;
 }
 
-@media (min-width: 768px) {
-  main {
-    padding: var(--space-section);
+.icon-button:hover {
+  background: var(--track);
+}
+
+.icon {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.sheet-rings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  gap: var(--space-4);
+  margin: var(--space-6) 0;
+}
+
+.sheet-controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.segmented {
+  display: inline-flex;
+  padding: var(--space-1);
+  border-radius: var(--radius-control);
+  background: var(--page);
+}
+
+.segment {
+  min-height: 2.25rem;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.segment:hover {
+  color: var(--ink);
+}
+
+.segment[aria-pressed="true"] {
+  background: var(--raised);
+  color: var(--ink);
+}
+
+.chart-card {
+  padding: var(--space-4);
+  border-radius: 1.25rem;
+  background: var(--page);
+}
+
+.chart-note {
+  padding: var(--space-12) 0;
+  color: var(--muted);
+  text-align: center;
+}
+
+.stats {
+  display: flex;
+  gap: var(--space-8);
+  margin-bottom: var(--space-4);
+}
+
+.stat-name {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.stat-value {
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+/* Chart */
+
+.chart {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-areas: "y plot" ". x";
+  gap: var(--space-2);
+}
+
+.chart-y {
+  grid-area: y;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: right;
+}
+
+.chart-x {
+  grid-area: x;
+  display: flex;
+  justify-content: space-between;
+}
+
+.chart-label {
+  color: var(--faint);
+  font-size: 0.75rem;
+}
+
+.chart-plot {
+  grid-area: plot;
+  position: relative;
+  height: 14rem;
+  touch-action: pan-y;
+}
+
+.chart-shape {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.chart-grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.chart-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.chart-area {
+  fill: color-mix(in oklab, var(--accent) 16%, transparent);
+}
+
+.chart-cross,
+.chart-dot,
+.chart-tip {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.chart-cross {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--muted);
+}
+
+.chart-dot {
+  width: 0.625rem;
+  height: 0.625rem;
+  border: 2px solid var(--page);
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translate(-50%, -50%);
+}
+
+.chart-tip {
+  top: calc(-1 * var(--space-3));
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--ink);
+  color: var(--page);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  white-space: nowrap;
+  transform: translate(-50%, -100%);
+}
+
+.shown {
+  visibility: visible;
+}
+
+.table-toggle {
+  margin-top: var(--space-4);
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.table-toggle summary {
+  cursor: pointer;
+}
+
+.data-table {
+  width: 100%;
+  margin-top: var(--space-3);
+  border-collapse: collapse;
+}
+
+.data-table caption {
+  text-align: left;
+  padding-bottom: var(--space-2);
+}
+
+.data-table th,
+.data-table td {
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+
+.data-table td:last-child,
+.data-table th:last-child {
+  text-align: right;
+}
+
+@media (max-width: 40rem) {
+  .app {
+    padding: var(--space-4);
+  }
+
+  .top {
+    flex-wrap: wrap;
+    gap: var(--space-3) var(--space-4);
+  }
+
+  .brand {
+    flex-basis: 100%;
+  }
+
+  .clock {
+    font-size: 1.5rem;
+  }
+
+  .temp-number {
+    font-size: 3.75rem;
+  }
+
+  .stats {
+    gap: var(--space-4);
+  }
+}
+
+/* TV: one fixed 16:9 frame, sized in viewport units, no input, no cursor. */
+
+.tv {
+  overflow: hidden;
+  height: 100vh;
+  cursor: none;
+  font-size: 1.05vw;
+}
+
+.tv .stage {
+  display: flex;
+  flex-direction: column;
+  gap: 1.6vw;
+  height: 100vh;
+  padding: 2.4vw 3vw;
+  animation: drift 1800s linear infinite alternate;
+}
+
+/* Moves the frame a few pixels over half an hour so static parts do not burn into the panel. */
+@keyframes drift {
+  0% {
+    transform: translate(0, 0);
+  }
+  50% {
+    transform: translate(0.3vw, 0.25vw);
+  }
+  100% {
+    transform: translate(-0.25vw, 0.3vw);
+  }
+}
+
+.tv-top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 3vw;
+}
+
+.tv .clock {
+  font-size: 6.4vw;
+  font-weight: 500;
+  line-height: 0.9;
+  letter-spacing: -0.04em;
+}
+
+.tv .day {
+  margin-top: 0.6vw;
+  font-size: 1.6vw;
+}
+
+.tv .summary {
+  flex-wrap: nowrap;
+  gap: 3vw;
+}
+
+.tv .summary-label {
+  font-size: 1.2vw;
+}
+
+.tv .summary-number {
+  font-size: 4.8vw;
+}
+
+.tv .summary-unit {
+  margin-top: 0.5vw;
+  font-size: 1.6vw;
+}
+
+.tv .summary-facts {
+  display: grid;
+  grid-template-columns: repeat(2, auto);
+  gap: 0.8vw 2.4vw;
+}
+
+.tv .fact-name {
+  font-size: 1vw;
+}
+
+.tv .fact-value {
+  font-size: 1.5vw;
+}
+
+.tv .status {
+  margin: 0;
+  font-size: 1.2vw;
+}
+
+.tv .rooms {
+  flex: 1;
+  min-height: 0;
+  grid-template-columns: repeat(3, 1fr);
+  grid-auto-rows: 1fr;
+  gap: 1.2vw;
+}
+
+.tv .rooms[data-count="1"] {
+  grid-template-columns: minmax(0, 40vw);
+  justify-content: center;
+}
+
+.tv .rooms[data-count="2"] {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.tv .rooms[data-count="7"],
+.tv .rooms[data-count="8"] {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.tv .card {
+  overflow: hidden;
+  min-height: 0;
+  gap: 0.4vw;
+  padding: 1.3vw 1.6vw;
+  border-radius: 1.8vw;
+}
+
+.tv .badge {
+  width: 2.8vw;
+  height: 2.8vw;
+}
+
+.tv .badge-icon {
+  width: 1.4vw;
+  height: 1.4vw;
+}
+
+.tv .card-title {
+  font-size: 1.5vw;
+}
+
+.tv .fresh,
+.tv .battery {
+  font-size: 1vw;
+}
+
+.tv .battery-icon {
+  width: 1.3vw;
+  height: 1.3vw;
+}
+
+.tv .temp-number {
+  font-size: 4.6vw;
+}
+
+.tv .temp-unit {
+  margin-top: 0.4vw;
+  font-size: 1.5vw;
+}
+
+.tv .ring-small {
+  --ring-size: 5.8vw;
+}
+
+.tv .ring-name {
+  font-size: 0.95vw;
+}
+
+.tv .card-trend {
+  flex: 1;
+  min-height: 0;
+  justify-content: flex-end;
+}
+
+.tv .trend {
+  flex: 1;
+  min-height: 1.5vw;
+  height: auto;
+}
+
+.tv .trend-range {
+  font-size: 0.95vw;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tv .stage,
+  .sheet[open] {
+    animation: none;
+  }
+
+  button.card {
+    transition: none;
   }
 }

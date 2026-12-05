@@ -22,7 +22,7 @@ measured.
 | --- | --- | --- |
 | [`firmware/`](firmware/README.md) | PlatformIO project for the hub | working |
 | [`cad/`](cad/README.md) | Flat puck case for the board and its antenna | design proposal, not printed |
-| [`platform/`](platform/README.md) | Readings store and the screens that call it. | source is in the tree; `HubScrapeLoop` is not started |
+| [`platform/`](platform/README.md) | Readings store, the dashboard and TV pages, and the terminal screens. | source is in the tree; `HubScrapeLoop` is not started |
 | [`docs/`](docs/README.md) | User notes, developer notes, and the static HTML | live at <https://w0rxbend.github.io/chillmate/> |
 | Microsite pages | [`use`](docs/use.html), [`deploy`](docs/deploy.html), [`develop`](docs/develop.html), [`device`](docs/device.html) | same site |
 
