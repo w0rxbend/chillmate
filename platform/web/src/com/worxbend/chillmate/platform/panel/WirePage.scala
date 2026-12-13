@@ -38,30 +38,30 @@ private[panel] object WirePage:
   def validRows[A](rows: Seq[A])(isValidRow: A => Boolean): Boolean =
     rows != null && rows.forall(row => row != null && isValidRow(row))
 
-  def hasString(obj: JSONObject, field: String): Boolean =
-    hasRequiredField(obj, field) {
+  def hasString(jsonObject: JSONObject, field: String): Boolean =
+    hasRequiredField(jsonObject, field) {
       case JSONString(value) => value != null
       case _                 => false
     }
 
-  def hasNonEmptyString(obj: JSONObject, field: String): Boolean =
-    hasRequiredField(obj, field) {
+  def hasNonEmptyString(jsonObject: JSONObject, field: String): Boolean =
+    hasRequiredField(jsonObject, field) {
       case JSONString(value) => nonEmptyString(value)
       case _                 => false
     }
 
-  def hasStrings(obj: JSONObject, fields: String*): Boolean =
-    fields.forall(hasString(obj, _))
+  def hasStrings(jsonObject: JSONObject, fields: String*): Boolean =
+    fields.forall(hasString(jsonObject, _))
 
-  def hasFiniteNumber(obj: JSONObject, field: String): Boolean =
-    hasRequiredField(obj, field) {
+  def hasFiniteNumber(jsonObject: JSONObject, field: String): Boolean =
+    hasRequiredField(jsonObject, field) {
       case _: JSONLong       => true
       case JSONDouble(value) => value.isFinite
       case _                 => false
     }
 
-  def hasValidObjectArray(obj: JSONObject, field: String)(isValidElement: JSONObject => Boolean): Boolean =
-    hasRequiredField(obj, field) {
+  def hasValidObjectArray(jsonObject: JSONObject, field: String)(isValidElement: JSONObject => Boolean): Boolean =
+    hasRequiredField(jsonObject, field) {
       case JSONArray(elements) => validObjectElements(elements, isValidElement)
       case _                   => false
     }
@@ -101,10 +101,15 @@ private[panel] object WirePage:
   private def hasValidToken(token: Option[String]): Boolean =
     token != null && token.forall(_ != null)
 
-  private def hasRequiredField(obj: JSONObject, field: String)(isValid: JSONValue => Boolean): Boolean =
-    val values = fieldValues(obj, field)
-    values.nonEmpty && values.forall(isValid)
+  private def hasRequiredField(jsonObject: JSONObject, field: String)(isValid: JSONValue => Boolean): Boolean =
+    val values = fieldValues(jsonObject, field)
+    var found = false
+    var allValid = true
+    while allValid && values.hasNext do
+      found = true
+      allValid = isValid(values.next())
+    found && allValid
 
-  private def fieldValues(obj: JSONObject, field: String): Seq[JSONValue] =
-    if obj == null || obj.v == null then Seq.empty
-    else obj.v.collect { case (key, value) if key == field => value }
+  private def fieldValues(jsonObject: JSONObject, field: String): Iterator[JSONValue] =
+    if jsonObject == null || jsonObject.v == null then Iterator.empty
+    else jsonObject.v.iterator.collect { case (key, value) if key == field => value }

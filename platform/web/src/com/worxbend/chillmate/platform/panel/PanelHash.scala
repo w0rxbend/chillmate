@@ -8,9 +8,9 @@ import scala.scalajs.js
 private[panel] object PanelHash:
   def read(raw: String): DashSelection =
     val body = if raw.startsWith("#") then raw.substring(1) else raw
-    val pairs = body.split('&').flatMap(pair).toMap
+    val pairs = body.split('&').iterator.flatMap(pair).toMap
     DashSelection(
-      pairs.get("room").filter(_.nonEmpty).map(RoomId(_)),
+      pairs.get("room").flatMap(RoomId.from),
       pairs.get("gauge").flatMap(key => Gauge.Charted.find(_.key == key)).getOrElse(Gauge.Temperature),
       Window.parse(pairs.get("window")),
     )
@@ -33,7 +33,8 @@ private[panel] object PanelHash:
         value <- decode(raw.substring(at + 1))
       yield key -> value
 
-  private def encode(value: String): String = js.URIUtils.encodeURIComponent(value)
+  private def encode(value: String): String =
+    js.URIUtils.encodeURIComponent(PanelPaths.sanitizeSurrogates(value))
 
   private def decode(value: String): Option[String] =
     try Some(js.URIUtils.decodeURIComponent(value))

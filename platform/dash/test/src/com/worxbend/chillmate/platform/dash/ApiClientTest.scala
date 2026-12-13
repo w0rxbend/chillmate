@@ -2,7 +2,9 @@ package com.worxbend.chillmate.platform.dash
 
 import wvlet.uni.control.Retry
 import wvlet.uni.http.Http
+import wvlet.uni.http.HttpAsyncChannel
 import wvlet.uni.http.HttpChannel
+import wvlet.uni.http.HttpChannelFactory
 import wvlet.uni.http.HttpClientConfig
 import wvlet.uni.http.HttpContent
 import wvlet.uni.http.HttpErrorCode
@@ -309,8 +311,11 @@ class ApiClientTest extends UniTest:
           super.close()
       Response.ok.withContent(HttpContent.stream(input, bytes.length.toLong))
     }
+    val hallName = DashJsonTest.hubName("hubs/hall")
+    val expected =
+      DashView.Ready(Vector(HubCard(hallName, "http://192.168.1.20/metrics", Vector(DashJsonTest.LivingRoom))), false)
     val view = ApiClient.load(client, "http://127.0.0.1:8080")
-    assert(view.isInstanceOf[DashView.Ready])
+    assert(view == expected)
     assert(closed.get() == 2)
   }
 
@@ -809,7 +814,7 @@ class ApiClientTest extends UniTest:
 
   test("SafeIoChannel normalizes blank-message IOExceptions, preserves EOFException and stack trace, handles cycles, and delegates close") {
     val delegateClosed = new AtomicInteger(0)
-    val closableChannel = new DashHttp.SafeIoChannel(new HttpChannel:
+    val closableChannel = new DashSafeIoChannel.SafeIoChannel(new HttpChannel:
       override def send(request: Request, config: HttpClientConfig): Response = Response.ok
       override def close(): Unit =
         val _ = delegateClosed.incrementAndGet()
@@ -818,7 +823,7 @@ class ApiClientTest extends UniTest:
     assert(delegateClosed.get() == 1)
 
     def invoke(error: IOException): IOException =
-      val channel = new DashHttp.SafeIoChannel(new HttpChannel:
+      val channel = new DashSafeIoChannel.SafeIoChannel(new HttpChannel:
         override def send(request: Request, config: HttpClientConfig): Response = throw error
         override def close(): Unit = ()
       )
@@ -983,6 +988,262 @@ class ApiClientTest extends UniTest:
       assert(workerOutcome.get() == DashView.Empty)
       assert(closeCount.get() == 1)
     finally release.countDown()
+  }
+
+  test("multi-hop HttpMaxRetryException and statusless HttpException unwrap inner HTTP errors and close outer streams") {
+    val ctx = Retry.withBackOff(maxRetry = 0)
+    def trackedStream(closed: AtomicBoolean, body: String = "outer"): HttpContent =
+      val bytes = body.getBytes(StandardCharsets.UTF_8)
+      val input = new ByteArrayInputStream(bytes):
+        override def close(): Unit =
+          closed.set(true)
+          super.close()
+      HttpContent.stream(input, bytes.length.toLong)
+
+    val statusOnlyOuterClosed = new AtomicBoolean(false)
+    val multiHopStatusOnly = ApiClientTest.stubClient(_ =>
+      throw new HttpMaxRetryException(
+        Response(HttpStatus.InternalServerError_500).withContent(trackedStream(statusOnlyOuterClosed)),
+        ctx,
+        new RuntimeException("wrapper", HttpException.serverError("unavailable", HttpStatus.ServiceUnavailable_503))
+      )
+    )
+    assert(ApiClient.load(multiHopStatusOnly, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Status(503)))
+    assert(statusOnlyOuterClosed.get())
+
+    val problemOuterClosed = new AtomicBoolean(false)
+    val multiHopProblem = ApiClientTest.stubClient(_ =>
+      throw new HttpMaxRetryException(
+        Response(HttpStatus.InternalServerError_500).withContent(trackedStream(problemOuterClosed)),
+        ctx,
+        new RuntimeException(
+          "wrapper",
+          HttpException.serverError(
+            "bad gateway",
+            HttpStatus.BadGateway_502,
+            Some(Response.badGateway.withJsonContent("""{"detail":"hopped gateway"}"""))
+          )
+        )
+      )
+    )
+    assert(
+      ApiClient.load(multiHopProblem, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Problem("hopped gateway"))
+    )
+    assert(problemOuterClosed.get())
+
+    val connFailedNoIoOuterClosed = new AtomicBoolean(false)
+    val multiHopConnFailedNoIo = ApiClientTest.stubClient(_ =>
+      throw new HttpMaxRetryException(
+        Response(HttpStatus.InternalServerError_500).withContent(trackedStream(connFailedNoIoOuterClosed)),
+        ctx,
+        new RuntimeException("wrapper", HttpException.connectionFailed("refused", new RuntimeException("no io")))
+      )
+    )
+    assert(ApiClient.load(multiHopConnFailedNoIo, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Unreachable))
+    assert(connFailedNoIoOuterClosed.get())
+
+    val connFailedIoOuterClosed = new AtomicBoolean(false)
+    val multiHopConnFailedIo = ApiClientTest.stubClient(_ =>
+      throw new HttpMaxRetryException(
+        Response(HttpStatus.InternalServerError_500).withContent(trackedStream(connFailedIoOuterClosed)),
+        ctx,
+        new RuntimeException("wrapper", HttpException.connectionFailed("refused", new IOException("ECONNREFUSED")))
+      )
+    )
+    assert(ApiClient.load(multiHopConnFailedIo, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Unreachable))
+    assert(connFailedIoOuterClosed.get())
+
+    val statuslessTo503 = ApiClientTest.stubClient(_ =>
+      throw HttpException(
+        "outer statusless",
+        new RuntimeException("mid", HttpException.serverError("unavailable", HttpStatus.ServiceUnavailable_503))
+      )
+    )
+    assert(ApiClient.load(statuslessTo503, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Status(503)))
+
+    val statuslessToProblem = ApiClientTest.stubClient(_ =>
+      throw HttpException(
+        "outer statusless",
+        new RuntimeException(
+          "mid",
+          HttpException.serverError(
+            "unavailable",
+            HttpStatus.ServiceUnavailable_503,
+            Some(Response(HttpStatus.ServiceUnavailable_503).withJsonContent("""{"detail":"inner 503"}"""))
+          )
+        )
+      )
+    )
+    assert(
+      ApiClient.load(statuslessToProblem, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Problem("inner 503"))
+    )
+  }
+
+  test("DashSafeIoChannel preserves interrupt status and stack trace when rewriting IOException with InterruptedException cause") {
+    def sendThrowing(error: IOException): Throwable =
+      val factory = DashSafeIoChannel.wrapFactory(new HttpChannelFactory:
+        override def newChannel: HttpChannel =
+          new HttpChannel:
+            override def send(request: Request, config: HttpClientConfig): Response = throw error
+            override def close(): Unit = ()
+        override def newAsyncChannel: HttpAsyncChannel =
+          throw new UnsupportedOperationException("unused")
+      )
+      val channel = factory.newChannel
+      try
+        val _ = channel.send(Request.get("http://127.0.0.1:8080/v1/hubs"), Http.client.noRetry)
+        fail("expected exception")
+      catch case caught: Throwable => caught
+      finally channel.close()
+
+    val blankInterrupt = new InterruptedException()
+    try
+      val thrown = sendThrowing(new IOException(blankInterrupt))
+      val rewritten = thrown match
+        case ie: InterruptedException => ie
+        case other                    => fail(s"expected InterruptedException, got $other")
+      assert(rewritten ne blankInterrupt)
+      assert(rewritten.getMessage == "InterruptedException")
+      assert(rewritten.getCause == null)
+      assert(rewritten.getStackTrace.toVector == blankInterrupt.getStackTrace.toVector)
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+
+    val namedInterrupt = new InterruptedException("cancelled")
+    try
+      val thrown = sendThrowing(new IOException("", namedInterrupt))
+      assert(thrown eq namedInterrupt)
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+
+    val anonInterrupt = new InterruptedException() {}
+    try
+      val thrown = sendThrowing(new IOException("outer", new RuntimeException("wrap", anonInterrupt)))
+      val rewritten = thrown match
+        case ie: InterruptedException => ie
+        case other                    => fail(s"expected InterruptedException, got $other")
+      assert(rewritten ne anonInterrupt)
+      assert(rewritten.getMessage == anonInterrupt.getClass.getName)
+      assert(rewritten.getCause == null)
+      assert(rewritten.getStackTrace.toVector == anonInterrupt.getStackTrace.toVector)
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+  }
+
+  test("direct Retry.MaxRetryException restores interrupt status and closes attached response streams") {
+    val ctx = Retry.withBackOff(maxRetry = 0)
+    def trackedStream(closed: AtomicBoolean): HttpContent =
+      val input = new ByteArrayInputStream("ignored".getBytes(StandardCharsets.UTF_8)):
+        override def close(): Unit =
+          closed.set(true)
+          super.close()
+      HttpContent.stream(input, 7L)
+
+    val streamClosed = new AtomicBoolean(false)
+    val retryWithStream = ApiClientTest.stubClient(_ =>
+      throw Retry.MaxRetryException(
+        ctx.nextRetry(
+          HttpException.serverError(
+            "bad gateway",
+            HttpStatus.BadGateway_502,
+            Some(Response.badGateway.withContent(trackedStream(streamClosed)))
+          )
+        )
+      )
+    )
+    assert(ApiClient.load(retryWithStream, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Unreachable))
+    assert(streamClosed.get())
+    assert(!Thread.currentThread().isInterrupted)
+
+    val interruptedStreamClosed = new AtomicBoolean(false)
+    val retryWithInterruptAndStream = ApiClientTest.stubClient(_ =>
+      throw Retry.MaxRetryException(
+        ctx.nextRetry(
+          new HttpException(
+            "interrupted",
+            HttpErrorCode.ServerError,
+            Some(HttpStatus.BadGateway_502),
+            None,
+            Some(Response.badGateway.withContent(trackedStream(interruptedStreamClosed))),
+            new InterruptedException("stop")
+          )
+        )
+      )
+    )
+    try
+      assert(
+        ApiClient.load(retryWithInterruptAndStream, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Unreachable)
+      )
+      assert(interruptedStreamClosed.get())
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+  }
+
+  test("ClientLease clears interrupt status during close, restores it on exit, and guards against self-suppression") {
+    val sawUninterruptedOnNormalClose = new AtomicBoolean(false)
+    val normalCloseCount = new AtomicInteger(0)
+    val normalStub = ApiClientTest.closableStubClient(
+      _ => Response.ok.withJsonContent("""{"hubs":[]}"""),
+      () => {
+        val _ = normalCloseCount.incrementAndGet()
+        sawUninterruptedOnNormalClose.set(!Thread.currentThread().isInterrupted)
+      }
+    )
+    try
+      val view = ApiClient.withLoader("http://127.0.0.1:8080", () => normalStub) { load =>
+        val result = load()
+        Thread.currentThread().interrupt()
+        result
+      }
+      assert(view == DashView.Empty)
+      assert(normalCloseCount.get() == 1)
+      assert(sawUninterruptedOnNormalClose.get())
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+
+    val sawUninterruptedOnErrorClose = new AtomicBoolean(false)
+    val primary = new IllegalStateException("primary error")
+    val closeErr = new IOException("close error")
+    val errorStub = ApiClientTest.closableStubClient(
+      _ => Response.ok.withJsonContent("""{"hubs":[]}"""),
+      () => {
+        sawUninterruptedOnErrorClose.set(!Thread.currentThread().isInterrupted)
+        throw closeErr
+      }
+    )
+    try
+      val thrown =
+        try
+          ApiClient.withLoader("http://127.0.0.1:8080", () => errorStub) { _ =>
+            Thread.currentThread().interrupt()
+            throw primary
+          }
+          None
+        catch case e: Throwable => Some(e)
+      assert(thrown.contains(primary))
+      assert(sawUninterruptedOnErrorClose.get())
+      assert(primary.getSuppressed.toVector == Vector(closeErr))
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+
+    val shared = new IllegalStateException("same instance")
+    val selfSuppressStub = ApiClientTest.closableStubClient(
+      _ => Response.ok.withJsonContent("""{"hubs":[]}"""),
+      () => throw shared
+    )
+    val selfThrown =
+      try
+        ApiClient.withLoader("http://127.0.0.1:8080", () => selfSuppressStub)(_ => throw shared)
+        None
+      catch case e: Throwable => Some(e)
+    assert(selfThrown.contains(shared))
+    assert(shared.getSuppressed.isEmpty)
   }
 
   test("2-node cyclic HttpMaxRetryException chains terminate and close discarded response streams") {
@@ -1393,6 +1654,262 @@ class ApiClientTest extends UniTest:
       assert(workerOutcome.get() == DashView.Empty)
       assert(closeCount.get() == 1)
     finally release.countDown()
+  }
+
+  test("multi-hop HttpMaxRetryException and statusless HttpException unwrap inner HTTP errors and close outer streams") {
+    val ctx = Retry.withBackOff(maxRetry = 0)
+    def trackedStream(closed: AtomicBoolean, body: String = "outer"): HttpContent =
+      val bytes = body.getBytes(StandardCharsets.UTF_8)
+      val input = new ByteArrayInputStream(bytes):
+        override def close(): Unit =
+          closed.set(true)
+          super.close()
+      HttpContent.stream(input, bytes.length.toLong)
+
+    val statusOnlyOuterClosed = new AtomicBoolean(false)
+    val multiHopStatusOnly = ApiClientTest.stubClient(_ =>
+      throw new HttpMaxRetryException(
+        Response(HttpStatus.InternalServerError_500).withContent(trackedStream(statusOnlyOuterClosed)),
+        ctx,
+        new RuntimeException("wrapper", HttpException.serverError("unavailable", HttpStatus.ServiceUnavailable_503))
+      )
+    )
+    assert(ApiClient.load(multiHopStatusOnly, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Status(503)))
+    assert(statusOnlyOuterClosed.get())
+
+    val problemOuterClosed = new AtomicBoolean(false)
+    val multiHopProblem = ApiClientTest.stubClient(_ =>
+      throw new HttpMaxRetryException(
+        Response(HttpStatus.InternalServerError_500).withContent(trackedStream(problemOuterClosed)),
+        ctx,
+        new RuntimeException(
+          "wrapper",
+          HttpException.serverError(
+            "bad gateway",
+            HttpStatus.BadGateway_502,
+            Some(Response.badGateway.withJsonContent("""{"detail":"hopped gateway"}"""))
+          )
+        )
+      )
+    )
+    assert(
+      ApiClient.load(multiHopProblem, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Problem("hopped gateway"))
+    )
+    assert(problemOuterClosed.get())
+
+    val connFailedNoIoOuterClosed = new AtomicBoolean(false)
+    val multiHopConnFailedNoIo = ApiClientTest.stubClient(_ =>
+      throw new HttpMaxRetryException(
+        Response(HttpStatus.InternalServerError_500).withContent(trackedStream(connFailedNoIoOuterClosed)),
+        ctx,
+        new RuntimeException("wrapper", HttpException.connectionFailed("refused", new RuntimeException("no io")))
+      )
+    )
+    assert(ApiClient.load(multiHopConnFailedNoIo, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Unreachable))
+    assert(connFailedNoIoOuterClosed.get())
+
+    val connFailedIoOuterClosed = new AtomicBoolean(false)
+    val multiHopConnFailedIo = ApiClientTest.stubClient(_ =>
+      throw new HttpMaxRetryException(
+        Response(HttpStatus.InternalServerError_500).withContent(trackedStream(connFailedIoOuterClosed)),
+        ctx,
+        new RuntimeException("wrapper", HttpException.connectionFailed("refused", new IOException("ECONNREFUSED")))
+      )
+    )
+    assert(ApiClient.load(multiHopConnFailedIo, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Unreachable))
+    assert(connFailedIoOuterClosed.get())
+
+    val statuslessTo503 = ApiClientTest.stubClient(_ =>
+      throw HttpException(
+        "outer statusless",
+        new RuntimeException("mid", HttpException.serverError("unavailable", HttpStatus.ServiceUnavailable_503))
+      )
+    )
+    assert(ApiClient.load(statuslessTo503, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Status(503)))
+
+    val statuslessToProblem = ApiClientTest.stubClient(_ =>
+      throw HttpException(
+        "outer statusless",
+        new RuntimeException(
+          "mid",
+          HttpException.serverError(
+            "unavailable",
+            HttpStatus.ServiceUnavailable_503,
+            Some(Response(HttpStatus.ServiceUnavailable_503).withJsonContent("""{"detail":"inner 503"}"""))
+          )
+        )
+      )
+    )
+    assert(
+      ApiClient.load(statuslessToProblem, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Problem("inner 503"))
+    )
+  }
+
+  test("DashSafeIoChannel preserves interrupt status and stack trace when rewriting IOException with InterruptedException cause") {
+    def sendThrowing(error: IOException): Throwable =
+      val factory = DashSafeIoChannel.wrapFactory(new HttpChannelFactory:
+        override def newChannel: HttpChannel =
+          new HttpChannel:
+            override def send(request: Request, config: HttpClientConfig): Response = throw error
+            override def close(): Unit = ()
+        override def newAsyncChannel: HttpAsyncChannel =
+          throw new UnsupportedOperationException("unused")
+      )
+      val channel = factory.newChannel
+      try
+        val _ = channel.send(Request.get("http://127.0.0.1:8080/v1/hubs"), Http.client.noRetry)
+        fail("expected exception")
+      catch case caught: Throwable => caught
+      finally channel.close()
+
+    val blankInterrupt = new InterruptedException()
+    try
+      val thrown = sendThrowing(new IOException(blankInterrupt))
+      val rewritten = thrown match
+        case ie: InterruptedException => ie
+        case other                    => fail(s"expected InterruptedException, got $other")
+      assert(rewritten ne blankInterrupt)
+      assert(rewritten.getMessage == "InterruptedException")
+      assert(rewritten.getCause == null)
+      assert(rewritten.getStackTrace.toVector == blankInterrupt.getStackTrace.toVector)
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+
+    val namedInterrupt = new InterruptedException("cancelled")
+    try
+      val thrown = sendThrowing(new IOException("", namedInterrupt))
+      assert(thrown eq namedInterrupt)
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+
+    val anonInterrupt = new InterruptedException() {}
+    try
+      val thrown = sendThrowing(new IOException("outer", new RuntimeException("wrap", anonInterrupt)))
+      val rewritten = thrown match
+        case ie: InterruptedException => ie
+        case other                    => fail(s"expected InterruptedException, got $other")
+      assert(rewritten ne anonInterrupt)
+      assert(rewritten.getMessage == anonInterrupt.getClass.getName)
+      assert(rewritten.getCause == null)
+      assert(rewritten.getStackTrace.toVector == anonInterrupt.getStackTrace.toVector)
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+  }
+
+  test("direct Retry.MaxRetryException restores interrupt status and closes attached response streams") {
+    val ctx = Retry.withBackOff(maxRetry = 0)
+    def trackedStream(closed: AtomicBoolean): HttpContent =
+      val input = new ByteArrayInputStream("ignored".getBytes(StandardCharsets.UTF_8)):
+        override def close(): Unit =
+          closed.set(true)
+          super.close()
+      HttpContent.stream(input, 7L)
+
+    val streamClosed = new AtomicBoolean(false)
+    val retryWithStream = ApiClientTest.stubClient(_ =>
+      throw Retry.MaxRetryException(
+        ctx.nextRetry(
+          HttpException.serverError(
+            "bad gateway",
+            HttpStatus.BadGateway_502,
+            Some(Response.badGateway.withContent(trackedStream(streamClosed)))
+          )
+        )
+      )
+    )
+    assert(ApiClient.load(retryWithStream, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Unreachable))
+    assert(streamClosed.get())
+    assert(!Thread.currentThread().isInterrupted)
+
+    val interruptedStreamClosed = new AtomicBoolean(false)
+    val retryWithInterruptAndStream = ApiClientTest.stubClient(_ =>
+      throw Retry.MaxRetryException(
+        ctx.nextRetry(
+          new HttpException(
+            "interrupted",
+            HttpErrorCode.ServerError,
+            Some(HttpStatus.BadGateway_502),
+            None,
+            Some(Response.badGateway.withContent(trackedStream(interruptedStreamClosed))),
+            new InterruptedException("stop")
+          )
+        )
+      )
+    )
+    try
+      assert(
+        ApiClient.load(retryWithInterruptAndStream, "http://127.0.0.1:8080") == DashView.Failed(DashFailure.Unreachable)
+      )
+      assert(interruptedStreamClosed.get())
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+  }
+
+  test("ClientLease clears interrupt status during close, restores it on exit, and guards against self-suppression") {
+    val sawUninterruptedOnNormalClose = new AtomicBoolean(false)
+    val normalCloseCount = new AtomicInteger(0)
+    val normalStub = ApiClientTest.closableStubClient(
+      _ => Response.ok.withJsonContent("""{"hubs":[]}"""),
+      () => {
+        val _ = normalCloseCount.incrementAndGet()
+        sawUninterruptedOnNormalClose.set(!Thread.currentThread().isInterrupted)
+      }
+    )
+    try
+      val view = ApiClient.withLoader("http://127.0.0.1:8080", () => normalStub) { load =>
+        val result = load()
+        Thread.currentThread().interrupt()
+        result
+      }
+      assert(view == DashView.Empty)
+      assert(normalCloseCount.get() == 1)
+      assert(sawUninterruptedOnNormalClose.get())
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+
+    val sawUninterruptedOnErrorClose = new AtomicBoolean(false)
+    val primary = new IllegalStateException("primary error")
+    val closeErr = new IOException("close error")
+    val errorStub = ApiClientTest.closableStubClient(
+      _ => Response.ok.withJsonContent("""{"hubs":[]}"""),
+      () => {
+        sawUninterruptedOnErrorClose.set(!Thread.currentThread().isInterrupted)
+        throw closeErr
+      }
+    )
+    try
+      val thrown =
+        try
+          ApiClient.withLoader("http://127.0.0.1:8080", () => errorStub) { _ =>
+            Thread.currentThread().interrupt()
+            throw primary
+          }
+          None
+        catch case e: Throwable => Some(e)
+      assert(thrown.contains(primary))
+      assert(sawUninterruptedOnErrorClose.get())
+      assert(primary.getSuppressed.toVector == Vector(closeErr))
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+
+    val shared = new IllegalStateException("same instance")
+    val selfSuppressStub = ApiClientTest.closableStubClient(
+      _ => Response.ok.withJsonContent("""{"hubs":[]}"""),
+      () => throw shared
+    )
+    val selfThrown =
+      try
+        ApiClient.withLoader("http://127.0.0.1:8080", () => selfSuppressStub)(_ => throw shared)
+        None
+      catch case e: Throwable => Some(e)
+    assert(selfThrown.contains(shared))
+    assert(shared.getSuppressed.isEmpty)
   }
 
 object ApiClientTest:

@@ -41,7 +41,11 @@ import wvlet.uni.http.HttpSyncClient
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 import wvlet.uni.json.JSON
+import wvlet.uni.rx.OnCompletion
+import wvlet.uni.rx.OnFailure
+import wvlet.uni.rx.OnNext
 import wvlet.uni.rx.Rx
+import wvlet.uni.rx.RxRunner
 
 /** The fields every problem body must carry, written out as literals so the oracle stays independent. */
 final case class ProblemShape(status: Int, code: String, typeSuffix: String, title: String, detail: String)
@@ -142,18 +146,40 @@ object ApiFixture:
       case error: HttpMaxRetryException => error.response
 
   def listen(handler: Request => Response): HttpServer =
-    val server = Http.server.withPort(0).withRxHandler(request => Rx.single(handler(request))).start()
+    val server = Http.server
+      .withHost(PlatformServer.LoopbackHost)
+      .withPort(0)
+      .withRxHandler(request => Rx.single(handler(request)))
+      .start()
+    try
+      awaitReady(server)
+      server
+    catch
+      case primary: Throwable =>
+        try server.stop()
+        catch case NonFatal(secondary) => if secondary ne primary then primary.addSuppressed(secondary)
+        throw primary
+
+  private def awaitReady(server: HttpServer): Unit =
     val latch = new CountDownLatch(1)
-    var bound = false
-    val ready = server.whenReady.run(_ => latch.countDown())
+    val bindFailure = new AtomicReference[Option[Throwable]](None)
+    val ready = RxRunner.runOnce(server.whenReady) {
+      case OnNext(_) => latch.countDown()
+      case OnFailure(err) =>
+        val _ = bindFailure.compareAndSet(None, Some(err))
+        latch.countDown()
+      case OnCompletion => ()
+    }
     try
       if !latch.await(BindTimeoutSeconds, TimeUnit.SECONDS) then
         throw IllegalStateException("The upstream server did not bind.")
-      bound = true
-      server
-    finally
-      ready.cancel
-      if !bound then server.stop()
+      bindFailure.get().foreach(throw _)
+    catch
+      case primary: Throwable =>
+        try ready.cancel
+        catch case NonFatal(secondary) => if secondary ne primary then primary.addSuppressed(secondary)
+        throw primary
+    ready.cancel
 
   def bytes(text: String): Array[Byte] = text.getBytes(StandardCharsets.UTF_8)
 
@@ -213,6 +239,7 @@ object ApiFixture:
       response: Response,
       expected: ProblemShape,
       requireNoStore: Boolean = true,
+      matchRequestId: Boolean = true,
   ): JSON.JSONObject =
     assert(response.statusCode == expected.status)
     if requireNoStore then assert(response.header("Cache-Control") == Some("no-store"))
@@ -225,15 +252,21 @@ object ApiFixture:
     assert(stringField(body, "title") == expected.title)
     assert(stringField(body, "detail") == expected.detail)
     assert(longField(body, "status") == expected.status.toLong)
-    assert(stringField(body, "instance").startsWith("urn:chillmate:request:"))
+    val instance = stringField(body, "instance")
+    if matchRequestId then
+      response.header("X-Request-Id") match
+        case Some(reqId) => assert(instance == s"urn:chillmate:request:$reqId")
+        case None        => assert(instance.startsWith("urn:chillmate:request:"))
+    else assert(instance.startsWith("urn:chillmate:request:"))
     body
 
   def assertProblem(
       response: Response,
       expected: ProblemShape,
       requireNoStore: Boolean = true,
+      matchRequestId: Boolean = true,
   ): Unit =
-    val _ = expectProblem(response, expected, requireNoStore)
+    val _ = expectProblem(response, expected, requireNoStore, matchRequestId)
 
 /** Scripted hub answers. Left is a transport failure, which the gate retries. */
 object Reply:

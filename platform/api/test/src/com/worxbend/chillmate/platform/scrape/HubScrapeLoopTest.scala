@@ -78,8 +78,25 @@ class HubScrapeLoopTest extends UniTest:
     val _ = intercept[IllegalArgumentException](new HubScrapeLoop(0L, 0L, 1, _ => ()))
     val _ = intercept[IllegalArgumentException](new HubScrapeLoop(0L, -10L, 1, _ => ()))
     val _ = intercept[IllegalArgumentException](new HubScrapeLoop(0L, 50L, 0, _ => ()))
-    val valid = new HubScrapeLoop(0L, 50L, 1, _ => ())
-    assert(valid != null)
+    val calls = new AtomicInteger(0)
+    val valid = new HubScrapeLoop(
+      0L,
+      50L,
+      1,
+      _ =>
+        val _ = calls.incrementAndGet(),
+    )
+    val task = valid.start(() => Seq(HubTarget("hub", HubUrl)))
+    try
+      waitUntil(task.progress.contains(1))
+      task.cancel()
+      waitUntil(task.isDone)
+      assert(task.isCancelled)
+      assert(task.await() == Result.Success(()))
+      assert(calls.get() >= 1)
+    finally
+      task.cancel()
+      waitUntil(task.isDone)
   }
 
   test("HubScrapeLoop isolates hub and listing failures so the periodic loop keeps running") {

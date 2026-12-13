@@ -21,6 +21,11 @@ class SqlTextTest extends UniTest:
     )
   }
 
+  test("listScrapes paginates in descending started_at and scrape_id order with tuple comparison") {
+    assert(SqlText.listScrapes.contains("(started_at, scrape_id) < (?, ?)"))
+    assert(SqlText.listScrapes.contains("ORDER BY started_at DESC, scrape_id DESC"))
+  }
+
   test("latestSamplesForHub batches sensors with DISTINCT ON and ANY array parameter") {
     assert(SqlText.latestSamplesForHub.contains("SELECT DISTINCT ON (sensor_id, metric)"))
     assert(SqlText.latestSamplesForHub.contains("WHERE hub_id = ? AND sensor_id = ANY(?)"))

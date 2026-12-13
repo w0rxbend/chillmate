@@ -18,15 +18,26 @@ private[panel] object Series:
       }
       .sortBy(_.atMillis)
 
-  /** Averages the points into at most buckets equal slices of time, so a chart draws a few hundred
-    * points however many scrapes there were. An empty slice is skipped, which leaves a gap.
+  /** Averages finite points into at most buckets equal slices of time, so a chart draws a few hundred
+    * points however many scrapes there were. Non-finite points are dropped; an empty slice is skipped,
+    * which leaves a gap.
     */
   def downsample(points: Vector[Point], buckets: Int): Vector[Point] =
-    if points.length <= buckets || buckets <= 0 then points
+    val finite = finitePoints(points)
+    if finite.isEmpty || finite.length <= buckets || buckets <= 0 then finite
     else
-      val start = points(0).atMillis
-      val span = math.max(1d, points(points.length - 1).atMillis - start)
-      bucketAverage(points, buckets, start, span)
+      val start = finite(0).atMillis
+      val end = finite(finite.length - 1).atMillis
+      val rawSpan = end - start
+      val span = if !rawSpan.isFinite then 1d else math.max(1d, rawSpan)
+      bucketAverage(finite, buckets, start, span)
+
+  private def isFinitePoint(point: Point): Boolean =
+    point.atMillis.isFinite && point.value.isFinite
+
+  private def finitePoints(points: Vector[Point]): Vector[Point] =
+    if points.forall(isFinitePoint) then points
+    else points.filter(isFinitePoint)
 
   /** Accumulates offsets from start in primitive arrays so summing >5,004 epoch-ms timestamps does not lose ULP precision. */
   private def bucketAverage(points: Vector[Point], buckets: Int, start: Double, span: Double): Vector[Point] =

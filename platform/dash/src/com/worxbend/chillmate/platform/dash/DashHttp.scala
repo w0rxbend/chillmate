@@ -2,17 +2,12 @@ package com.worxbend.chillmate.platform.dash
 
 import wvlet.uni.control.Retry
 import wvlet.uni.http.Http
-import wvlet.uni.http.HttpAsyncChannel
-import wvlet.uni.http.HttpChannel
-import wvlet.uni.http.HttpChannelFactory
-import wvlet.uni.http.HttpClientConfig
 import wvlet.uni.http.HttpException
 import wvlet.uni.http.HttpMaxRetryException
 import wvlet.uni.http.HttpSyncClient
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 
-import java.io.EOFException
 import java.io.IOException
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -35,52 +30,19 @@ private[dash] object DashHttp:
       .noFollowRedirects
       .noRetry
     config
-      .withChannelFactory(new SafeIoChannelFactory(config.channelFactory))
+      .withChannelFactory(DashSafeIoChannel.wrapFactory(config.channelFactory))
       .newSyncClient
 
   def body(client: HttpSyncClient, url: String): Either[DashFailure, HttpReply] =
     try payload(client.send(Request.get(url)))
     catch
-      case maxRetry: HttpMaxRetryException => maxRetryFailure(maxRetry)
-      case http: HttpException             => httpFailure(http)
-      case retry: Retry.MaxRetryException  => unreachableFailure(retry)
-      case io: IOException                 => unreachableFailure(io)
-      case timeout: TimeoutException       => unreachableFailure(timeout)
-      case _: InterruptedException =>
-        Thread.currentThread().interrupt()
-        Left(DashFailure.Unreachable)
+      case error @ (_: HttpMaxRetryException | _: HttpException) => httpOrRetryFailure(error)
+      case retry: Retry.MaxRetryException                        => unreachableFailure(retry)
+      case io: IOException                                       => unreachableFailure(io)
+      case timeout: TimeoutException                             => unreachableFailure(timeout)
+      case interrupted: InterruptedException                     => unreachableFailure(interrupted)
 
-  // wvlet.uni's HttpMaxRetryException.fromCause unwraps root cause and calls HttpContent.text(cause.getMessage),
-  // which throws NPE when Java's HttpClient raises a ConnectException with a null message.
-  // Only rewrite when the exception or its cause chain contains a null/empty message; omit the cause so the
-  // unwrapper cannot reach the blank-message exception while preserving stack trace and EOFException subtype.
-  private final class SafeIoChannelFactory(delegate: HttpChannelFactory) extends HttpChannelFactory:
-    override def newChannel: HttpChannel = new SafeIoChannel(delegate.newChannel)
-    override def newAsyncChannel: HttpAsyncChannel = delegate.newAsyncChannel
-
-  private[dash] final class SafeIoChannel(delegate: HttpChannel) extends HttpChannel:
-    override def send(request: Request, config: HttpClientConfig): Response =
-      try delegate.send(request, config)
-      catch
-        case io: IOException if hasBlankMessageInChain(io) =>
-          throw rewriteIoException(io)
-
-    override def close(): Unit = delegate.close()
-
-  private def hasBlankMessageInChain(error: Throwable): Boolean =
-    causeChain(error).exists(cause => Option(cause.getMessage).forall(_.isEmpty))
-
-  private def rewriteIoException(io: IOException): IOException =
-    val fallback = Option(io.getClass.getSimpleName).filter(_.nonEmpty).getOrElse(io.getClass.getName)
-    val message = Option(io.getMessage).filter(_.nonEmpty).getOrElse(fallback)
-    val rewritten =
-      io match
-        case _: EOFException => new EOFException(message)
-        case _               => new IOException(message)
-    rewritten.setStackTrace(io.getStackTrace)
-    rewritten
-
-  private def causeChain(start: Throwable): Vector[Throwable] =
+  private[dash] def causeChain(start: Throwable): Vector[Throwable] =
     val seen = Collections.newSetFromMap(new IdentityHashMap[Throwable, java.lang.Boolean]())
     val chain = Vector.newBuilder[Throwable]
 
@@ -124,50 +86,42 @@ private[dash] object DashHttp:
       }
     }
 
+  private def discardAsUnreachable(chain: Vector[Throwable], interrupted: Boolean): Either[DashFailure, HttpReply] =
+    closeDiscardedResponses(chain)
+    if interrupted then Thread.currentThread().interrupt()
+    Left(DashFailure.Unreachable)
+
   private def unreachableFailure(error: Throwable): Either[DashFailure, HttpReply] =
     val chain = causeChain(error)
-    closeDiscardedResponses(chain)
-    if chain.exists(isInterrupted) then Thread.currentThread().interrupt()
-    Left(DashFailure.Unreachable)
+    discardAsUnreachable(chain, chain.exists(isInterrupted))
 
   // HttpMaxRetryException.fromCause synthesizes an HTTP 500 response for non-HTTP causes,
   // so interrupts and transport failures anywhere in the cause chain take precedence over attached responses.
   private def interruptOrTransportFailure(chain: Vector[Throwable]): Option[Either[DashFailure, HttpReply]] =
-    if chain.exists(isInterrupted) then
-      closeDiscardedResponses(chain)
-      Thread.currentThread().interrupt()
-      Some(Left(DashFailure.Unreachable))
-    else if chain.exists(isTransportCause) then
-      closeDiscardedResponses(chain)
-      Some(Left(DashFailure.Unreachable))
+    val interrupted = chain.exists(isInterrupted)
+    if interrupted || chain.exists(isTransportCause) then Some(discardAsUnreachable(chain, interrupted))
     else None
 
-  private def maxRetryFailure(error: HttpMaxRetryException): Either[DashFailure, HttpReply] =
+  private def httpOrRetryFailure(error: Throwable): Either[DashFailure, HttpReply] =
     val chain = causeChain(error)
-    interruptOrTransportFailure(chain).getOrElse(unwrapMaxRetry(error, chain))
+    interruptOrTransportFailure(chain).getOrElse(unwrapFailure(chain))
 
-  private def unwrapMaxRetry(
-      root: HttpMaxRetryException,
-      chain: Vector[Throwable]
-  ): Either[DashFailure, HttpReply] =
-    val seen = Collections.newSetFromMap(new IdentityHashMap[Throwable, java.lang.Boolean]())
-
+  private def unwrapFailure(chain: Vector[Throwable]): Either[DashFailure, HttpReply] =
     @tailrec
-    def loop(current: HttpMaxRetryException): Either[DashFailure, HttpReply] =
-      val _ = seen.add(current)
-      current.getCause match
-        case http: HttpException =>
-          errorResponseFailure(http.response, http.statusCode, chain)
-        case inner: HttpMaxRetryException if !seen.contains(inner) =>
-          loop(inner)
-        case _ =>
-          errorResponseFailure(Option(current.response), fallbackStatus = None, chain)
+    def loop(index: Int, retryResponse: Option[Response]): Either[DashFailure, HttpReply] =
+      if index >= chain.length then errorResponseFailure(retryResponse, fallbackStatus = None, chain)
+      else
+        chain(index) match
+          case http: HttpException =>
+            if http.response.isDefined || http.statusCode.isDefined then
+              errorResponseFailure(http.response, http.statusCode, chain)
+            else loop(index + 1, retryResponse = None)
+          case retry: HttpMaxRetryException =>
+            loop(index + 1, Option(retry.response))
+          case _ =>
+            loop(index + 1, retryResponse)
 
-    loop(root)
-
-  private def httpFailure(http: HttpException): Either[DashFailure, HttpReply] =
-    val chain = causeChain(http)
-    interruptOrTransportFailure(chain).getOrElse(errorResponseFailure(http.response, http.statusCode, chain))
+    loop(0, None)
 
   private def errorResponseFailure(
       response: Option[Response],

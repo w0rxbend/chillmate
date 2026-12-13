@@ -8,6 +8,15 @@ import scala.util.control.NonFatal
 /** The dialog and its two slots: live holds the header and rings, chart the controls and chart. */
 private[panel] final case class SheetSlots(dialog: dom.html.Dialog, live: dom.Element, chart: dom.Element)
 
+private[panel] object SheetSlots:
+  /** None when the page lacks a dialog or sheet slot, so a broken page does nothing instead of throwing. */
+  def find(): Option[SheetSlots] =
+    for
+      dialog <- Option(dom.document.getElementById("sheet")).collect { case found: dom.html.Dialog => found }
+      live <- Option(dom.document.getElementById("sheet-live"))
+      chart <- Option(dom.document.getElementById("sheet-chart"))
+    yield SheetSlots(dialog, live, chart)
+
 /** The interactive page: room cards that open a sheet with rings and a chart.
   * The open room, gauge, and window live in the location hash, so a link reopens the same sheet.
   * The chart slot repaints only when its state changes, so a refresh keeps hover and the table open.
@@ -23,7 +32,7 @@ private[panel] final class DashPage(
 
   private val page = Store[PageState](PageState.Stopped)
   private val tracker = SheetTracker(
-    PanelHash.read(dom.window.location.hash),
+    DashSelection(None, Gauge.Temperature, Window.Day),
     () => paintSheetSlot(),
     history = history,
     clock = clock,
@@ -65,13 +74,32 @@ private[panel] final class DashPage(
   def stop(): Unit =
     if isRunning then
       page.update(_ => PageState.Stopped)
-      sheet.dialog.removeEventListener("close", onClose)
-      sheet.dialog.removeEventListener("cancel", onCancel)
-      sheet.dialog.removeEventListener("click", onBackdropClick)
-      dom.window.removeEventListener("hashchange", onHash)
-      tracker.stop()
-      feed.stop()
-      if sheet.dialog.open then sheet.dialog.close()
+      val steps = Vector[() => Unit](
+        () => sheet.dialog.removeEventListener("close", onClose),
+        () => sheet.dialog.removeEventListener("cancel", onCancel),
+        () => sheet.dialog.removeEventListener("click", onBackdropClick),
+        () => dom.window.removeEventListener("hashchange", onHash),
+        () => tracker.stop(),
+        () => feed.stop(),
+        () => if sheet.dialog.open then sheet.dialog.close(),
+      )
+      steps
+        .foldLeft(Option.empty[Throwable])((first, step) => mergeFailure(first, runCleanupStep(step)))
+        .foreach(throw _)
+
+  private def runCleanupStep(step: () => Unit): Option[Throwable] =
+    try
+      step()
+      None
+    catch case NonFatal(error) => Some(error)
+
+  private def mergeFailure(first: Option[Throwable], next: Option[Throwable]): Option[Throwable] =
+    (first, next) match
+      case (Some(primary), Some(cleanup)) =>
+        if cleanup ne primary then primary.addSuppressed(cleanup)
+        Some(primary)
+      case (Some(_), None) => first
+      case (None, nextErr) => nextErr
 
   private def isRunning: Boolean =
     page.state match

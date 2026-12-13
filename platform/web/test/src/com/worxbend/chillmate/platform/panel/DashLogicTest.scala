@@ -408,4 +408,85 @@ object DashLogicTest extends TestSuite:
       assert(Window.parse(Some("invalid")) == Window.Day)
       assert(Window.parse(None) == Window.Day)
     }
+    test("Series.downsample drops non-finite points in leading, interior, trailing, short, and all-non-finite inputs") {
+      val withDirtyEdges = Vector(
+        Point(Double.NaN, 10d),
+        Point(0d, Double.PositiveInfinity),
+        Point(0d, 1d),
+        Point(1d, 3d),
+        Point(Double.NegativeInfinity, 4d),
+        Point(5d, Double.NaN),
+        Point(10d, 5d),
+        Point(11d, 7d),
+        Point(Double.PositiveInfinity, 9d),
+        Point(12d, Double.NegativeInfinity),
+      )
+      assert(Series.downsample(withDirtyEdges, 2) == Vector(Point(0.5, 2d), Point(10.5, 6d)))
+
+      val shortMixed = Vector(Point(Double.NaN, 1d), Point(5d, 20d), Point(6d, Double.PositiveInfinity))
+      assert(Series.downsample(shortMixed, 10) == Vector(Point(5d, 20d)))
+      assert(Series.downsample(shortMixed, 0) == Vector(Point(5d, 20d)))
+
+      val allNonFinite = Vector(
+        Point(Double.NaN, 1d),
+        Point(1d, Double.NaN),
+        Point(Double.PositiveInfinity, 2d),
+        Point(2d, Double.NegativeInfinity),
+      )
+      assert(Series.downsample(allNonFinite, 10) == Vector.empty)
+      assert(Series.downsample(allNonFinite, 2) == Vector.empty)
+      assert(Series.downsample(allNonFinite, 0) == Vector.empty)
+
+      val reversedExtremeSpan = Vector(
+        Point(Double.MaxValue, 10d),
+        Point(Double.MaxValue, 20d),
+        Point(-Double.MaxValue, 30d),
+      )
+      val sampledExtreme = Series.downsample(reversedExtremeSpan, 2)
+      assert(sampledExtreme.nonEmpty)
+      assert(sampledExtreme.forall(_.value.isFinite))
+    }
+    test("Room.value and HomeSummary ignore non-finite readings") {
+      val onlyNonFinite = Room(
+        RoomId("hubs/home/sensors/bad"),
+        "hubs/home",
+        "bad",
+        "m1",
+        Vector(
+          Reading(Gauge.Temperature, Double.NaN, Now),
+          Reading(Gauge.Humidity, Double.PositiveInfinity, Now),
+          Reading(Gauge.Battery, Double.NegativeInfinity, Now),
+          Reading(Gauge.Age, 5d, Now),
+        ),
+      )
+      assert(onlyNonFinite.value(Gauge.Temperature).isEmpty)
+      assert(onlyNonFinite.value(Gauge.Humidity).isEmpty)
+      assert(onlyNonFinite.value(Gauge.Battery).isEmpty)
+
+      val fallbackToFinite = Room(
+        RoomId("hubs/home/sensors/mixed"),
+        "hubs/home",
+        "mixed",
+        "m2",
+        Vector(
+          Reading(Gauge.Temperature, Double.NaN, Now),
+          Reading(Gauge.Temperature, 22d, Now),
+          Reading(Gauge.Humidity, Double.NegativeInfinity, Now),
+          Reading(Gauge.Humidity, 45d, Now),
+          Reading(Gauge.Age, 5d, Now),
+        ),
+      )
+      assert(fallbackToFinite.value(Gauge.Temperature) == Some(22d))
+      assert(fallbackToFinite.value(Gauge.Humidity) == Some(45d))
+
+      val mixedSummary = HomeSummary.of(Vector(onlyNonFinite, fallbackToFinite), Now)
+      assert(mixedSummary.meanTemperature == Some(22d))
+      assert(mixedSummary.meanHumidity == Some(45d))
+      assert(mixedSummary.warmest.map(_.room.title) == Some("mixed"))
+      assert(mixedSummary.coolest.map(_.room.title) == Some("mixed"))
+      assert((mixedSummary.live, mixedSummary.total) == (2, 2))
+
+      val nonFiniteOnlySummary = HomeSummary.of(Vector(onlyNonFinite), Now)
+      assert(nonFiniteOnlySummary == HomeSummary(None, None, None, None, 1, 1))
+    }
   }

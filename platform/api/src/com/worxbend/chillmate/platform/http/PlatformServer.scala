@@ -7,9 +7,8 @@ import com.worxbend.chillmate.platform.scrape.ScrapeService
 import com.worxbend.chillmate.platform.store.ReadingStore
 
 import java.time.Clock
-import java.util.concurrent.TimeUnit
 import scala.util.control.NonFatal
-import wvlet.uni.http.HttpServer
+import wvlet.uni.control.FiberCancelledException
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 import wvlet.uni.log.LogSupport
@@ -41,6 +40,8 @@ final class PlatformServer(
       val outcome = dispatch(request, requestId)
       stamp(outcome.response, requestId, cacheOf(outcome))
     catch
+      case cancelled: FiberCancelledException =>
+        throw cancelled
       case NonFatal(failure) =>
         error(s"Request $requestId failed.", failure)
         stamp(Problems.internal(requestId), requestId, PlatformServer.NoStore)
@@ -98,6 +99,3 @@ object PlatformServer:
   val LoopbackHost: String = "127.0.0.1"
   private val NoStore = "no-store"
   private val ImmutableCache = s"private, max-age=$ImmutableMaxAgeSeconds, immutable"
-
-  private[http] def awaitReady(server: HttpServer, timeout: Long, unit: TimeUnit): Unit =
-    ServerLifecycle.awaitReady(server, timeout, unit)

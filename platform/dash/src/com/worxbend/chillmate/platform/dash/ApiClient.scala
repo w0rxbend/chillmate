@@ -150,5 +150,14 @@ object ApiClient:
         else release(role, primary)
 
     private def closeClient(primary: Option[Throwable]): Unit =
+      val wasInterrupted = Thread.interrupted()
       try client.close()
-      catch case NonFatal(closeError) => primary.fold(throw closeError)(_.addSuppressed(closeError))
+      catch
+        case NonFatal(closeError) =>
+          primary match
+            case Some(primaryErr) =>
+              if closeError ne primaryErr then primaryErr.addSuppressed(closeError)
+            case None =>
+              throw closeError
+      finally
+        if wasInterrupted then Thread.currentThread().interrupt()

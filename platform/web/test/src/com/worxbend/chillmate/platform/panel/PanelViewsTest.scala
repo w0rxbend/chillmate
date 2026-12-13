@@ -29,6 +29,19 @@ object PanelViewsTest extends TestSuite:
       Point(start + i * step, overrides.getOrElse(i, 21.0))
     }.toVector
 
+  private def withAppDom[A](
+      elementsById: Map[String, FakeNode],
+      body: Option[FakeNode] = Some(new FakeNode("body")),
+  )(run: => A): A =
+    withFakeDom(elementsById = elementsById) {
+      val globalThis = js.Dynamic.global.globalThis
+      val prevDialog = globalThis.HTMLDialogElement
+      globalThis.HTMLDialogElement = js.constructorOf[FakeDialog]
+      globalThis.document.body = body.orNull
+      try run
+      finally globalThis.HTMLDialogElement = prevDialog
+    }
+
   val tests: Tests = Tests {
     test("RoomCard renders raw 24h extrema on >96 samples and fallback text when empty") {
       withFakeDom() {
@@ -93,6 +106,38 @@ object PanelViewsTest extends TestSuite:
         assert(panelCard.tag == "article")
         assert(!panelCard.attrs.contains("aria-label"))
         assert(panelCard.listenerCount("click") == 0)
+      }
+    }
+
+    test("RoomCard treats non-finite room readings and non-finite trend points as missing") {
+      withFakeDom() {
+        val nonFiniteRoom = roomWithReadings(
+          "attic",
+          Vector(
+            Reading(Gauge.Temperature, Double.NaN, Now),
+            Reading(Gauge.Humidity, Double.PositiveInfinity, Now),
+            Reading(Gauge.Battery, Double.NegativeInfinity, Now),
+            Reading(Gauge.Age, 10d, Now),
+          ),
+        )
+        val nonFiniteValueTrend = Vector(Point(Now - 60000d, Double.NaN), Point(Now, Double.PositiveInfinity))
+        val card =
+          RoomCard.button(CardData(nonFiniteRoom, "#338ced", nonFiniteValueTrend, Now), () => ()).asInstanceOf[FakeNode]
+        assert(card.attrs.get("aria-label") == Some("Attic, no temperature, no humidity, Live. Open details."))
+        assert(card.findAll(_.attrs.get("class").contains("temp-number")).head.textContent == "–")
+        val battery = card.findAll(_.attrs.get("title").contains("Battery")).head
+        assert(battery.attrs.get("class") == Some("battery"))
+        assert(battery.allText == "–")
+        assert(
+          card.findAll(_.attrs.get("class").contains("trend-range")).head.textContent == "Collecting the last 24 h"
+        )
+        val trendSvg = card.findAll(_.attrs.get("class").contains("trend")).head
+        assert(trendSvg.findAll(_.tag == "path").isEmpty)
+
+        val nonFiniteTimeTrend = Vector(Point(Double.NaN, 20d), Point(Double.PositiveInfinity, 21d))
+        val panelCard =
+          RoomCard.panel(CardData(nonFiniteRoom, "#338ced", nonFiniteTimeTrend, Now)).asInstanceOf[FakeNode]
+        assert(panelCard.findAll(_.attrs.get("class").contains("trend")).head.findAll(_.tag == "path").isEmpty)
       }
     }
 
@@ -304,6 +349,128 @@ object PanelViewsTest extends TestSuite:
 
             tv.stop()
           }
+      }
+    }
+
+    test("SheetSlots.find requires a Dialog #sheet plus #sheet-live and #sheet-chart") {
+      val dialog = new FakeDialog(asyncClose = false)
+      val live = new FakeNode("div")
+      val chart = new FakeNode("div")
+      val allSheet = Map("sheet" -> dialog, "sheet-live" -> live, "sheet-chart" -> chart)
+
+      withAppDom(elementsById = allSheet) {
+        val found = SheetSlots.find()
+        assert(found.isDefined)
+        assert(found.exists(s => (s.dialog.asInstanceOf[AnyRef] eq dialog) && (s.live.asInstanceOf[AnyRef] eq live) && (s.chart.asInstanceOf[AnyRef] eq chart)))
+      }
+
+      Vector("sheet", "sheet-live", "sheet-chart").foreach { missingId =>
+        withAppDom(elementsById = allSheet - missingId) {
+          assert(SheetSlots.find().isEmpty)
+        }
+      }
+
+      withAppDom(elementsById = allSheet.updated("sheet", new FakeNode("div"))) {
+        assert(SheetSlots.find().isEmpty)
+      }
+    }
+
+    test("PanelApp.mount routes tv vs dashboard views and fails quietly on null body or incomplete DOM") {
+      def pageShellElements: Map[String, FakeNode] =
+        Vector("clock", "day", "summary", "status", "rooms").map(id => id -> new FakeNode("div")).toMap
+
+      def sheetElements: Map[String, FakeNode] =
+        Map("sheet" -> new FakeDialog(asyncClose = false), "sheet-live" -> new FakeNode("div"), "sheet-chart" -> new FakeNode("div"))
+
+      def runMount(body: Option[FakeNode], elements: Map[String, FakeNode]): (Int, Int) =
+        var tvStarts = 0
+        var dashStarts = 0
+        withAppDom(body = body, elementsById = elements) {
+          PanelApp.mount(
+            _ => tvStarts += 1,
+            (_, _) => dashStarts += 1,
+          )
+        }
+        (tvStarts, dashStarts)
+
+      // data-view="tv" mounts TvPage without requiring SheetSlots
+      val tvBody = new FakeNode("body")
+      tvBody.setAttribute("data-view", "tv")
+      assert(runMount(Some(tvBody), pageShellElements) == (1, 0))
+
+      // Dashboard mode (missing or non-"tv" data-view) mounts DashPage when SheetSlots exist
+      val plainBody = new FakeNode("body")
+      assert(runMount(Some(plainBody), pageShellElements ++ sheetElements) == (0, 1))
+
+      val dashBody = new FakeNode("body")
+      dashBody.setAttribute("data-view", "dash")
+      assert(runMount(Some(dashBody), pageShellElements ++ sheetElements) == (0, 1))
+
+      // Null document.body does not throw; falls through to dashboard mode when SheetSlots exist, or fails quietly
+      assert(runMount(None, pageShellElements ++ sheetElements) == (0, 1))
+      assert(runMount(None, pageShellElements) == (0, 0))
+
+      // Missing PageShell slots fails quietly in both TV and dashboard modes
+      assert(runMount(Some(tvBody), pageShellElements - "rooms") == (0, 0))
+      assert(runMount(Some(plainBody), (pageShellElements - "clock") ++ sheetElements) == (0, 0))
+
+      // Missing SheetSlots or non-Dialog #sheet fails quietly in dashboard mode
+      assert(runMount(Some(plainBody), pageShellElements) == (0, 0))
+      assert(runMount(Some(plainBody), pageShellElements ++ sheetElements.updated("sheet", new FakeNode("div"))) == (0, 0))
+    }
+
+    test("RoomCard, DetailView.live, and SummaryView render HTML/script payloads as verbatim text without injecting DOM nodes") {
+      val payloads = Vector(
+        "<img src=x onerror=alert(1)>",
+        "<script>alert(1)</script>",
+        "\" onclick=\"x",
+      )
+      val observedIso = new js.Date(Now).toISOString()
+
+      def assertNoInjectedElementsOrHandlers(root: FakeNode): Unit =
+        assert(root.findAll(n => n.tag == "script" || n.tag == "img").isEmpty)
+        assert(root.findAll(_.attrs.contains("onclick")).isEmpty)
+
+      withFakeDom() {
+        payloads.zipWithIndex.foreach { (payload, idx) =>
+          val wireRow = SensorRow(
+            name = s"$DefaultHub/sensors/xss-$idx",
+            display_name = payload,
+            mac = payload,
+            latest_samples = Seq(
+              SampleRow(s"t-$idx", Gauge.Temperature.metric, 21.5, observedIso, "c1"),
+              SampleRow(s"h-$idx", Gauge.Humidity.metric, 48d, observedIso, "c1"),
+              SampleRow(s"a-$idx", Gauge.Age.metric, 10d, observedIso, "c1"),
+            ),
+          )
+          val room = Room.fromWire(DefaultHub, wireRow)
+          assert(room.title == payload)
+          assert(room.mac == payload)
+
+          val cardData = CardData(room, "#338ced", Vector.empty, Now)
+
+          val buttonCard = RoomCard.button(cardData, () => ()).asInstanceOf[FakeNode]
+          assert(buttonCard.findAll(_.attrs.get("class").contains("card-title")).map(_.textContent) == Vector(payload))
+          assert(buttonCard.attrs.get("aria-label") == Some(s"$payload, 21.5 °C, humidity 48%, Live. Open details."))
+          assertNoInjectedElementsOrHandlers(buttonCard)
+
+          val panelCard = RoomCard.panel(cardData).asInstanceOf[FakeNode]
+          assert(panelCard.findAll(_.attrs.get("class").contains("card-title")).map(_.textContent) == Vector(payload))
+          assertNoInjectedElementsOrHandlers(panelCard)
+
+          val detailNodes = DetailView.live(room, Now, () => ()).map(_.asInstanceOf[FakeNode])
+          assert(detailNodes.length == 2)
+          val detailHeader = detailNodes(0)
+          assert(detailHeader.findAll(_.tag == "h2").map(_.textContent) == Vector(payload))
+          val freshTextNodes = detailHeader.findAll(_.tag == "#text").map(_.textContent)
+          assert(freshTextNodes == Vector(s"Live, sensor $payload"))
+          detailNodes.foreach(assertNoInjectedElementsOrHandlers)
+
+          val summary = SummaryView.render(HomeSummary.of(Vector(room), Now)).asInstanceOf[FakeNode]
+          val factValues = summary.findAll(_.attrs.get("class").contains("fact-value")).map(_.textContent)
+          assert(factValues == Vector("48%", s"$payload 21.5°", s"$payload 21.5°", "1 of 1"))
+          assertNoInjectedElementsOrHandlers(summary)
+        }
       }
     }
   }

@@ -49,7 +49,7 @@ private[store] object StoreCodecs:
       sensorId,
       ResourceId.trusted(rows.getString(2)),
       requiredString(rows, 3, "metric"),
-      rows.getDouble(4),
+      requiredDouble(rows, 4, "value"),
       instant(rows, 1, "observed_at"),
       ResourceId.trusted(rows.getString(5)),
     )
@@ -62,8 +62,8 @@ private[store] object StoreCodecs:
     val row = ScrapeRow(
       rows.getString(4),
       optionalInt(rows, 7),
-      rows.getInt(8),
-      rows.getInt(9),
+      requiredInt(rows, 8, "sensor_count"),
+      requiredInt(rows, 9, "sample_count"),
       optionalString(rows, 10),
       optionalString(rows, 11),
     )
@@ -250,6 +250,16 @@ private[store] object StoreCodecs:
     Option(rows.getString(index)).getOrElse(
       throw IllegalStateException(s"Stored row is missing required column $column.")
     )
+
+  private def requiredDouble(rows: ResultSet, index: Int, column: String): Double =
+    val number = rows.getDouble(index)
+    if rows.wasNull() then throw IllegalStateException(s"Stored row is missing required column $column.")
+    else number
+
+  private def requiredInt(rows: ResultSet, index: Int, column: String): Int =
+    val number = rows.getInt(index)
+    if rows.wasNull() then throw IllegalStateException(s"Stored row is missing required column $column.")
+    else number
 
   private def optionalString(rows: ResultSet, index: Int): Option[String] =
     Option(rows.getString(index))

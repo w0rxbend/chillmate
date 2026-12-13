@@ -8,6 +8,11 @@ object IdempotencyClaim:
   case object Proceed extends IdempotencyClaim
 
   final case class Replay(status: Int, contentType: Option[String], body: Array[Byte]) extends IdempotencyClaim:
+    require(StoredKey.isValidHttpStatus(status), s"IdempotencyClaim.Replay status ($status) must be in 100..599.")
+    require(
+      StoredKey.hasNonNullContentType(contentType),
+      "IdempotencyClaim.Replay contentType must not be null or contain null.",
+    )
     require(body != null, "IdempotencyClaim.Replay body must not be null.")
 
     override def equals(other: Any): Boolean =

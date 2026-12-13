@@ -2,9 +2,9 @@ package com.worxbend.chillmate.platform.scrape
 
 import com.worxbend.chillmate.platform.domain.ScrapeFailure
 import com.worxbend.chillmate.platform.domain.ScrapeOutcome
+import com.worxbend.chillmate.platform.http.ContentTypes
 import com.worxbend.chillmate.platform.text.StrictUtf8
 
-import wvlet.uni.http.ContentType
 import wvlet.uni.http.Http
 import wvlet.uni.http.HttpChannelFactory
 import wvlet.uni.http.HttpContent
@@ -12,12 +12,10 @@ import wvlet.uni.http.HttpException
 import wvlet.uni.http.HttpMaxRetryException
 import wvlet.uni.http.HttpSyncClient
 import wvlet.uni.http.Request
-import wvlet.uni.http.Response
 
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.util.Locale
 import scala.annotation.tailrec
 import scala.util.Using
 
@@ -51,7 +49,7 @@ object MetricsRead:
         else
           throw new IOException(s"Invalid HTTP status code: ${response.statusCode}")
       else
-        fromContent(responseContentType(response), response.content)
+        fromContent(ContentTypes.of(response), response.content)
     catch
       case interrupted: InterruptedException =>
         Thread.currentThread().interrupt()
@@ -70,12 +68,6 @@ object MetricsRead:
     val buffer = new Array[Byte](ChunkBytes)
     val accepted = new ByteArrayOutputStream()
     pull(input, buffer, accepted)
-
-  private def responseContentType(response: Response): Option[String] =
-    response.headerValues("Content-Type") match
-      case Seq()       => response.contentType.map(ContentType.value)
-      case Seq(single) => Some(single)
-      case _           => None
 
   private def recoverHttpFailure(http: Throwable): ReadBody =
     val cause = ScrapeHttpError.classify(http)
@@ -135,8 +127,4 @@ object MetricsRead:
       pull(input, buffer, accepted)
 
   private def isPlainText(contentType: Option[String]): Boolean =
-    contentType.exists { header =>
-      val semicolon = header.indexOf(';')
-      val mediaType = if semicolon >= 0 then header.substring(0, semicolon) else header
-      mediaType.trim.toLowerCase(Locale.ROOT) == "text/plain"
-    }
+    contentType.exists(ContentTypes.mediaType(_) == "text/plain")

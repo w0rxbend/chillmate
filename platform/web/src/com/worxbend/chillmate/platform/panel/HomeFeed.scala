@@ -124,8 +124,12 @@ private[panel] final class HomeFeed(
 
   def start(): Unit =
     if store.state.control.timers.isEmpty then
-      val refreshId = runtime.setInterval(() => refresh(), HomeFeed.RefreshMillis)
-      val tickId = registerTickOrRollback(refreshId)
+      val runEpoch = store.state.control.stopEpoch
+      val refreshId = runtime.setInterval(
+        () => if isActiveRun(runEpoch) then refresh(),
+        HomeFeed.RefreshMillis,
+      )
+      val tickId = registerTickOrRollback(refreshId, runEpoch)
       store.update(_.withTimers(TimerIds(refreshId, tickId)))
       refresh()
 
@@ -134,8 +138,15 @@ private[panel] final class HomeFeed(
     store.update(_.onStop)
     activeTimers.foreach(clearTimers)
 
-  private def registerTickOrRollback(refreshId: Int): Int =
-    try runtime.setInterval(() => change(_.copy(nowMillis = runtime.clock())), HomeFeed.TickMillis)
+  private def isActiveRun(runEpoch: Long): Boolean =
+    store.state.control.timers.isDefined && store.state.control.stopEpoch == runEpoch
+
+  private def registerTickOrRollback(refreshId: Int, runEpoch: Long): Int =
+    try
+      runtime.setInterval(
+        () => if isActiveRun(runEpoch) then change(_.copy(nowMillis = runtime.clock())),
+        HomeFeed.TickMillis,
+      )
     catch
       case primary: Throwable =>
         try runtime.clearInterval(refreshId)
@@ -143,23 +154,22 @@ private[panel] final class HomeFeed(
         throw primary
 
   private def clearTimers(ids: TimerIds): Unit =
-    val refreshFailure =
-      try
-        runtime.clearInterval(ids.refresh)
-        None
-      catch case NonFatal(err) => Some(err)
-    val tickFailure =
-      try
-        runtime.clearInterval(ids.tick)
-        None
-      catch case NonFatal(err) => Some(err)
-    (refreshFailure, tickFailure) match
-      case (Some(first), Some(second)) =>
-        if second ne first then first.addSuppressed(second)
-        throw first
-      case (Some(first), None)  => throw first
-      case (None, Some(second)) => throw second
-      case (None, None)         => ()
+    Vector(ids.refresh, ids.tick)
+      .foldLeft(Option.empty[Throwable]) { (first, id) =>
+        (first, clearTimerCatching(id)) match
+          case (Some(primary), Some(cleanup)) =>
+            if cleanup ne primary then primary.addSuppressed(cleanup)
+            Some(primary)
+          case (Some(_), None) => first
+          case (None, next)    => next
+      }
+      .foreach(throw _)
+
+  private def clearTimerCatching(id: Int): Option[Throwable] =
+    try
+      runtime.clearInterval(id)
+      None
+    catch case NonFatal(err) => Some(err)
 
   private[panel] def refresh(): Unit =
     store.update(_.beginRefresh)

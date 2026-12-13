@@ -127,7 +127,104 @@ object WireDecodeTest extends TestSuite:
           None,
         )
         assert(!WirePage.isValidDocument(decoded, rawPage))
+
+        val rawSensorObj = JSONObject(
+          Seq(
+            "name" -> JSONString("hubs/hall/sensors/s1"),
+            "display_name" -> JSONString("hall"),
+            "mac" -> JSONString("AA:BB"),
+            "latest_samples" -> JSONArray(IndexedSeq(rawSampleObj)),
+          )
+        )
+        val rawSensorPage = JSONObject(Seq("sensors" -> JSONArray(IndexedSeq(rawSensorObj))))
+        val decodedSensorWithBadValue = SensorPage(
+          Seq(
+            SensorRow(
+              "hubs/hall/sensors/s1",
+              "hall",
+              "AA:BB",
+              Seq(SampleRow("n", "mijia_temperature_celsius", badValue, "2026-12-02T15:00:00Z", "s")),
+            )
+          ),
+          None,
+        )
+        val decodedSensorWithFiniteValue = SensorPage(
+          Seq(
+            SensorRow(
+              "hubs/hall/sensors/s1",
+              "hall",
+              "AA:BB",
+              Seq(SampleRow("n", "mijia_temperature_celsius", 21.5, "2026-12-02T15:00:00Z", "s")),
+            )
+          ),
+          None,
+        )
+        assert(!WirePage.isValidDocument(decodedSensorWithBadValue, rawSensorPage))
+        assert(!WirePage.isValidDocument(decodedSensorWithFiniteValue, rawSensorPage))
       }
+    }
+    test("WirePage.isValidDocument rejects duplicate JSON keys with mixed valid and invalid types") {
+      // Envelope next_page_token duplicates (invalid-then-valid and valid-then-invalid)
+      assert(!isValidWireJson[HubPage]("""{"hubs":[],"next_page_token":123,"next_page_token":"ok"}"""))
+      assert(!isValidWireJson[HubPage]("""{"hubs":[],"next_page_token":"ok","next_page_token":123}"""))
+      assert(!isValidWireJson[SensorPage]("""{"sensors":[],"next_page_token":true,"next_page_token":"ok"}"""))
+      assert(!isValidWireJson[SensorPage]("""{"sensors":[],"next_page_token":null,"next_page_token":42}"""))
+      assert(!isValidWireJson[SamplePage]("""{"samples":[],"next_page_token":{},"next_page_token":"ok"}"""))
+      assert(!isValidWireJson[SamplePage]("""{"samples":[],"next_page_token":"ok","next_page_token":[]}"""))
+
+      // Envelope rowsField duplicates (invalid-then-valid, valid-then-invalid, and mismatched lengths)
+      assert(!isValidWireJson[HubPage]("""{"hubs":"bad","hubs":[]}"""))
+      assert(!isValidWireJson[HubPage]("""{"hubs":[],"hubs":null}"""))
+      assert(!isValidWireJson[HubPage]("""{"hubs":[{"name":"hubs/h","metrics_url":"u","create_time":"t","update_time":"t"}],"hubs":[]}"""))
+      assert(!isValidWireJson[HubPage]("""{"hubs":[],"hubs":[{"name":"hubs/h","metrics_url":"u","create_time":"t","update_time":"t"}]}"""))
+      assert(!isValidWireJson[SensorPage]("""{"sensors":123,"sensors":[]}"""))
+      assert(!isValidWireJson[SensorPage]("""{"sensors":[],"sensors":{}}"""))
+      assert(!isValidWireJson[SamplePage]("""{"samples":false,"samples":[]}"""))
+      assert(!isValidWireJson[SamplePage]("""{"samples":[],"samples":"bad"}"""))
+
+      // Row field duplicates on HubRow, SensorRow, nested latest_samples, and SampleRow
+      assert(!isValidWireJson[HubPage]("""{"hubs":[{"name":123,"name":"hubs/h","metrics_url":"u","create_time":"t","update_time":"t"}]}"""))
+      assert(!isValidWireJson[HubPage]("""{"hubs":[{"name":"hubs/h","name":"","metrics_url":"u","create_time":"t","update_time":"t"}]}"""))
+      assert(!isValidWireJson[HubPage]("""{"hubs":[{"name":"hubs/h","metrics_url":false,"metrics_url":"u","create_time":"t","update_time":"t"}]}"""))
+      assert(!isValidWireJson[HubPage]("""{"hubs":[{"name":"hubs/h","metrics_url":"u","create_time":null,"create_time":"t","update_time":"t"}]}"""))
+      assert(!isValidWireJson[HubPage]("""{"hubs":[{"name":"hubs/h","metrics_url":"u","create_time":"t","update_time":"t","update_time":9}]}"""))
+
+      assert(!isValidWireJson[SensorPage]("""{"sensors":[{"name":1,"name":"hubs/h/sensors/s","display_name":"s","mac":"m","latest_samples":[]}]}"""))
+      assert(!isValidWireJson[SensorPage]("""{"sensors":[{"name":"hubs/h/sensors/s","display_name":false,"display_name":"s","mac":"m","latest_samples":[]}]}"""))
+      assert(!isValidWireJson[SensorPage]("""{"sensors":[{"name":"hubs/h/sensors/s","display_name":"s","mac":"m","mac":42,"latest_samples":[]}]}"""))
+      assert(!isValidWireJson[SensorPage]("""{"sensors":[{"name":"hubs/h/sensors/s","display_name":"s","mac":"m","latest_samples":null,"latest_samples":[]}]}"""))
+      assert(!isValidWireJson[SensorPage]("""{"sensors":[{"name":"hubs/h/sensors/s","display_name":"s","mac":"m","latest_samples":[],"latest_samples":{}}]}"""))
+      assert(
+        !isValidWireJson[SensorPage](
+          """{"sensors":[{"name":"hubs/h/sensors/s","display_name":"s","mac":"m","latest_samples":[{"name":"n","metric":"m","value":"21.5","value":21.5,"observed_at":"t","scrape":"c"}]}]}"""
+        )
+      )
+
+      assert(!isValidWireJson[SamplePage]("""{"samples":[{"name":1,"name":"n","metric":"m","value":21.5,"observed_at":"t","scrape":"c"}]}"""))
+      assert(!isValidWireJson[SamplePage]("""{"samples":[{"name":"n","metric":"m","metric":true,"value":21.5,"observed_at":"t","scrape":"c"}]}"""))
+      assert(!isValidWireJson[SamplePage]("""{"samples":[{"name":"n","metric":"m","value":"21.5","value":21.5,"observed_at":"t","scrape":"c"}]}"""))
+      assert(!isValidWireJson[SamplePage]("""{"samples":[{"name":"n","metric":"m","value":21.5,"value":false,"observed_at":"t","scrape":"c"}]}"""))
+      assert(!isValidWireJson[SamplePage]("""{"samples":[{"name":"n","metric":"m","value":21.5,"observed_at":null,"observed_at":"t","scrape":"c"}]}"""))
+      assert(!isValidWireJson[SamplePage]("""{"samples":[{"name":"n","metric":"m","value":21.5,"observed_at":"t","scrape":"c","scrape":[]}]}"""))
+    }
+    test("WirePage.isValidDocument rejects row-length mismatches against decoded WirePage") {
+      val hubRow = HubRow("hubs/hall", "http://192.168.1.50/metrics", "2026-12-02T15:00:00Z", "2026-12-02T15:00:00Z")
+      val rawOneHub = JSON.parse(listHubs)
+      assert(WirePage.isValidDocument(HubPage(Seq(hubRow), None), rawOneHub))
+      assert(!WirePage.isValidDocument(HubPage(Seq.empty, None), rawOneHub))
+      assert(!WirePage.isValidDocument(HubPage(Seq(hubRow, hubRow), None), rawOneHub))
+
+      val sensorRow = SensorRow("hubs/hall/sensors/s1", "hall", "AA:BB", Seq.empty)
+      val rawOneSensor = JSON.parse("""{"sensors":[{"name":"hubs/hall/sensors/s1","display_name":"hall","mac":"AA:BB","latest_samples":[]}]}""")
+      assert(WirePage.isValidDocument(SensorPage(Seq(sensorRow), None), rawOneSensor))
+      assert(!WirePage.isValidDocument(SensorPage(Seq.empty, None), rawOneSensor))
+      assert(!WirePage.isValidDocument(SensorPage(Seq(sensorRow), None), JSON.parse("""{"sensors":[]}""")))
+
+      val sampleRow = SampleRow("n", "mijia_temperature_celsius", 21.5, "2026-12-02T15:00:00Z", "s")
+      val rawOneSample = JSON.parse(s"""{"samples":[${sample("mijia_temperature_celsius", "21.5")}]}""")
+      assert(WirePage.isValidDocument(SamplePage(Seq(sampleRow), None), rawOneSample))
+      assert(!WirePage.isValidDocument(SamplePage(Seq.empty, None), rawOneSample))
+      assert(!WirePage.isValidDocument(SamplePage(Seq(sampleRow, sampleRow), None), rawOneSample))
     }
     test("WirePage.isValidDocument rejects missing latest_samples, non-string next_page_token, coerced fields, and empty names") {
       // Missing or non-array latest_samples

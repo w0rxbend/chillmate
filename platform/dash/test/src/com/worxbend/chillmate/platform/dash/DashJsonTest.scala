@@ -125,6 +125,48 @@ class DashJsonTest extends UniTest:
     assert(HubName.from(null).isEmpty)
   }
 
+  test("null and empty inputs are rejected cleanly") {
+    assert(DashJson.hubs(null) == Left(DashFailure.Rejected))
+    assert(DashJson.sensors(null) == Left(DashFailure.Rejected))
+    assert(DashJson.failure(502, null) == DashFailure.Status(502))
+
+    assert(DashJson.hubs("") == Left(DashFailure.Rejected))
+    assert(DashJson.sensors("") == Left(DashFailure.Rejected))
+    assert(DashJson.failure(502, "") == DashFailure.Status(502))
+  }
+
+  test("overflowing JSON numbers in sample values are skipped without failing finite readings") {
+    val raw =
+      """{"sensors":[{"name":"hubs/hall/sensors/loft","display_name":"loft","mac":"AA:BB:CC:DD:EE:FF",
+        |"latest_samples":[
+        |{"metric":"too_high","value":1e400},
+        |{"metric":"too_low","value":-1e400},
+        |{"metric":"mijia_temperature_celsius","value":23.4}
+        |]}]}""".stripMargin
+    val expected = Page(
+      Vector(
+        SensorCard(
+          "loft",
+          "AA:BB:CC:DD:EE:FF",
+          Vector(GaugeReading("mijia_temperature_celsius", "23.4"))
+        )
+      ),
+      false
+    )
+    assert(DashJson.sensors(raw) == Right(expected))
+  }
+
+  test("HubName provides an Ordering for sorting") {
+    val cellar = DashJsonTest.hubName("hubs/cellar")
+    val hall = DashJsonTest.hubName("hubs/hall")
+    val loft = DashJsonTest.hubName("hubs/loft")
+    val ord = summon[Ordering[HubName]]
+    assert(ord.compare(cellar, hall) < 0)
+    assert(ord.compare(hall, hall) == 0)
+    assert(ord.compare(loft, hall) > 0)
+    assert(Vector(loft, cellar, hall).sorted == Vector(cellar, hall, loft))
+  }
+
 object DashJsonTest:
   val LivingRoom: SensorCard = SensorCard(
     "living-room",

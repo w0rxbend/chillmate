@@ -1,6 +1,7 @@
 package com.worxbend.chillmate.platform.panel
 
 import PanelTestSupport.*
+import org.scalajs.dom
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
@@ -1094,9 +1095,11 @@ object DashPageTest extends TestSuite:
 
     test("DashPage.start rolls back listeners, timers, and state on partial failure and suppresses cleanup errors") {
       val hall = room("hall")
+      val startupErr = new RuntimeException("startup boom")
+      val cleanupErr = new RuntimeException("cleanup boom")
       var shouldFail = true
       val env = new FakePageEnv(initialHash = "", asyncClose = false)
-      env.onSetInterval = (_, idx) => if shouldFail && idx == 2 then throw new RuntimeException("startup boom")
+      env.onSetInterval = (_, idx) => if shouldFail && idx == 2 then throw startupErr
 
       env.withGlobals {
         val page = DashPage(
@@ -1109,20 +1112,41 @@ object DashPageTest extends TestSuite:
 
         // Force cleanup dialog.close() to throw too so rollback must suppress NonFatal cleanup errors
         env.dialog.open = true
-        env.dialog.failNextClose = Some(new RuntimeException("cleanup boom"))
+        env.dialog.failNextClose = Some(cleanupErr)
 
-        val thrown =
+        val caught =
           try
             page.start()
             None
-          catch case err: RuntimeException => Some(err.getMessage)
+          catch case err: RuntimeException => Some(err)
 
-        assert(thrown == Some("startup boom"))
+        assert(caught.contains(startupErr))
+        assert(caught.exists(_.getSuppressed.toVector == Vector(cleanupErr)))
         assert(env.dialog.listenerCount("close") == 0)
         assert(env.dialog.listenerCount("cancel") == 0)
         assert(env.dialog.listenerCount("click") == 0)
         assert(env.windowListenerCount("hashchange") == 0)
         assert(env.clearedIntervals == Vector(1))
+
+        // Same exception instance thrown during rollback must not self-suppress
+        val sharedErr = new RuntimeException("shared start cleanup boom")
+        env.onSetInterval = (_, idx) => if shouldFail && idx == 4 then throw sharedErr
+        env.dialog.open = true
+        env.dialog.failNextClose = Some(sharedErr)
+
+        val caughtShared =
+          try
+            page.start()
+            None
+          catch case err: RuntimeException => Some(err)
+
+        assert(caughtShared.contains(sharedErr))
+        assert(caughtShared.exists(_.getSuppressed.isEmpty))
+        assert(env.dialog.listenerCount("close") == 0)
+        assert(env.dialog.listenerCount("cancel") == 0)
+        assert(env.dialog.listenerCount("click") == 0)
+        assert(env.windowListenerCount("hashchange") == 0)
+        assert(env.clearedIntervals == Vector(1, 3))
 
         // After rollback to Stopped, a subsequent start succeeds cleanly
         env.dialog.open = false
@@ -1428,6 +1452,149 @@ object DashPageTest extends TestSuite:
             assert(env.roomsEl.children.length == 1)
             page.stop()
             assert(env.clearedIntervals == Vector(1, 2))
+          }
+      }
+    }
+
+    test("DashPage defers reading location.hash until start") {
+      val hall = room("hall")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Humidity, Window.Week))
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = false)
+
+      // Construct outside env.withGlobals when global window is absent
+      val page = DashPage(
+        env.shell,
+        env.sheet,
+        rooms = Some(() => Future.successful(Right(Vector(hall)))),
+        history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 48d))))),
+        clock = () => Now,
+      )
+
+      env.withGlobals {
+        page.start()
+        flushMicrotasks().map { _ =>
+          assert(env.dialog.open)
+          assert(env.hash == hallHash)
+          page.stop()
+        }
+      }
+    }
+
+    test("DashPage.stop still closes an open dialog when feed.stop clearInterval throws") {
+      val hall = room("hall")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Temperature, Window.Day))
+      val clearErr = new RuntimeException("clearInterval boom")
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = false)
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+          clock = () => Now,
+        )
+        page.start()
+        flushMicrotasks().map { _ =>
+          assert(env.dialog.open)
+          js.Dynamic.global.window.clearInterval = (id: Int) => {
+            env.clearedIntervals = env.clearedIntervals :+ id
+            if id == 1 then throw clearErr
+          }
+
+          val caught =
+            try
+              page.stop()
+              None
+            catch case err: Throwable => Some(err)
+
+          assert(caught.contains(clearErr))
+          assert(clearErr.getSuppressed.isEmpty)
+          assert(env.dialog.listenerCount("close") == 0)
+          assert(env.dialog.listenerCount("cancel") == 0)
+          assert(env.dialog.listenerCount("click") == 0)
+          assert(env.windowListenerCount("hashchange") == 0)
+          assert(env.clearedIntervals == Vector(1, 2))
+          assert(!env.dialog.open)
+
+          // Second stop is a no-op
+          page.stop()
+          assert(env.clearedIntervals == Vector(1, 2))
+        }
+      }
+    }
+
+    test("DashPage.stop isolates removeEventListener, tracker, feed, and dialog.close failures and suppresses distinct secondary errors") {
+      val hall = room("hall")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Humidity, Window.Day))
+      val inFlightHistory = Promise[Either[LoadFailure, Vector[Point]]]()
+      val removeCloseErr = new RuntimeException("remove close listener boom")
+      val removeHashErr = new RuntimeException("remove hashchange listener boom")
+      val closeDialogErr = new RuntimeException("dialog close boom")
+
+      final class FaultyDialog extends FakeDialog(asyncClose = false):
+        var failRemoveClose: Boolean = false
+        override def removeEventListener(eventType: String, listener: js.Function1[js.Any, Unit]): Unit =
+          if failRemoveClose && eventType == "close" then throw removeCloseErr
+          else super.removeEventListener(eventType, listener)
+
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = false)
+      val faultyDialog = new FaultyDialog()
+      val customSheet = SheetSlots(
+        faultyDialog.asInstanceOf[dom.html.Dialog],
+        env.liveEl.asInstanceOf[dom.Element],
+        env.chartEl.asInstanceOf[dom.Element],
+      )
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          customSheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some { (_, gauge, _, _) =>
+            if gauge == Gauge.Humidity then inFlightHistory.future
+            else Future.successful(Right(Vector(Point(Now, 21d))))
+          },
+          clock = () => Now,
+        )
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(faultyDialog.open)
+            faultyDialog.failRemoveClose = true
+            faultyDialog.failNextClose = Some(closeDialogErr)
+            js.Dynamic.global.window.removeEventListener = (_: String, _: js.Function1[js.Any, Unit]) => {
+              throw removeHashErr
+            }
+            js.Dynamic.global.window.clearInterval = (id: Int) => {
+              env.clearedIntervals = env.clearedIntervals :+ id
+              // Reuse primary instance to verify ne self-suppression guard
+              if id == 1 then throw removeCloseErr
+            }
+
+            val caught =
+              try
+                page.stop()
+                None
+              catch case err: Throwable => Some(err)
+
+            assert(caught.contains(removeCloseErr))
+            assert(removeCloseErr.getSuppressed.toVector == Vector(removeHashErr, closeDialogErr))
+            assert(faultyDialog.listenerCount("cancel") == 0)
+            assert(faultyDialog.listenerCount("click") == 0)
+            assert(env.clearedIntervals == Vector(1, 2))
+            assert(faultyDialog.closeCalls == 1)
+
+            // tracker.stop() also ran, so late history reply does not repaint
+            val chartPaintsAfterStop = env.chartEl.replaceChildrenCalls
+            inFlightHistory.success(Right(Vector(Point(Now, 55d))))
+            flushMicrotasks().map(_ => chartPaintsAfterStop)
+          }
+          .map { chartPaintsAfterStop =>
+            assert(env.chartEl.replaceChildrenCalls == chartPaintsAfterStop)
+            // Already Stopped, so second stop is a no-op
+            page.stop()
+            assert(faultyDialog.closeCalls == 1)
           }
       }
     }

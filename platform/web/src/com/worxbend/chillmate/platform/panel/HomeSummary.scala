@@ -46,14 +46,17 @@ private[panel] object HomeSummary:
       HomeSummary(temperature.average, humidity.average, warmest, coolest, live, total)
 
     private def recordTemperature(room: Room, reading: Double): SummaryAcc =
-      copy(
-        temperature = temperature.add(reading),
-        warmest = if warmest.forall(reading > _.value) then Some(RoomValue(room, reading)) else warmest,
-        coolest = if coolest.forall(reading < _.value) then Some(RoomValue(room, reading)) else coolest,
-      )
+      if !reading.isFinite then this
+      else
+        copy(
+          temperature = temperature.add(reading),
+          warmest = if warmest.forall(reading > _.value) then Some(RoomValue(room, reading)) else warmest,
+          coolest = if coolest.forall(reading < _.value) then Some(RoomValue(room, reading)) else coolest,
+        )
 
     private def recordHumidity(reading: Double): SummaryAcc =
-      copy(humidity = humidity.add(reading))
+      if !reading.isFinite then this
+      else copy(humidity = humidity.add(reading))
 
   private object SummaryAcc:
     val Empty: SummaryAcc = SummaryAcc(RunningMean.Empty, RunningMean.Empty, None, None, 0)

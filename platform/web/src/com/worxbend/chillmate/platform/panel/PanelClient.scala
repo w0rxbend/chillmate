@@ -104,14 +104,20 @@ private[panel] object PanelClient:
       page: P,
       acc: PageAcc[A],
   )(using ExecutionContext): Future[Either[LoadFailure, Vector[A]]] =
-    val next = acc.append(page.rowsOnPage)
-    nextPageToken(page, next, limits) match
+    val pageRows = page.rowsOnPage
+    val next = acc.append(pageRows)
+    nextPageToken(page, pageRows, next, limits) match
       case Some(nextToken) => fetchPage(fetch, limits, Some(nextToken), next.withToken(nextToken))
       case None            => Future.successful(Right(next.rows))
 
-  private def nextPageToken[A](page: WirePage[A], acc: PageAcc[A], limits: PageLimits): Option[String] =
+  private def nextPageToken[A](
+      page: WirePage[A],
+      pageRows: Vector[A],
+      acc: PageAcc[A],
+      limits: PageLimits,
+  ): Option[String] =
     page.next_page_token.filter { token =>
-      isFreshToken(token, page.rowsOnPage, acc.seenTokens) && withinLimits(acc, limits)
+      isFreshToken(token, pageRows, acc.seenTokens) && withinLimits(acc, limits)
     }
 
   private def isFreshToken[A](token: String, pageRows: Vector[A], seenTokens: Set[String]): Boolean =

@@ -61,9 +61,19 @@ object MetricsUrl:
 
   private def isIpv6Authority(authority: String): Boolean =
     val end = authority.indexOf(']')
-    end > 1 &&
-      authority.substring(1, end).forall(char => isAsciiDigit(char) || "abcdefABCDEF:.".contains(char)) &&
-      (end == authority.length - 1 || isPortSuffix(authority.substring(end + 1)))
+    if end <= 1 then false
+    else
+      val literal = authority.substring(1, end)
+      literal.forall(char => isAsciiDigit(char) || "abcdefABCDEF:.".contains(char)) &&
+        hasValidEmbeddedIpv4(literal) &&
+        (end == authority.length - 1 || isPortSuffix(authority.substring(end + 1)))
+
+  private def hasValidEmbeddedIpv4(literal: String): Boolean =
+    val firstDot = literal.indexOf('.')
+    if firstDot < 0 then true
+    else
+      val lastColon = literal.lastIndexOf(':')
+      lastColon >= 0 && firstDot > lastColon && isIpv4(literal.substring(lastColon + 1))
 
   private def isPortSuffix(rest: String): Boolean =
     rest.startsWith(":") && rest.length > 1 && rest.substring(1).forall(isAsciiDigit)

@@ -347,6 +347,44 @@ class ApiDesignTest extends UniTest:
     assert(failingInterruptedAfter.get())
   }
 
+  test("Main.awaitStop returns false, keeps interrupt clear, and removes the shutdown hook on normal countdown") {
+    val stop = new CountDownLatch(1)
+    val entered = new CountDownLatch(1)
+    val hook = new Thread(() => (), "test-normal-stop-hook")
+    val stopInterrupted = new AtomicReference[Option[Boolean]](None)
+    val interruptedAfter = new AtomicBoolean(true)
+    val failureRef = new AtomicReference[Throwable]()
+    val worker = new Thread(() => {
+      try
+        entered.countDown()
+        stopInterrupted.set(Some(Main.awaitStop(stop, hook)))
+        interruptedAfter.set(Thread.currentThread().isInterrupted)
+      catch case failure: Throwable => failureRef.set(failure)
+    })
+    worker.start()
+    assert(entered.await(5L, TimeUnit.SECONDS))
+    stop.countDown()
+    worker.join(5_000L)
+    assert(!worker.isAlive)
+    assert(failureRef.get() == null)
+    assert(stopInterrupted.get() == Some(false))
+    assert(!interruptedAfter.get())
+    assert(!Runtime.getRuntime.removeShutdownHook(hook))
+  }
+
+  test("Main.runWithClient avoids self-suppression when client.close rethrows the primary failure") {
+    val closeCount = new AtomicInteger(0)
+    val shared = new IllegalStateException("shared design and close failure")
+    val client = new RecordingSyncClient(() => {
+      val _ = closeCount.incrementAndGet()
+      throw shared
+    })
+    val thrown = intercept[IllegalStateException](Main.runWithClient(client, throw shared)(() => ()))
+    assert(thrown eq shared)
+    assert(closeCount.get() == 1)
+    assert(thrown.getSuppressed.isEmpty)
+  }
+
   private final class DelegatingSyncClient(delegate: HttpSyncClient, onClose: () => Unit) extends HttpSyncClient:
     override def config: HttpClientConfig = delegate.config
     override def send(request: Request): Response = delegate.send(request)

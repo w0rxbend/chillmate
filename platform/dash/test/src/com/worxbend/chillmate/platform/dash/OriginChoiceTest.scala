@@ -135,3 +135,28 @@ class OriginChoiceTest extends UniTest:
     assert(exactMax.length == Origin.MaxLength)
     assert(OriginChoice.parse(exactMax).map(_.value) == Right("http://example.com"))
   }
+
+  test("validates embedded IPv4 octets in IPv4-mapped IPv6 literals") {
+    assert(OriginChoice.parse("http://[::ffff:192.0.2.1]").map(_.value) == Right("http://[::ffff:192.0.2.1]"))
+    assert(OriginChoice.parse("https://[::ffff:192.0.2.1]:8443/").map(_.value) == Right("https://[::ffff:192.0.2.1]:8443"))
+
+    val rejected = Vector(
+      "http://[::ffff:0177.0.0.1]",
+      "http://[::ffff:0177.0.0.1]:8080",
+      "http://[::ffff:127.00.0.1]",
+      "http://[::ffff:127.0.0.01]",
+      "http://[0:0:0:0:0:ffff:01.2.3.4]",
+    )
+    rejected.foreach { raw =>
+      assert(OriginChoice.parse(raw) == Left(DashFailure.BadOrigin))
+    }
+  }
+
+  test("Origin provides Ordering[Origin] for deterministic sorting") {
+    val first = Origin.parse("http://127.0.0.1:8080").getOrElse(fail("Expected valid origin."))
+    val second = Origin.parse("http://127.0.0.2:8080").getOrElse(fail("Expected valid origin."))
+    val third = Origin.parse("https://example.com").getOrElse(fail("Expected valid origin."))
+    assert(summon[Ordering[Origin]].compare(first, second) < 0)
+    assert(summon[Ordering[Origin]].compare(second, third) < 0)
+    assert(Vector(third, first, second).sorted == Vector(first, second, third))
+  }

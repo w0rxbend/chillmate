@@ -8,6 +8,7 @@ import com.worxbend.chillmate.platform.QuietFetcher
 import com.worxbend.chillmate.platform.Reply
 import com.worxbend.chillmate.platform.ScriptedFetcher
 import com.worxbend.chillmate.platform.domain.HubId
+import com.worxbend.chillmate.platform.domain.IdPattern
 import com.worxbend.chillmate.platform.domain.ResourceId
 import com.worxbend.chillmate.platform.domain.SensorId
 import com.worxbend.chillmate.platform.domain.SequenceIds
@@ -16,6 +17,7 @@ import com.worxbend.chillmate.platform.store.MemoryReadingStore
 
 import wvlet.uni.control.Control
 import wvlet.uni.http.HttpMethod
+import wvlet.uni.http.HttpMultiMap
 import wvlet.uni.http.Request
 import wvlet.uni.json.JSON
 import wvlet.uni.test.UniTest
@@ -458,4 +460,81 @@ class RouteTest extends UniTest:
     assert(Route.Hub("hall").allow == "GET, PATCH, DELETE")
     assert(Route.Scrape("hall").allow == "POST")
     assert(Route.Sensors("hall").allow == "GET")
+  }
+
+  test("all nine Route variants advertise exact Allow headers and read-only sub-routes reject writes with 405") {
+    val validResource = "a1b2c3d4e5f678901234"
+    val expectedAllows = Vector(
+      (Route.Hubs, "GET, POST"),
+      (Route.Hub("hall"), "GET, PATCH, DELETE"),
+      (Route.Scrape("hall"), "POST"),
+      (Route.Sensors("hall"), "GET"),
+      (Route.Sensor("hall", "living-room"), "GET"),
+      (Route.Samples("hall", "living-room"), "GET"),
+      (Route.Sample("hall", "living-room", validResource), "GET"),
+      (Route.Scrapes("hall"), "GET"),
+      (Route.OneScrape("hall", validResource), "GET"),
+    )
+    assert(expectedAllows.length == 9)
+    expectedAllows.foreach { (route, allow) =>
+      assert(route.allow == allow)
+    }
+
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
+    val methodNotAllowed = ProblemShape(
+      405,
+      "METHOD_NOT_ALLOWED",
+      "method-not-allowed",
+      "Method not allowed",
+      "This method is not allowed on this path.",
+    )
+    val readOnlyPaths = Vector(
+      "/v1/hubs/hall/sensors",
+      "/v1/hubs/hall/sensors/living-room",
+      "/v1/hubs/hall/sensors/living-room/samples",
+      s"/v1/hubs/hall/sensors/living-room/samples/$validResource",
+      "/v1/hubs/hall/scrapes",
+      s"/v1/hubs/hall/scrapes/$validResource",
+    )
+    readOnlyPaths.foreach { path =>
+      Vector(Request.post(s"http://127.0.0.1$path"), Request.delete(s"http://127.0.0.1$path")).foreach { req =>
+        val resp = server.route(req)
+        ApiFixture.assertProblem(resp, methodNotAllowed)
+        assert(resp.header("Allow") == Some("GET"))
+      }
+    }
+  }
+
+  test("X-Request-Id enforces 1..128 boundary lengths and rejects CRLF and control characters") {
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
+
+    val accepted = Vector("a", "a" * 128)
+    accepted.foreach { validId =>
+      assert(IdPattern.isRequestId(validId))
+      val resp = server.route(Request.get("http://127.0.0.1/v1/hubs").setHeader("X-Request-Id", validId))
+      assert(resp.statusCode == 200)
+      assert(resp.header("X-Request-Id") == Some(validId))
+    }
+
+    val rejected = Vector(
+      "",
+      "a" * 129,
+      "req\r\ninjected: true",
+      "req\ninjected",
+      "req\u0000nul",
+      "req\ttab",
+    )
+    rejected.foreach { invalidId =>
+      assert(!IdPattern.isRequestId(invalidId))
+      val rawRequest = Request
+        .get("http://127.0.0.1/v1/hubs")
+        .withHeaders(HttpMultiMap.empty.set("X-Request-Id", invalidId))
+      val resp = server.route(rawRequest)
+      assert(resp.statusCode == 200)
+      val emitted = resp.header("X-Request-Id").getOrElse(fail("Missing regenerated X-Request-Id."))
+      assert(emitted != invalidId)
+      assert(IdPattern.isRequestId(emitted))
+    }
   }

@@ -9,7 +9,6 @@ import wvlet.uni.http.HttpExceptionClassifier
 
 import java.io.EOFException
 import java.io.IOException
-import java.util.concurrent.TimeoutException
 import scala.util.control.NonFatal
 
 /** 410 is not retried. EOF, timeout, and other non-status failures follow HttpExceptionClassifier.
@@ -24,17 +23,29 @@ object RetriableHubError:
 
   private[scrape] def isRetriableCause(cause: ScrapeHttpError.Cause): Boolean =
     cause match
-      case ScrapeHttpError.Cause.Interrupted(_)                        => false
-      case ScrapeHttpError.Cause.Transport(eof: EOFException)          => classified(eof)
-      case ScrapeHttpError.Cause.Transport(_: IOException)             => true
-      case ScrapeHttpError.Cause.Transport(timeout: TimeoutException)  => classified(timeout)
-      case ScrapeHttpError.Cause.Transport(other)                      => classified(other)
-      case ScrapeHttpError.Cause.Status(410, _)                        => false
-      case ScrapeHttpError.Cause.Status(code, http: HttpException)     => isRetriableStatus(code) || http.isRetryable
-      case ScrapeHttpError.Cause.Status(code, _)                       => isRetriableStatus(code)
-      case ScrapeHttpError.Cause.Other(Some(http: HttpException))      => http.isRetryable || classified(http)
-      case ScrapeHttpError.Cause.Other(Some(other))                    => classified(other)
-      case ScrapeHttpError.Cause.Other(None)                           => false
+      case ScrapeHttpError.Cause.Interrupted(_)    => false
+      case ScrapeHttpError.Cause.Transport(error)  => isRetriableTransport(error)
+      case ScrapeHttpError.Cause.Status(code, src) => isRetriableStatusCause(code, src)
+      case ScrapeHttpError.Cause.Other(maybeError) => isRetriableOther(maybeError)
+
+  private def isRetriableTransport(error: Throwable): Boolean =
+    error match
+      case eof: EOFException => classified(eof)
+      case _: IOException    => true
+      case other             => classified(other)
+
+  private def isRetriableStatusCause(code: Int, source: Throwable): Boolean =
+    if code == 410 then false
+    else
+      source match
+        case http: HttpException => isRetriableStatus(code) || http.isRetryable
+        case _                   => isRetriableStatus(code)
+
+  private def isRetriableOther(error: Option[Throwable]): Boolean =
+    error match
+      case Some(http: HttpException) => http.isRetryable || classified(http)
+      case Some(other)               => classified(other)
+      case None                      => false
 
   private def classified(error: Throwable): Boolean =
     HttpExceptionClassifier.classifyExecutionFailure(error).isRetryable

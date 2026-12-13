@@ -15,7 +15,7 @@ final case class StoredKey(
   require(StoredKey.hasNonNullBody(body), "StoredKey body must not be null or contain null.")
   require(
     StoredKey.isValidState(status, contentType, body),
-    "StoredKey status and body must both be defined or both empty, and contentType requires a completed response.",
+    "StoredKey status and body must both be defined or both empty, status must be in 100..599, and contentType requires a completed response.",
   )
 
   val state: StoredKey.State =
@@ -60,6 +60,7 @@ object StoredKey:
     case object InFlight extends State
 
     final case class Completed(status: Int, contentType: Option[String], body: Array[Byte]) extends State:
+      require(isValidHttpStatus(status), s"StoredKey.State.Completed status ($status) must be in 100..599.")
       require(hasNonNullContentType(contentType), "StoredKey.State.Completed contentType must not be null or contain null.")
       require(body != null, "StoredKey.State.Completed body must not be null.")
 
@@ -100,11 +101,16 @@ object StoredKey:
       hasNonNullContentType(contentType) &&
       hasNonNullBody(body)
 
-  private def hasNonNullContentType(contentType: Option[String]): Boolean =
+  private[domain] def isValidHttpStatus(code: Int): Boolean =
+    code >= 100 && code <= 599
+
+  private[domain] def hasNonNullContentType(contentType: Option[String]): Boolean =
     contentType != null && contentType.forall(_ != null)
 
   private def hasNonNullBody(body: Option[Array[Byte]]): Boolean =
     body != null && body.forall(_ != null)
 
   private def isValidState(status: Option[Int], contentType: Option[String], body: Option[Array[Byte]]): Boolean =
-    status.isDefined == body.isDefined && (status.isDefined || contentType.isEmpty)
+    status.isDefined == body.isDefined &&
+      (status.isDefined || contentType.isEmpty) &&
+      status.forall(isValidHttpStatus)

@@ -124,6 +124,7 @@ private[store] final class JdbcSession(dataSource: DataSource):
           case error: Throwable =>
             if clearInterrupt(error) then restoreInterrupt = true
             throw error
+        finally if Thread.interrupted() then restoreInterrupt = true
       }
     catch
       case interrupted: InterruptedException =>
@@ -133,11 +134,16 @@ private[store] final class JdbcSession(dataSource: DataSource):
 
   private def clearInterrupt(error: Throwable): Boolean =
     // Call Thread.interrupted() first so the flag is cleared even when error is InterruptedException.
-    Thread.interrupted() || error.isInstanceOf[InterruptedException]
+    val cleared = Thread.interrupted()
+    error match
+      case _: InterruptedException => true
+      case _                       => cleared
 
   private def rollback(connection: Connection, error: Throwable): Unit =
     try connection.rollback()
-    catch case NonFatal(cleanup) => error.addSuppressed(cleanup)
+    catch
+      case NonFatal(cleanup) =>
+        if cleanup ne error then error.addSuppressed(cleanup)
 end JdbcSession
 
 private[store] object JdbcSession:

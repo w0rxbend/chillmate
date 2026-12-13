@@ -6,7 +6,7 @@ import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 
 /** Single-value Content-Type extraction with multiplicity checks and contentType fallback. */
-private[http] object ContentTypes:
+private[platform] object ContentTypes:
   val Header: String = "Content-Type"
 
   def of(request: Request): Option[String] =

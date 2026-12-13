@@ -85,23 +85,32 @@ object QueryParams:
   private def decodeFrom(raw: String, index: Int, out: ByteArrayOutputStream): Option[Array[Byte]] =
     if index >= raw.length then Some(out.toByteArray)
     else
-      raw.charAt(index) match
-        case '%' =>
-          escapedByte(raw, index) match
-            case None => None
-            case Some(byte) =>
-              out.write(byte)
-              decodeFrom(raw, index + 3, out)
+      val nextIndex = raw.charAt(index) match
+        case '%' => writeEscapedByte(raw, index, out)
         case ch if ch < 0x80 =>
           out.write(ch.toInt)
-          decodeFrom(raw, index + 1, out)
-        case _ =>
-          val codePoint = raw.codePointAt(index)
-          if codePoint >= Character.MIN_SURROGATE.toInt && codePoint <= Character.MAX_SURROGATE.toInt then None
-          else
-            val width = Character.charCount(codePoint)
-            out.write(raw.substring(index, index + width).getBytes(StandardCharsets.UTF_8))
-            decodeFrom(raw, index + width, out)
+          Some(index + 1)
+        case _ => writeNonAsciiCodePoint(raw, index, out)
+      nextIndex match
+        case Some(next) => decodeFrom(raw, next, out)
+        case None       => None
+
+  private def writeEscapedByte(raw: String, index: Int, out: ByteArrayOutputStream): Option[Int] =
+    escapedByte(raw, index).map { byte =>
+      out.write(byte)
+      index + 3
+    }
+
+  private def writeNonAsciiCodePoint(raw: String, index: Int, out: ByteArrayOutputStream): Option[Int] =
+    val codePoint = raw.codePointAt(index)
+    if isSurrogate(codePoint) then None
+    else
+      val width = Character.charCount(codePoint)
+      out.write(raw.substring(index, index + width).getBytes(StandardCharsets.UTF_8))
+      Some(index + width)
+
+  private def isSurrogate(codePoint: Int): Boolean =
+    codePoint >= Character.MIN_SURROGATE.toInt && codePoint <= Character.MAX_SURROGATE.toInt
 
   /** Integer.parseInt accepts a leading '+', so "%+1" reads as 0x01 (kept for compatibility).
     * Leading '-' is rejected so negative escapes cannot wrap into high bytes via ByteArrayOutputStream.write.

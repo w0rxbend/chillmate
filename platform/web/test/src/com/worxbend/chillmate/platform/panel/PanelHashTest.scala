@@ -30,4 +30,28 @@ object PanelHashTest extends TestSuite:
       val selection = DashSelection(Some(RoomId("hubs/a b/sensors/s&1")), Gauge.Battery, Window.Week)
       assert(PanelHash.read(PanelHash.write(selection)) == selection)
     }
+    test("write and read round-trip valid emoji surrogate pairs and Unicode unchanged") {
+      val selection = DashSelection(Some(RoomId("hubs/🏠/sensors/🌡️-café")), Gauge.Humidity, Window.Day)
+      val written = PanelHash.write(selection)
+      assert(PanelHash.read(written) == selection)
+    }
+    test("write replaces unpaired high and low surrogates without throwing URIError") {
+      val loneHigh = DashSelection(Some(RoomId("hubs/a\uD83Db/sensors/s")), Gauge.Temperature, Window.Hour)
+      val loneLow = DashSelection(Some(RoomId("hubs/a/sensors/s\uDE00")), Gauge.Temperature, Window.Hour)
+      val reversedAndAdjacent =
+        DashSelection(Some(RoomId("hubs/\uDE00\uD83D/sensors/\uD83D\uD83C\uDFE0\uDE00")), Gauge.Battery, Window.Week)
+
+      val highWritten = PanelHash.write(loneHigh)
+      val lowWritten = PanelHash.write(loneLow)
+      val mixedWritten = PanelHash.write(reversedAndAdjacent)
+
+      assert(highWritten.contains("%EF%BF%BD"))
+      assert(lowWritten.contains("%EF%BF%BD"))
+      assert(PanelHash.read(highWritten) == loneHigh.copy(room = Some(RoomId("hubs/a\uFFFDb/sensors/s"))))
+      assert(PanelHash.read(lowWritten) == loneLow.copy(room = Some(RoomId("hubs/a/sensors/s\uFFFD"))))
+      assert(
+        PanelHash.read(mixedWritten) ==
+          reversedAndAdjacent.copy(room = Some(RoomId("hubs/\uFFFD\uFFFD/sensors/\uFFFD\uD83C\uDFE0\uFFFD")))
+      )
+    }
   }

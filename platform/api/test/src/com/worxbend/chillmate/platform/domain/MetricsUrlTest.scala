@@ -113,3 +113,17 @@ class MetricsUrlTest extends UniTest:
     val nullErr = intercept[IllegalArgumentException](MetricsUrl.trusted(null))
     assert(nullErr.getMessage == "Invalid MetricsUrl.")
   }
+
+  test("accepts valid IPv4-mapped IPv6 literals and rejects leading-zero embedded IPv4 octets") {
+    assert(MetricsUrl.accept("http://[::ffff:192.0.2.1]/metrics") == Some("http://[::ffff:192.0.2.1]/metrics"))
+    assert(MetricsUrl.accept("http://[::ffff:192.0.2.1]:8080/metrics") == Some("http://[::ffff:192.0.2.1]:8080/metrics"))
+
+    val rejected = Seq(
+      "http://[::ffff:0177.0.0.1]/metrics",
+      "http://[::ffff:0177.0.0.1]:8080/metrics",
+      "http://[::ffff:127.00.0.1]/metrics",
+      "http://[::ffff:127.0.0.01]/metrics",
+      "http://[0:0:0:0:0:ffff:01.2.3.4]/metrics",
+    )
+    rejected.foreach(url => assert(MetricsUrl.accept(url).isEmpty))
+  }

@@ -127,20 +127,21 @@ private[http] final class ServerLifecycle private (
         finally Thread.currentThread().interrupt()
         throw interrupted
       case failure: Throwable =>
-        if abortOwnedStart(server, ready, failure) then throwClosedFailure(failure)
-        else throw failure
+        abortOwnedStart(server, ready, failure) match
+          case AbortOutcome.ClosedByPeer => throwClosedFailure(failure)
+          case AbortOutcome.RolledBack   => throw failure
 
     promoteRunning(server, ready)
 
-  private def abortOwnedStart(server: HttpServer, ready: CountDownLatch, failure: Throwable): Boolean =
+  private def abortOwnedStart(server: HttpServer, ready: CountDownLatch, failure: Throwable): AbortOutcome =
     classifyStartFailure(server, ready) match
       case FailureOutcome.Rollback(stopped) => rollbackOwnedStart(server, ready, stopped, failure)
       case FailureOutcome.Closed =>
-        ready.countDown()
-        true
+        // close() transitioned Starting -> Closing and already owns server.stop() and ready.countDown().
+        AbortOutcome.ClosedByPeer
       case FailureOutcome.Detached =>
         ready.countDown()
-        false
+        AbortOutcome.RolledBack
 
   private def classifyStartFailure(server: HttpServer, ready: CountDownLatch): FailureOutcome =
     gate.synchronized {
@@ -160,7 +161,7 @@ private[http] final class ServerLifecycle private (
       ready: CountDownLatch,
       stopped: CountDownLatch,
       failure: Throwable,
-  ): Boolean =
+  ): AbortOutcome =
     try
       ServerReadiness.stopSuppressing(server, failure)
       completeRollback(stopped, ready)
@@ -169,24 +170,27 @@ private[http] final class ServerLifecycle private (
         val _ = completeRollback(stopped, ready)
         throw fatal
 
-  private def completeRollback(stopped: CountDownLatch, ready: CountDownLatch): Boolean =
-    val closed = gate.synchronized {
+  private def completeRollback(stopped: CountDownLatch, ready: CountDownLatch): AbortOutcome =
+    val outcome = finishRollbackTransition(stopped)
+    stopped.countDown()
+    ready.countDown()
+    outcome
+
+  private def finishRollbackTransition(stopped: CountDownLatch): AbortOutcome =
+    gate.synchronized {
       state.get match
         case Lifecycle.RollingBack(_, current) if current eq stopped =>
           state.set(Lifecycle.Idle)
-          false
+          AbortOutcome.RolledBack
         case Lifecycle.Closing(current) if current eq stopped =>
           state.set(Lifecycle.Closed)
-          true
+          AbortOutcome.ClosedByPeer
         case Lifecycle.Closed =>
-          true
+          AbortOutcome.ClosedByPeer
         case Lifecycle.Idle | Lifecycle.Starting(_, _) | Lifecycle.RollingBack(_, _) | Lifecycle.Running(_) |
             Lifecycle.Closing(_) =>
-          false
+          AbortOutcome.RolledBack
     }
-    stopped.countDown()
-    ready.countDown()
-    closed
 
   private def promoteRunning(server: HttpServer, ready: CountDownLatch): Unit =
     val outcome = gate.synchronized {
@@ -245,6 +249,10 @@ private[http] object ServerLifecycle:
     case Closed
     case Detached
 
+  private enum AbortOutcome:
+    case ClosedByPeer
+    case RolledBack
+
   private enum PromoteOutcome:
     case Promoted
     case ClosedByPeer
@@ -256,6 +264,3 @@ private[http] object ServerLifecycle:
       unit: TimeUnit,
   ): ServerLifecycle =
     new ServerLifecycle(bindServer, timeout, unit)
-
-  private[http] def awaitReady(server: HttpServer, timeout: Long, unit: TimeUnit): Unit =
-    ServerReadiness.awaitReady(server, timeout, unit)

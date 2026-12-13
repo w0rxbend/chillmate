@@ -1,6 +1,7 @@
 package com.worxbend.chillmate.platform.panel
 
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeoutException
 import scala.concurrent.ExecutionContext
@@ -9,6 +10,7 @@ import scala.scalajs.concurrent.JSExecutionContext
 import scala.scalajs.js
 import utest.*
 import wvlet.uni.control.Retry
+import wvlet.uni.http.HttpContent
 import wvlet.uni.http.HttpException
 import wvlet.uni.http.HttpMaxRetryException
 import wvlet.uni.http.HttpMethod
@@ -33,6 +35,11 @@ object PanelClientTest extends TestSuite:
 
   private val validHubPageJson: String =
     """{"hubs":[{"name":"hubs/hall","metrics_url":"http://127.0.0.1/metrics","create_time":"2026-12-02T15:00:00Z","update_time":"2026-12-02T15:00:00Z"}]}"""
+
+  private def failingBodyResponse(error: => Throwable): Response =
+    val failingStream = new InputStream:
+      override def read(): Int = throw error
+    Response.ok.withContent(HttpContent.stream(failingStream, -1L))
 
   val tests: Tests = Tests {
     test("allWith follows distinct tokens until the last page") {
@@ -564,5 +571,50 @@ object PanelClientTest extends TestSuite:
       yield
         assert(err1 eq firstBoom)
         assert(err2 eq secondBoom)
+    }
+
+    test("getWith maps null OnNext responses to LoadFailure(None)") {
+      PanelClient
+        .getWith[HubPage](_ => Rx.single(null.asInstanceOf[Response]), "/v1/hubs")
+        .map { result =>
+          assert(result == Left(LoadFailure(None)))
+        }
+    }
+
+    test("getWith recovers NonFatal exceptions thrown while reading response content inside OnNext") {
+      val readFailure = failingBodyResponse(new IllegalStateException("body read failed"))
+      val httpReadFailure =
+        failingBodyResponse(HttpException.serverError("upstream truncated", HttpStatus.BadGateway_502))
+
+      for
+        rPlain <- PanelClient.getWith[HubPage](_ => Rx.single(readFailure), "/v1/hubs")
+        rHttp <- PanelClient.getWith[HubPage](_ => Rx.single(httpReadFailure), "/v1/hubs")
+      yield
+        assert(rPlain == Left(LoadFailure(None)))
+        assert(rHttp == Left(LoadFailure(Some(502))))
+    }
+
+    test("getWith preserves HTTP status when send throws HttpException synchronously") {
+      PanelClient
+        .getWith[HubPage](
+          _ => throw HttpException.serverError("upstream unavailable", HttpStatus.ServiceUnavailable_503),
+          "/v1/hubs",
+        )
+        .map { result =>
+          assert(result == Left(LoadFailure(Some(503))))
+        }
+    }
+
+    test("getWith decodes non-WirePage Weaver values and rejects JSON null") {
+      val sampleJson =
+        """{"name":"n1","metric":"mijia_temperature_celsius","value":21.5,"observed_at":"2026-12-02T15:00:00Z","scrape":"c1"}"""
+      val expected = SampleRow("n1", "mijia_temperature_celsius", 21.5, "2026-12-02T15:00:00Z", "c1")
+
+      for
+        valid <- PanelClient.getWith[SampleRow](_ => Rx.single(Response.ok.withJsonContent(sampleJson)), "/v1/sample")
+        nullBody <- PanelClient.getWith[SampleRow](_ => Rx.single(Response.ok.withJsonContent("null")), "/v1/sample")
+      yield
+        assert(valid == Right(expected))
+        assert(nullBody == Left(LoadFailure(None)))
     }
   }

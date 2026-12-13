@@ -344,6 +344,35 @@ class StoreTest extends UniTest:
     assert(service.lastExposition(hub.id).isEmpty)
   }
 
+  test("MemoryReadingStore.updateMetricsUrl fails fast on invalid metricsUrl or null updateTime") {
+    val store = new MemoryReadingStore(new SequenceIds)
+    val hub = ApiFixture.hub("hall")
+    val missing = HubId.trusted("ghost")
+    assert(store.insertHub(hub, None) == Right(hub))
+
+    val invalidUrls = Vector[String](
+      null,
+      "",
+      "https://127.0.0.1/metrics",
+      "http://127.0.0.1/other",
+      "http://user:top-secret@127.0.0.1/metrics",
+    )
+    invalidUrls.foreach { badUrl =>
+      Vector(hub.id, missing).foreach { id =>
+        val err = intercept[IllegalArgumentException](store.updateMetricsUrl(id, badUrl, ApiFixture.When))
+        assert(err.getMessage == "Invalid MetricsUrl.")
+        assert(!err.getMessage.contains("top-secret"))
+      }
+    }
+
+    Vector(hub.id, missing).foreach { id =>
+      val err = intercept[IllegalArgumentException](store.updateMetricsUrl(id, "http://127.0.0.2/metrics", null))
+      assert(err.getMessage.contains("updateTime"))
+    }
+
+    assert(store.findHub(hub.id) == Some(hub))
+  }
+
   private def withHall(fetcher: ScriptedFetcher)(check: Loopback => Unit): Unit =
     Control.withResource(Loopback.open(fetcher)) { loop =>
       assert(ApiFixture.createHub(loop, "hall").statusCode == 201)

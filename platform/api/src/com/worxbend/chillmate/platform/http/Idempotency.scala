@@ -111,11 +111,14 @@ final class Idempotency(store: IdempotencyStore, clock: Clock):
     try block
     catch
       case interrupted: InterruptedException =>
+        val _ = Thread.interrupted()
         try abandonOnFailure(key, interrupted)
         finally Thread.currentThread().interrupt()
         throw interrupted
       case NonFatal(failure) =>
-        abandonOnFailure(key, failure)
+        val wasInterrupted = Thread.interrupted()
+        try abandonOnFailure(key, failure)
+        finally if wasInterrupted then Thread.currentThread().interrupt()
         throw failure
 
   private def abandonOnFailure(key: String, failure: Throwable): Unit =

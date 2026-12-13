@@ -11,14 +11,16 @@ object PanelApp:
   private given ExecutionContext = JSExecutionContext.queue
 
   def main(args: Array[String]): Unit =
+    mount(TvPage(_).start(), DashPage(_, _).start())
+
+  private[panel] def mount(
+      startTv: PageShell => Unit,
+      startDash: (PageShell, SheetSlots) => Unit,
+  ): Unit =
     PageShell.find().foreach { shell =>
-      if dom.document.body.getAttribute("data-view") == "tv" then TvPage(shell).start()
-      else sheetSlots().foreach(DashPage(shell, _).start())
+      if isTvView then startTv(shell)
+      else SheetSlots.find().foreach(startDash(shell, _))
     }
 
-  private def sheetSlots(): Option[SheetSlots] =
-    for
-      dialog <- Option(dom.document.getElementById("sheet")).collect { case found: dom.html.Dialog => found }
-      live <- Option(dom.document.getElementById("sheet-live"))
-      chart <- Option(dom.document.getElementById("sheet-chart"))
-    yield SheetSlots(dialog, live, chart)
+  private def isTvView: Boolean =
+    Option(dom.document.body).flatMap(b => Option(b.getAttribute("data-view"))).contains("tv")

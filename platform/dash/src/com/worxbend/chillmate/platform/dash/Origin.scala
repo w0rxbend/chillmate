@@ -18,6 +18,8 @@ object Origin:
       .map(value => stripTrailingSlashes(value.trim))
       .filter(valid)
 
+  given Ordering[Origin] = Ordering.String
+
   extension (origin: Origin) def value: String = origin
 
   private def stripTrailingSlashes(text: String): String =
@@ -73,9 +75,19 @@ object Origin:
 
   private def isIpv6Authority(authority: String): Boolean =
     val end = authority.indexOf(']')
-    end > 1 &&
-      authority.substring(1, end).forall(ch => isAsciiDigit(ch) || "abcdefABCDEF:.".contains(ch)) &&
-      (end == authority.length - 1 || isPortSuffix(authority.substring(end + 1)))
+    if end <= 1 then false
+    else
+      val literal = authority.substring(1, end)
+      literal.forall(ch => isAsciiDigit(ch) || "abcdefABCDEF:.".contains(ch)) &&
+        hasValidEmbeddedIpv4(literal) &&
+        (end == authority.length - 1 || isPortSuffix(authority.substring(end + 1)))
+
+  private def hasValidEmbeddedIpv4(literal: String): Boolean =
+    val firstDot = literal.indexOf('.')
+    if firstDot < 0 then true
+    else
+      val lastColon = literal.lastIndexOf(':')
+      lastColon >= 0 && firstDot > lastColon && isIpv4(literal.substring(lastColon + 1))
 
   private def isPortSuffix(rest: String): Boolean =
     rest.startsWith(":") && rest.length > 1 && rest.substring(1).forall(isAsciiDigit)

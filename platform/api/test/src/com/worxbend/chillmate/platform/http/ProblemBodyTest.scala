@@ -198,7 +198,7 @@ class ProblemBodyTest extends UniTest:
     val response = ApiFixture
       .platform(new BrokenStore, new SequenceIds, new PrometheusTextParser(), new QuietFetcher())
       .route(Request.get("http://127.0.0.1/v1/hubs"))
-    ApiFixture.expectProblem(
+    ApiFixture.assertProblem(
       response,
       ProblemShape(
         500,
@@ -208,6 +208,73 @@ class ProblemBodyTest extends UniTest:
         "The service failed. Retry if the method is safe to retry.",
       ),
     )
+    val raw = response.contentAsString.getOrElse("")
+    assert(!raw.contains("store failed"))
+    assert(!raw.contains("IllegalStateException"))
+    assert(!raw.contains("BrokenStore"))
+  }
+
+  test("Problem instance correlates with echoed and regenerated X-Request-Id headers") {
+    val srv = server()
+    val notFound = ProblemShape(404, "NOT_FOUND", "not-found", "Not found", "The resource does not exist.")
+
+    val echoedResp = srv.route(Request.get("http://127.0.0.1/v1/hubs/hall").setHeader("X-Request-Id", "req-echo-42"))
+    assert(echoedResp.header("X-Request-Id") == Some("req-echo-42"))
+    val echoedBody = ApiFixture.expectProblem(echoedResp, notFound)
+    assert(ApiFixture.stringField(echoedBody, "instance") == "urn:chillmate:request:req-echo-42")
+
+    val invalidResp = srv.route(Request.get("http://127.0.0.1/v1/hubs/hall").setHeader("X-Request-Id", "bad req id!"))
+    val regenerated = invalidResp.header("X-Request-Id").getOrElse(fail("Missing regenerated X-Request-Id."))
+    assert(regenerated != "bad req id!")
+    val invalidBody = ApiFixture.expectProblem(invalidResp, notFound)
+    assert(ApiFixture.stringField(invalidBody, "instance") == s"urn:chillmate:request:$regenerated")
+    assert(!invalidResp.contentAsString.getOrElse("").contains("bad req id!"))
+  }
+
+  test("Problem JSON bodies never echo raw Idempotency-Key values") {
+    val live = open()
+    val malformedKey = "NOT-A-UUID-SECRET-TOKEN"
+    val malformedResp = live.server.route(create("hall").setHeader("Idempotency-Key", malformedKey))
+    ApiFixture.assertProblem(
+      malformedResp,
+      invalidArgument("Idempotency-Key must be a lowercase UUID."),
+    )
+    assert(!malformedResp.contentAsString.getOrElse("").contains(malformedKey))
+
+    val inFlightKey = "123e4567-e89b-12d3-a456-426614174011"
+    val inFlightReq = create("hall").setHeader("Idempotency-Key", inFlightKey)
+    assert(
+      live.store.claimIdempotency(
+        IdempotencyRequest(inFlightKey, ApiFixture.requestFingerprint(inFlightReq), ApiFixture.clock.instant())
+      ) == IdempotencyClaim.Proceed
+    )
+    val abortedResp = live.server.route(inFlightReq)
+    ApiFixture.assertProblem(
+      abortedResp,
+      ProblemShape(
+        409,
+        "ABORTED",
+        "aborted",
+        "Request aborted",
+        "A request with this Idempotency-Key is still running.",
+      ),
+    )
+    assert(!abortedResp.contentAsString.getOrElse("").contains(inFlightKey))
+
+    val reusedKey = "123e4567-e89b-12d3-a456-426614174022"
+    assert(live.server.route(create("attic").setHeader("Idempotency-Key", reusedKey)).statusCode == 201)
+    val reusedResp = live.server.route(create("cellar").setHeader("Idempotency-Key", reusedKey))
+    ApiFixture.assertProblem(
+      reusedResp,
+      ProblemShape(
+        422,
+        "IDEMPOTENCY_KEY_REUSED",
+        "idempotency-key-reused",
+        "Idempotency key reused",
+        "Idempotency-Key was reused with a different request.",
+      ),
+    )
+    assert(!reusedResp.contentAsString.getOrElse("").contains(reusedKey))
   }
 
   test("FieldError enforces non-empty detail/code and exactly one non-empty pointer or parameter") {

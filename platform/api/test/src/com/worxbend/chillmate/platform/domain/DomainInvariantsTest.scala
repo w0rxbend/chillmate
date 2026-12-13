@@ -49,8 +49,38 @@ class DomainInvariantsTest extends UniTest:
     assert(r1 != rDiff)
     assert(r1 != IdempotencyClaim.InFlight)
 
-    val _ = intercept[IllegalArgumentException](IdempotencyWrite("key-1", 201, Some("application/json"), null))
-    val _ = intercept[IllegalArgumentException](IdempotencyClaim.Replay(201, Some("application/json"), null))
+    val jsonContentType = Some("application/json")
+    val nullContentType: Option[String] = Some(null)
+    val okBytes = utf8("ok")
+    val _ = intercept[IllegalArgumentException](IdempotencyWrite("key-1", 201, jsonContentType, null))
+    val _ = intercept[IllegalArgumentException](IdempotencyWrite(null, 201, jsonContentType, okBytes))
+    val _ = intercept[IllegalArgumentException](IdempotencyWrite("key-1", 201, null, okBytes))
+    val _ = intercept[IllegalArgumentException](IdempotencyWrite("key-1", 201, nullContentType, okBytes))
+
+    val _ = intercept[IllegalArgumentException](IdempotencyClaim.Replay(201, jsonContentType, null))
+    val _ = intercept[IllegalArgumentException](IdempotencyClaim.Replay(201, null, okBytes))
+    val _ = intercept[IllegalArgumentException](IdempotencyClaim.Replay(201, nullContentType, okBytes))
+  }
+
+  test("idempotency types enforce RFC 9110 HTTP status code bounds 100..599") {
+    val fp = RequestFingerprint("POST", "/v1/hubs", "hub_id=hall", utf8("abc"))
+    val body = utf8("body")
+
+    Vector(100, 599).foreach { validStatus =>
+      assert(IdempotencyWrite("key-1", validStatus, None, body).status == validStatus)
+      assert(IdempotencyClaim.Replay(validStatus, None, body).status == validStatus)
+      assert(StoredKey.State.Completed(validStatus, None, body).status == validStatus)
+      assert(StoredKey(fp, Some(validStatus), None, Some(body)).status.contains(validStatus))
+      assert(StoredKey.fromRow(fp, Some(validStatus), None, Some(body)).flatMap(_.status).contains(validStatus))
+    }
+
+    Vector(-1, 0, 99, 600).foreach { invalidStatus =>
+      val _ = intercept[IllegalArgumentException](IdempotencyWrite("key-1", invalidStatus, None, body))
+      val _ = intercept[IllegalArgumentException](IdempotencyClaim.Replay(invalidStatus, None, body))
+      val _ = intercept[IllegalArgumentException](StoredKey.State.Completed(invalidStatus, None, body))
+      val _ = intercept[IllegalArgumentException](StoredKey(fp, Some(invalidStatus), None, Some(body)))
+      assert(StoredKey.fromRow(fp, Some(invalidStatus), None, Some(body)).isEmpty)
+    }
   }
 
   test("StoredKey enforces completion invariants, supports value equality, and validates via fromRow") {
@@ -138,6 +168,14 @@ class DomainInvariantsTest extends UniTest:
     assert(SampleWindow(None, Some(earlier), Some(earlier)).start.contains(earlier))
     assert(SampleWindow(None, Some(earlier), Some(later)).end.contains(later))
     val _ = intercept[IllegalArgumentException](SampleWindow(None, Some(later), Some(earlier)))
+    val _ = intercept[IllegalArgumentException](SampleWindow(null, None, None))
+    val _ = intercept[IllegalArgumentException](SampleWindow(Some(null), None, None))
+    val _ = intercept[IllegalArgumentException](SampleWindow(None, null, None))
+    val _ = intercept[IllegalArgumentException](SampleWindow(None, Some(null), None))
+    val _ = intercept[IllegalArgumentException](SampleWindow(None, Some(null), Some(later)))
+    val _ = intercept[IllegalArgumentException](SampleWindow(None, None, null))
+    val _ = intercept[IllegalArgumentException](SampleWindow(None, None, Some(null)))
+    val _ = intercept[IllegalArgumentException](SampleWindow(None, Some(earlier), Some(null)))
 
     val hub = HubId.trusted("hall")
     val sensor = SensorId.fromHub(hub)
@@ -147,12 +185,15 @@ class DomainInvariantsTest extends UniTest:
     val _ = intercept[IllegalArgumentException](SampleQuery(hub, sensor, window, None, -5))
   }
 
-  test("ScrapeTimes enforces finished not before started") {
+  test("ScrapeTimes enforces finished not before started and rejects null timestamps") {
     val earlier = Now
     val later = Now.plusSeconds(5)
     assert(ScrapeTimes(earlier, earlier, earlier).finished == earlier)
     assert(ScrapeTimes(earlier, later, later).finished == later)
     val _ = intercept[IllegalArgumentException](ScrapeTimes(later, earlier, earlier))
+    val _ = intercept[IllegalArgumentException](ScrapeTimes(null, later, later))
+    val _ = intercept[IllegalArgumentException](ScrapeTimes(earlier, null, later))
+    val _ = intercept[IllegalArgumentException](ScrapeTimes(earlier, later, null))
   }
 
   test("IdPattern and id factories safely reject null inputs without throwing NullPointerException") {
@@ -189,9 +230,11 @@ class DomainInvariantsTest extends UniTest:
       val _ = intercept[IllegalArgumentException](StoredKey(fingerprint, status, contentType, payload))
     }
 
+    val bodyBytes = utf8("body")
+    val nullContentType: Option[String] = Some(null)
     val _ = intercept[IllegalArgumentException](StoredKey.inFlight(null))
-    val _ = intercept[IllegalArgumentException](StoredKey.State.Completed(201, null, utf8("body")))
-    val _ = intercept[IllegalArgumentException](StoredKey.State.Completed(201, Some(null), utf8("body")))
+    val _ = intercept[IllegalArgumentException](StoredKey.State.Completed(201, null, bodyBytes))
+    val _ = intercept[IllegalArgumentException](StoredKey.State.Completed(201, nullContentType, bodyBytes))
   }
 
   test("GaugeSample and SampleRecord enforce finite Double values") {
@@ -202,6 +245,9 @@ class DomainInvariantsTest extends UniTest:
 
     assert(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", -0.0).value == 0.0)
     assert(SampleRecord(hub, sensor, sampleId, "mijia_temperature_celsius", 21.5, Now, scrapeId).value == 21.5)
+    val _ = intercept[IllegalArgumentException](
+      SampleRecord(hub, sensor, sampleId, "mijia_temperature_celsius", 21.5, null, scrapeId)
+    )
 
     Vector(Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity).foreach { nonFinite =>
       val _ = intercept[IllegalArgumentException](
@@ -220,18 +266,13 @@ class DomainInvariantsTest extends UniTest:
     val earlier = Now
     val later = Now.plusSeconds(5)
 
-    assert(ScrapeRecord(hub, scrapeId, earlier, earlier, url, ScrapeOutcome.Succeeded(1, 1)).finishedAt == earlier)
-    assert(ScrapeRecord(hub, scrapeId, earlier, later, url, ScrapeOutcome.Succeeded(1, 1)).finishedAt == later)
+    val succeeded = ScrapeOutcome.Succeeded(1, 1)
+    assert(ScrapeRecord(hub, scrapeId, earlier, earlier, url, succeeded).finishedAt == earlier)
+    assert(ScrapeRecord(hub, scrapeId, earlier, later, url, succeeded).finishedAt == later)
 
-    val _ = intercept[IllegalArgumentException](
-      ScrapeRecord(hub, scrapeId, later, earlier, url, ScrapeOutcome.Succeeded(1, 1))
-    )
-    val _ = intercept[IllegalArgumentException](
-      ScrapeRecord(hub, scrapeId, null, later, url, ScrapeOutcome.Succeeded(1, 1))
-    )
-    val _ = intercept[IllegalArgumentException](
-      ScrapeRecord(hub, scrapeId, earlier, null, url, ScrapeOutcome.Succeeded(1, 1))
-    )
+    val _ = intercept[IllegalArgumentException](ScrapeRecord(hub, scrapeId, later, earlier, url, succeeded))
+    val _ = intercept[IllegalArgumentException](ScrapeRecord(hub, scrapeId, null, later, url, succeeded))
+    val _ = intercept[IllegalArgumentException](ScrapeRecord(hub, scrapeId, earlier, null, url, succeeded))
   }
 
   test("HubRecord, ScrapeCommit, and ScrapeRecord validate MetricsUrl without leaking raw URL in error messages") {
@@ -260,4 +301,9 @@ class DomainInvariantsTest extends UniTest:
       assert(scrapeErr.getMessage.contains("Invalid MetricsUrl."))
       assert(!scrapeErr.getMessage.contains("topsecret"))
     }
+
+    val earlier = Now.minusSeconds(10)
+    assert(HubRecord(hub, "http://127.0.0.1/metrics", Now, earlier).updateTime == earlier)
+    val _ = intercept[IllegalArgumentException](HubRecord(hub, "http://127.0.0.1/metrics", null, Now))
+    val _ = intercept[IllegalArgumentException](HubRecord(hub, "http://127.0.0.1/metrics", Now, null))
   }

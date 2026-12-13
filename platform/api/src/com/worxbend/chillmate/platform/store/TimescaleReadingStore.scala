@@ -10,6 +10,7 @@ import com.worxbend.chillmate.platform.domain.IdSource
 import com.worxbend.chillmate.platform.domain.IdempotencyClaim
 import com.worxbend.chillmate.platform.domain.IdempotencyRequest
 import com.worxbend.chillmate.platform.domain.IdempotencyWrite
+import com.worxbend.chillmate.platform.domain.MetricsUrl
 import com.worxbend.chillmate.platform.domain.PageCursor
 import com.worxbend.chillmate.platform.domain.ResourceId
 import com.worxbend.chillmate.platform.domain.SampleQuery
@@ -45,8 +46,10 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
     session.queryAll(SqlText.listHubs, StoreCodecs.bindListHubs(after, limit), StoreCodecs.readHub)
 
   def updateMetricsUrl(id: HubId, metricsUrl: String, updateTime: Instant): Option[HubRecord] =
+    val validated = MetricsUrl.trusted(metricsUrl)
+    require(updateTime != null, "Hub updateTime must not be null.")
     session.transaction { tx =>
-      val bind = StoreCodecs.bindUpdateMetricsUrl(id, metricsUrl, updateTime)
+      val bind = StoreCodecs.bindUpdateMetricsUrl(id, validated.value, updateTime)
       val changed = session.update(tx, SqlText.updateMetricsUrl)(bind)
       if changed == 0 then None else findHubOn(tx, id)
     }

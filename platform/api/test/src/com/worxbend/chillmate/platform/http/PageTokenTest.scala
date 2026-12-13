@@ -2,6 +2,7 @@ package com.worxbend.chillmate.platform.http
 
 import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.Loopback
+import com.worxbend.chillmate.platform.MutableClock
 import com.worxbend.chillmate.platform.ProblemShape
 import com.worxbend.chillmate.platform.QuietFetcher
 import com.worxbend.chillmate.platform.Reply
@@ -361,7 +362,123 @@ class PageTokenTest extends UniTest:
     assert(lookupCalls.get() == 1)
   }
 
-  private def sampleName(value: JSON.JSONValue): String =
+  test("GET /v1/hubs paginates across multiple pages in ascending hub_id order and omits next_page_token on final page") {
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
+    Vector("hall", "attic", "cellar").foreach { id =>
+      assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", id)).statusCode == 201)
+    }
+
+    val page1Resp = server.route(Request.get("http://127.0.0.1/v1/hubs?page_size=2"))
+    assert(page1Resp.statusCode == 200)
+    val page1 = ApiFixture.json(page1Resp)
+    val page1Names = ApiFixture.arrayField(page1, "hubs").map(rowName)
+    assert(page1Names == Seq("hubs/attic", "hubs/cellar"))
+    val token = ApiFixture.stringField(page1, "next_page_token")
+    assert(token.nonEmpty)
+
+    val page2Resp = server.route(Request.get(s"http://127.0.0.1/v1/hubs?page_size=2&page_token=$token"))
+    assert(page2Resp.statusCode == 200)
+    val page2 = ApiFixture.json(page2Resp)
+    assert(ApiFixture.arrayField(page2, "hubs").map(rowName) == Seq("hubs/hall"))
+    assert(page2.get("next_page_token").isEmpty)
+  }
+
+  test("GET /v1/hubs/{hub}/sensors paginates across pages and hydrates latest_samples on page 2") {
+    val ids = new SequenceIds
+    val threeSensors =
+      """mijia_temperature_celsius{name="attic",mac="A4:C1:38:00:00:01"} 18.5
+        |mijia_temperature_celsius{name="cellar",mac="A4:C1:38:00:00:02"} 14.0
+        |mijia_temperature_celsius{name="living-room",mac="A4:C1:38:00:00:03"} 22.5
+        |mijia_humidity_percent{name="living-room",mac="A4:C1:38:00:00:03"} 49.0
+        |""".stripMargin
+    val fetcher = new ScriptedFetcher(Reply.text(threeSensors))
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), fetcher)
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+    assert(server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape")).statusCode == 201)
+
+    val page1Resp = server.route(Request.get("http://127.0.0.1/v1/hubs/hall/sensors?page_size=2"))
+    assert(page1Resp.statusCode == 200)
+    val page1 = ApiFixture.json(page1Resp)
+    val page1Rows = ApiFixture.arrayField(page1, "sensors").map(asJsonObject)
+    assert(page1Rows.map(row => ApiFixture.stringField(row, "name")) == Seq("hubs/hall/sensors/attic", "hubs/hall/sensors/cellar"))
+    assert(page1Rows.forall(row => ApiFixture.arrayField(row, "latest_samples").length == 1))
+    val token = ApiFixture.stringField(page1, "next_page_token")
+    assert(token.nonEmpty)
+
+    val page2Resp = server.route(Request.get(s"http://127.0.0.1/v1/hubs/hall/sensors?page_size=2&page_token=$token"))
+    assert(page2Resp.statusCode == 200)
+    val page2 = ApiFixture.json(page2Resp)
+    assert(page2.get("next_page_token").isEmpty)
+    val page2Rows = ApiFixture.arrayField(page2, "sensors").map(asJsonObject)
+    assert(page2Rows.length == 1)
+    val livingRoom = page2Rows.head
+    assert(ApiFixture.stringField(livingRoom, "name") == "hubs/hall/sensors/living-room")
+    assert(ApiFixture.stringField(livingRoom, "display_name") == "living-room")
+    assert(ApiFixture.stringField(livingRoom, "mac") == "A4:C1:38:00:00:03")
+    val latest = ApiFixture.arrayField(livingRoom, "latest_samples").map(asJsonObject)
+    assert(latest.map(s => ApiFixture.stringField(s, "metric")) == Seq("mijia_temperature_celsius", "mijia_humidity_percent"))
+  }
+
+  test("GET /v1/hubs/{hub}/scrapes paginates in descending order with same-started_at tie-breaking across pages") {
+    val clock = new MutableClock(ApiFixture.When)
+    val ids = new SequenceIds
+    val line = ApiFixture.TemperatureLine
+    val fetcher = new ScriptedFetcher(
+      Reply.text(line),
+      Reply.text(line),
+      Reply.text(line),
+      Reply.text(line),
+      Reply.text(line),
+    )
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), fetcher, clock)
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+
+    val t0 = ApiFixture.When
+    val t1 = ApiFixture.When.plusSeconds(60)
+    val t2 = ApiFixture.When.plusSeconds(120)
+    val scrapeTimes = Vector(t0, t1, t1, t1, t2)
+    val createdNames = scrapeTimes.map { instant =>
+      clock.set(instant)
+      val resp = server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape"))
+      assert(resp.statusCode == 201)
+      ApiFixture.stringField(ApiFixture.json(resp), "name")
+    }
+    val expectedDescending = createdNames.reverse
+
+    val page1 = ApiFixture.json(server.route(Request.get("http://127.0.0.1/v1/hubs/hall/scrapes?page_size=2")))
+    val page1Rows = ApiFixture.arrayField(page1, "scrapes").map(asJsonObject)
+    val tok1 = ApiFixture.stringField(page1, "next_page_token")
+    assert(tok1.nonEmpty)
+
+    val page2 =
+      ApiFixture.json(server.route(Request.get(s"http://127.0.0.1/v1/hubs/hall/scrapes?page_size=2&page_token=$tok1")))
+    val page2Rows = ApiFixture.arrayField(page2, "scrapes").map(asJsonObject)
+    val tok2 = ApiFixture.stringField(page2, "next_page_token")
+    assert(tok2.nonEmpty)
+
+    val page3 =
+      ApiFixture.json(server.route(Request.get(s"http://127.0.0.1/v1/hubs/hall/scrapes?page_size=2&page_token=$tok2")))
+    val page3Rows = ApiFixture.arrayField(page3, "scrapes").map(asJsonObject)
+    assert(page3.get("next_page_token").isEmpty)
+
+    val allRows = (page1Rows ++ page2Rows ++ page3Rows).toVector
+    assert(allRows.map(row => ApiFixture.stringField(row, "name")) == expectedDescending)
+    assert(page1Rows.length == 2 && page2Rows.length == 2 && page3Rows.length == 1)
+    assert(ApiFixture.stringField(page1Rows(1), "started_at") == "2026-12-02T15:01:00Z")
+    assert(ApiFixture.stringField(page2Rows(0), "started_at") == "2026-12-02T15:01:00Z")
+    assert(ApiFixture.stringField(page2Rows(1), "started_at") == "2026-12-02T15:01:00Z")
+    assert(ApiFixture.stringField(page1Rows(1), "name") > ApiFixture.stringField(page2Rows(0), "name"))
+    assert(ApiFixture.stringField(page2Rows(0), "name") > ApiFixture.stringField(page2Rows(1), "name"))
+  }
+
+  private def asJsonObject(value: JSON.JSONValue): JSON.JSONObject =
     value match
-      case obj: JSON.JSONObject => ApiFixture.stringField(obj, "name")
-      case _                    => throw IllegalStateException("A sample row is not an object.")
+      case obj: JSON.JSONObject => obj
+      case _                    => throw IllegalStateException("A list row is not a JSON object.")
+
+  private def rowName(value: JSON.JSONValue): String =
+    ApiFixture.stringField(asJsonObject(value), "name")
+
+  private def sampleName(value: JSON.JSONValue): String =
+    rowName(value)

@@ -780,3 +780,90 @@ class HttpValidationTest extends UniTest:
     assert(unknownOver.bytesRead.get() == JsonBodyReader.MaxRequestBodyBytes + 1)
     assert(unknownOver.closed.get())
   }
+
+  test("empty-body :scrape allows omitted or JSON Content-Type and rejects non-JSON or duplicate Content-Type") {
+    val scrapeUrl = "http://127.0.0.1/v1/hubs/hall:scrape"
+    val omittedCt = Request.post(scrapeUrl)
+    val jsonCt = Request.post(scrapeUrl).setHeader("Content-Type", "application/json")
+    val jsonUtf8Ct = Request.post(scrapeUrl).setHeader("Content-Type", "application/json; charset=utf-8")
+    val formCt = Request.post(scrapeUrl).setHeader("Content-Type", "application/x-www-form-urlencoded")
+    val textCt = Request.post(scrapeUrl).setHeader("Content-Type", "text/plain")
+    val dupJsonCt = Request
+      .post(scrapeUrl)
+      .setHeader("Content-Type", "application/json")
+      .addHeader("Content-Type", "application/json")
+    val dupMixedCt = Request
+      .post(scrapeUrl)
+      .setHeader("Content-Type", "application/json")
+      .addHeader("Content-Type", "text/plain")
+
+    val unsupportedMedia = ProblemShape(
+      415,
+      "UNSUPPORTED_MEDIA_TYPE",
+      "unsupported-media-type",
+      "Unsupported media type",
+      "Content-Type must be application/json.",
+    )
+
+    Vector(omittedCt, jsonCt, jsonUtf8Ct).foreach { req =>
+      assert(JsonBodyReader.jsonObjectOrEmpty(req, RequestId) == Right(Seq.empty))
+      assert(RequestArguments.emptyScrapeBody(req, RequestId) == Right(()))
+    }
+
+    Vector(formCt, textCt, dupJsonCt, dupMixedCt).foreach { req =>
+      ApiFixture.assertProblem(
+        JsonBodyReader.jsonObjectOrEmpty(req, RequestId).left.toOption.getOrElse(fail("Expected 415 on empty body.")),
+        unsupportedMedia,
+        requireNoStore = false,
+      )
+      ApiFixture.assertProblem(
+        RequestArguments.emptyScrapeBody(req, RequestId).left.toOption.getOrElse(fail("Expected 415 on scrape body.")),
+        unsupportedMedia,
+        requireNoStore = false,
+      )
+    }
+
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(
+      new MemoryReadingStore(ids),
+      ids,
+      new PrometheusTextParser(),
+      new ScriptedFetcher(
+        Reply.text(ApiFixture.TemperatureLine),
+        Reply.text(ApiFixture.TemperatureLine),
+        Reply.text(ApiFixture.TemperatureLine),
+      ),
+    )
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+    assert(server.route(omittedCt).statusCode == 201)
+    assert(server.route(jsonCt).statusCode == 201)
+    assert(server.route(jsonUtf8Ct).statusCode == 201)
+    ApiFixture.assertProblem(server.route(formCt), unsupportedMedia)
+    ApiFixture.assertProblem(server.route(textCt), unsupportedMedia)
+    ApiFixture.assertProblem(server.route(dupJsonCt), unsupportedMedia)
+    ApiFixture.assertProblem(server.route(dupMixedCt), unsupportedMedia)
+  }
+
+  test("JsonBodyReader handles deeply nested JSON payloads within 4096-byte cap without overflowing stack") {
+    val depth = 2000
+    val nestedValid = """{"a":""" + ("[" * depth) + ("]" * depth) + "}"
+    assert(nestedValid.getBytes(StandardCharsets.UTF_8).length <= JsonBodyReader.MaxRequestBodyBytes)
+    val validReq = Request.post("http://127.0.0.1/v1/hubs?hub_id=hall").withJsonContent(nestedValid)
+    assert(JsonBodyReader.jsonObject(validReq, RequestId).isRight)
+
+    val dupDepth = 1990
+    val nestedDup = """{"a":""" + ("[" * dupDepth) + """{"x":1,"x":2}""" + ("]" * dupDepth) + "}"
+    assert(nestedDup.getBytes(StandardCharsets.UTF_8).length <= JsonBodyReader.MaxRequestBodyBytes)
+    val dupReq = Request.post("http://127.0.0.1/v1/hubs?hub_id=hall").withJsonContent(nestedDup)
+    ApiFixture.assertProblem(
+      JsonBodyReader.jsonObject(dupReq, RequestId).left.toOption.getOrElse(fail("Expected deeply nested duplicate key rejection.")),
+      ProblemShape(
+        400,
+        "INVALID_ARGUMENT",
+        "invalid-argument",
+        "Invalid argument",
+        "The request body must not contain duplicate keys.",
+      ),
+      requireNoStore = false,
+    )
+  }

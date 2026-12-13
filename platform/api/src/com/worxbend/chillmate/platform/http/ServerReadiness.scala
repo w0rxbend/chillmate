@@ -26,17 +26,6 @@ private[http] object ServerReadiness:
       .withRxHandler(request => Rx.single(handler(request)))
       .start()
 
-  def awaitReady(server: HttpServer, timeout: Long, unit: TimeUnit): Unit =
-    try subscribeAndAwait(server, timeout, unit)
-    catch
-      case interrupted: InterruptedException =>
-        try stopSuppressing(server, interrupted)
-        finally Thread.currentThread().interrupt()
-        throw interrupted
-      case other: Throwable =>
-        stopSuppressing(server, other)
-        throw other
-
   def subscribeAndAwait(server: HttpServer, timeout: Long, unit: TimeUnit): Unit =
     val latch = new CountDownLatch(1)
     val bindFailure = new AtomicReference[Option[Throwable]](None)
@@ -57,7 +46,7 @@ private[http] object ServerReadiness:
 
   def stopSuppressing(server: HttpServer, primary: Throwable): Unit =
     try server.stop()
-    catch case NonFatal(secondary) => primary.addSuppressed(secondary)
+    catch case NonFatal(secondary) => if secondary ne primary then primary.addSuppressed(secondary)
 
   private def awaitBoundLatch(
       latch: CountDownLatch,
@@ -72,4 +61,4 @@ private[http] object ServerReadiness:
 
   private def cancelSuppressing(subscription: Cancelable, primary: Throwable): Unit =
     try subscription.cancel
-    catch case NonFatal(secondary) => primary.addSuppressed(secondary)
+    catch case NonFatal(secondary) => if secondary ne primary then primary.addSuppressed(secondary)

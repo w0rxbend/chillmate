@@ -32,6 +32,12 @@ private[scrape] object ScrapeHttpError:
       case Some(interrupted) => Cause.Interrupted(interrupted)
       case None              => unwrap(error)
 
+  private[scrape] def findInterrupted(root: Throwable): Option[InterruptedException] =
+    findInCauseChain(root) {
+      case _: InterruptedException => true
+      case _                       => false
+    }.collect { case interrupted: InterruptedException => interrupted }
+
   def causeChainExists(root: Throwable)(predicate: Throwable => Boolean): Boolean =
     findInCauseChain(root)(predicate).isDefined
 
@@ -82,16 +88,24 @@ private[scrape] object ScrapeHttpError:
   private def step(current: Throwable, seen: IdentityHashMap[Throwable, java.lang.Boolean]): Step =
     current match
       case transport @ (_: IOException | _: TimeoutException) => Step.Done(Cause.Transport(transport))
-      case expired: Retry.MaxRetryException                   => Step.Unwrap(expired.getCause)
+      case expired: Retry.MaxRetryException                   => stepRetryExpired(expired, seen)
       case http: HttpMaxRetryException                        => stepMaxRetry(http, seen)
-      case http: HttpException                                => stepHttpException(http)
+      case http: HttpException                                => stepHttpException(http, seen)
       case other                                              => Step.Done(Cause.Other(Some(other)))
+
+  private def stepRetryExpired(
+      expired: Retry.MaxRetryException,
+      seen: IdentityHashMap[Throwable, java.lang.Boolean],
+  ): Step =
+    findNextUnwrappable(expired.getCause, seen) match
+      case Some(nested) => Step.Unwrap(nested)
+      case None         => Step.Done(Cause.Other(Option(expired.getCause)))
 
   private def stepMaxRetry(
       http: HttpMaxRetryException,
       seen: IdentityHashMap[Throwable, java.lang.Boolean],
   ): Step =
-    findInCauseChain(http.getCause)(cause => !seen.containsKey(cause) && isUnwrappable(cause)) match
+    findNextUnwrappable(http.getCause, seen) match
       case Some(nested) => Step.Unwrap(nested)
       case None =>
         val cause = validStatus(Option(http.response).map(_.statusCode)) match
@@ -99,19 +113,22 @@ private[scrape] object ScrapeHttpError:
           case None       => Cause.Other(Option(http.getCause))
         Step.Done(cause)
 
-  private def stepHttpException(http: HttpException): Step =
+  private def stepHttpException(
+      http: HttpException,
+      seen: IdentityHashMap[Throwable, java.lang.Boolean],
+  ): Step =
     validStatus(http.statusCode) match
       case Some(code) => Step.Done(Cause.Status(code, http))
       case None =>
-        findInCauseChain(http.getCause)(isUnwrappable) match
+        findNextUnwrappable(http.getCause, seen) match
           case Some(nested) => Step.Unwrap(nested)
           case None         => Step.Done(Cause.Other(Some(http)))
 
-  private def findInterrupted(root: Throwable): Option[InterruptedException] =
-    findInCauseChain(root) {
-      case _: InterruptedException => true
-      case _                       => false
-    }.collect { case interrupted: InterruptedException => interrupted }
+  private def findNextUnwrappable(
+      cause: Throwable,
+      seen: IdentityHashMap[Throwable, java.lang.Boolean],
+  ): Option[Throwable] =
+    findInCauseChain(cause)(candidate => !seen.containsKey(candidate) && isUnwrappable(candidate))
 
   private def isUnwrappable(cause: Throwable): Boolean =
     cause match

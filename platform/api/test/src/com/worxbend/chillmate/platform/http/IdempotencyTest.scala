@@ -175,7 +175,7 @@ class IdempotencyTest extends UniTest:
     val shape =
       ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "Unknown query parameter unexpected.")
     ApiFixture.assertProblem(first, shape)
-    ApiFixture.assertProblem(replayed, shape)
+    ApiFixture.assertProblem(replayed, shape, matchRequestId = false)
     assert(Problems.isProblem(replayed))
     assert(sameBytes(first, replayed))
   }
@@ -193,7 +193,7 @@ class IdempotencyTest extends UniTest:
     val replayed400 = server.route(badCreate)
     val shape400 = ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "metrics_url is required.")
     ApiFixture.assertProblem(first400, shape400)
-    ApiFixture.assertProblem(replayed400, shape400)
+    ApiFixture.assertProblem(replayed400, shape400, matchRequestId = false)
     assert(sameBytes(first400, replayed400))
 
     assert(server.route(createHub("hall", None)).statusCode == 201)
@@ -211,7 +211,7 @@ class IdempotencyTest extends UniTest:
     // Even after deleting hall, replaying SecondKey must still return the original 409 rather than creating the hub.
     assert(server.route(Request.delete("http://127.0.0.1/v1/hubs/hall")).statusCode == 204)
     val replayed409 = server.route(conflictCreate)
-    ApiFixture.assertProblem(replayed409, shape409)
+    ApiFixture.assertProblem(replayed409, shape409, matchRequestId = false)
     assert(sameBytes(first409, replayed409))
     assert(store.findHub(HubId.trusted("hall")).isEmpty)
   }
@@ -581,6 +581,48 @@ class IdempotencyTest extends UniTest:
     assert(caughtNonFatal.getSuppressed.toVector == Vector(nonFatalAbandonErr))
   }
 
+  test("guardWithAbandon clears interrupt during abandonIdempotency and restores it on InterruptedException and NonFatal failures") {
+    val request = createHub("hall", Some(FirstKey))
+
+    def observeAbandon(primary: Throwable, requestId: String): Unit =
+      val backing = new MemoryReadingStore(new SequenceIds)
+      val abandonCalls = new AtomicInteger(0)
+      val abandonInterrupted = new AtomicBoolean(true)
+      val observingStore = new IdempotencyStore:
+        def claimIdempotency(req: IdempotencyRequest): IdempotencyClaim = backing.claimIdempotency(req)
+        def abandonIdempotency(key: String): Unit =
+          val _ = abandonCalls.incrementAndGet()
+          abandonInterrupted.set(Thread.currentThread().isInterrupted)
+          backing.abandonIdempotency(key)
+        def completeIdempotency(write: IdempotencyWrite): Unit = backing.completeIdempotency(write)
+      val idempotency = new Idempotency(observingStore, ApiFixture.clock)
+      val caught = new AtomicReference[Throwable]()
+      val interruptedAfter = new AtomicBoolean(false)
+      val worker = new Thread(() => {
+        try
+          val _ = idempotency.withKey(request, requestId) { _ =>
+            Thread.currentThread().interrupt()
+            throw primary
+          }
+        catch
+          case err: Throwable =>
+            interruptedAfter.set(Thread.currentThread().isInterrupted)
+            caught.set(err)
+      })
+      worker.start()
+      worker.join(TimeUnit.SECONDS.toMillis(WaitSeconds))
+      assert(!worker.isAlive)
+      assert(caught.get() eq primary)
+      assert(abandonCalls.get() == 1)
+      assert(!abandonInterrupted.get())
+      assert(interruptedAfter.get())
+      val retried = idempotency.withKey(request, s"$requestId-retry")(_ => Response.created)
+      assert(retried.statusCode == 201)
+
+    observeAbandon(new InterruptedException("pre-interrupted failure"), "req-int-pre")
+    observeAbandon(new IllegalStateException("nonfatal while interrupted"), "req-nonfatal-pre")
+  }
+
   test("scrapeHub applies idempotency before hub lookup for replay after deletion, reuse, malformed key, and 404 caching") {
     val calls = new AtomicInteger(0)
     val fetcher = new MetricsFetcher:
@@ -643,7 +685,7 @@ class IdempotencyTest extends UniTest:
 
     assert(server.route(createHub("ghost", None)).statusCode == 201)
     val replayedMissing = server.route(missingScrape)
-    ApiFixture.assertProblem(replayedMissing, notFound)
+    ApiFixture.assertProblem(replayedMissing, notFound, matchRequestId = false)
     assert(sameBytes(firstMissing, replayedMissing))
     assert(calls.get() == 1)
   }
@@ -680,7 +722,7 @@ class IdempotencyTest extends UniTest:
 
     assert(server.route(createHub("hall", None)).statusCode == 201)
     val replayed = server.route(scrapeHall(FirstKey))
-    ApiFixture.assertProblem(replayed, notFound)
+    ApiFixture.assertProblem(replayed, notFound, matchRequestId = false)
     assert(sameBytes(first, replayed))
     assert(fetches.get() == 1)
 
@@ -856,10 +898,9 @@ class IdempotencyTest extends UniTest:
     val releaseStore = new FailingAbandonStore(new MemoryReadingStore(new SequenceIds), releaseFailure)
     val releaseIdempotency = new Idempotency(releaseStore, ApiFixture.clock)
     val releaseReq = createHub("rel-fail", Some(FirstKey))
+    val shedOutcome = KeyOutcome.Release(Problems.shed("req-rel-fail"))
     val caughtRelease = intercept[IllegalStateException] {
-      val _ = releaseIdempotency.withKeyOutcome(releaseReq, "req-rel-fail") { (_, _) =>
-        KeyOutcome.Release(Problems.shed("req-rel-fail"))
-      }
+      val _ = releaseIdempotency.withKeyOutcome(releaseReq, "req-rel-fail")((_, _) => shedOutcome)
     }
     assert(caughtRelease eq releaseFailure)
     assert(caughtRelease.getSuppressed.isEmpty)
@@ -889,10 +930,9 @@ class IdempotencyTest extends UniTest:
       def completeIdempotency(write: IdempotencyWrite): Unit = throw cacheFailure
     val cacheIdempotency = new Idempotency(failingCacheStore, ApiFixture.clock)
     val cacheReq = createHub("cache-fail", Some(FirstKey))
+    val notFoundOutcome = KeyOutcome.Cache(Problems.notFound("req-cache-fail"))
     val caughtCache = intercept[IllegalStateException] {
-      val _ = cacheIdempotency.withKeyOutcome(cacheReq, "req-cache-fail") { (_, _) =>
-        KeyOutcome.Cache(Problems.notFound("req-cache-fail"))
-      }
+      val _ = cacheIdempotency.withKeyOutcome(cacheReq, "req-cache-fail")((_, _) => notFoundOutcome)
     }
     assert(caughtCache eq cacheFailure)
     assert(cacheAbandons.get() == 1)

@@ -10,6 +10,7 @@ import com.worxbend.chillmate.platform.domain.IdSource
 import com.worxbend.chillmate.platform.domain.IdempotencyClaim
 import com.worxbend.chillmate.platform.domain.IdempotencyRequest
 import com.worxbend.chillmate.platform.domain.IdempotencyWrite
+import com.worxbend.chillmate.platform.domain.MetricsUrl
 import com.worxbend.chillmate.platform.domain.PageCursor
 import com.worxbend.chillmate.platform.domain.ResourceId
 import com.worxbend.chillmate.platform.domain.SampleKey
@@ -49,10 +50,12 @@ final class MemoryReadingStore(ids: IdSource) extends ReadingStore:
     state.get.hubs.filter(hub => after.forall(cursor => hub.id.value > cursor.value)).take(limit)
 
   def updateMetricsUrl(id: HubId, metricsUrl: String, updateTime: Instant): Option[HubRecord] =
+    val validated = MetricsUrl.trusted(metricsUrl)
+    require(updateTime != null, "Hub updateTime must not be null.")
     gate.synchronized {
       val current = state.get
       current.hubs.find(_.id == id).map { hub =>
-        val updated = hub.copy(metricsUrl = metricsUrl, updateTime = updateTime)
+        val updated = hub.copy(metricsUrl = validated.value, updateTime = updateTime)
         state.set(current.copy(hubs = current.hubs.map(item => if item.id == id then updated else item)))
         updated
       }

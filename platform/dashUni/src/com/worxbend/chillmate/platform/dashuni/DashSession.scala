@@ -58,12 +58,21 @@ object DashSession:
       primary.foreach(throw _)
 
     private def restoreTerminal(primary: Option[Throwable]): Unit =
-      val steps: Vector[() => Unit] = Vector(
-        () => io.write(ShowCursor),
-        () => io.exitRawMode(),
-        () => io.flush()
-      )
-      val failure = steps.foldLeft(primary)(runCleanupStep)
+      val clearedInterrupt = Thread.interrupted()
+      val restoreInterrupt = clearedInterrupt || primary.exists {
+        case _: InterruptedException => true
+        case _                       => false
+      }
+      val failure =
+        try
+          val steps: Vector[() => Unit] = Vector(
+            () => io.write(ShowCursor),
+            () => io.exitRawMode(),
+            () => io.flush()
+          )
+          steps.foldLeft(primary)(runCleanupStep)
+        finally
+          if restoreInterrupt then Thread.currentThread().interrupt()
       if primary.isEmpty then failure.foreach(throw _)
 
     private def runCleanupStep(failure: Option[Throwable], step: () => Unit): Option[Throwable] =
@@ -75,7 +84,7 @@ object DashSession:
     private def recordCleanupError(failure: Option[Throwable], cleanupError: Throwable): Option[Throwable] =
       failure match
         case Some(first) =>
-          first.addSuppressed(cleanupError)
+          if cleanupError ne first then first.addSuppressed(cleanupError)
           failure
         case None => Some(cleanupError)
 

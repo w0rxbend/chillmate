@@ -43,12 +43,27 @@ class QueryParamsTest extends UniTest:
   }
 
   test("unpaired UTF-16 surrogates are rejected while valid surrogate pairs still decode") {
-    Vector("metric=\uD800", "metric=\uDC00", "metric=a\uD800b", "metric=\uDC00\uD800", "\uD800=1").foreach { query =>
+    Vector(
+      "metric=\uD800",
+      "metric=\uDC00",
+      "metric=\uDFFF",
+      "metric=a\uD800b",
+      "metric=\uD800\uD800",
+      "metric=\uDC00\uD800",
+      "\uD800=1",
+    ).foreach { query =>
       val body = expectInvalid(read(query), InvalidParam)
       assert(body.get("errors").isEmpty)
     }
+    assert(read("metric=\uD7FF\uE000") == Right(Map("metric" -> "\uD7FF\uE000")))
     assert(read("metric=\uD83D\uDE00") == Right(Map("metric" -> "😀")))
     assert(read("metric=a\uD83D\uDE00b") == Right(Map("metric" -> "a😀b")))
+  }
+
+  test("ASCII and non-ASCII boundary characters and lone percent decode with exact rules") {
+    assert(read("metric=\u007F\u0080") == Right(Map("metric" -> "\u007F\u0080")))
+    val body = expectInvalid(read("metric=%"), InvalidParam)
+    assert(body.get("errors").isEmpty)
   }
 
   test("a plus sign stays literal") {

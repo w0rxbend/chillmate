@@ -20,11 +20,13 @@ object DashJson:
     root(text).flatMap(page(_, "sensors")(sensorCard))
 
   private def root(text: String): Either[DashFailure, JSONObject] =
-    try
-      JSON.parse(text) match
-        case envelope: JSONObject => Right(envelope)
-        case _                    => Left(DashFailure.Rejected)
-    catch case _: JSONParseException => Left(DashFailure.Rejected)
+    if text == null then Left(DashFailure.Rejected)
+    else
+      try
+        JSON.parse(text) match
+          case envelope: JSONObject => Right(envelope)
+          case _                    => Left(DashFailure.Rejected)
+      catch case _: JSONParseException => Left(DashFailure.Rejected)
 
   private def page[A](envelope: JSONObject, field: String)(
       decode: JSONObject => Either[DashFailure, A]

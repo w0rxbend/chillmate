@@ -790,6 +790,35 @@ object HomeFeedTest extends TestSuite:
         assert(caught2.contains(primary2))
         assert(cleared2 == Vector(10))
         assert(primary2.getSuppressed.toVector == Vector(cleanupErr))
+
+        // Same exception instance thrown during tick registration and rollback clearInterval must not self-suppress
+        val sharedRollbackErr = new RuntimeException("shared rollback boom")
+        var cleared3 = Vector.empty[Int]
+        val feed3 = HomeFeed(
+          _ => (),
+          FeedRuntime(
+            rooms = Some(() => Future.successful(Right(Vector(hall)))),
+            history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+            clock = () => BaseNow,
+            setInterval = (_, ms) => {
+              if ms == HomeFeed.TickMillis then throw sharedRollbackErr
+              else 20
+            },
+            clearInterval = id => {
+              cleared3 = cleared3 :+ id
+              throw sharedRollbackErr
+            },
+          ),
+        )
+        val caught3 =
+          try
+            feed3.start()
+            None
+          catch case err: Throwable => Some(err)
+
+        assert(caught3.contains(sharedRollbackErr))
+        assert(cleared3 == Vector(20))
+        assert(sharedRollbackErr.getSuppressed.isEmpty)
       }
     }
 
@@ -852,6 +881,34 @@ object HomeFeedTest extends TestSuite:
       feed2.stop()
       assert(cleared2 == Vector(1, 2))
 
+      // Refresh clear succeeds, tick clear fails -> both cleared and tick error propagates
+      val tickErr3 = new RuntimeException("clear tick boom 3")
+      var cleared3 = Vector.empty[Int]
+      val feed3 = buildFeed(None, Some(tickErr3), id => cleared3 = cleared3 :+ id)
+      feed3.start()
+      val caught3 =
+        try
+          feed3.stop()
+          None
+        catch case err: Throwable => Some(err)
+      assert(caught3.contains(tickErr3))
+      assert(cleared3 == Vector(1, 2))
+      assert(tickErr3.getSuppressed.isEmpty)
+
+      // Both clears throw the exact same exception instance -> no self-suppression
+      val sharedClearErr = new RuntimeException("shared clear boom")
+      var cleared4 = Vector.empty[Int]
+      val feed4 = buildFeed(Some(sharedClearErr), Some(sharedClearErr), id => cleared4 = cleared4 :+ id)
+      feed4.start()
+      val caught4 =
+        try
+          feed4.stop()
+          None
+        catch case err: Throwable => Some(err)
+      assert(caught4.contains(sharedClearErr))
+      assert(cleared4 == Vector(1, 2))
+      assert(sharedClearErr.getSuppressed.isEmpty)
+
       flushMicrotasks()
     }
 
@@ -905,6 +962,93 @@ object HomeFeedTest extends TestSuite:
         .map { _ =>
           assert(historyCalls == 2)
           feed.stop()
+        }
+    }
+
+    test("captured refresh and tick callbacks are no-ops after stop and across stop/start restart") {
+      val hall = room("hall", 21d)
+      var currentNow = BaseNow
+      var roomCalls = 0
+      var notifications = 0
+      var nextId = 0
+      var refreshCallbacks = Vector.empty[() => Unit]
+      var tickCallbacks = Vector.empty[() => Unit]
+
+      val feed = HomeFeed(
+        _ => notifications += 1,
+        FeedRuntime(
+          rooms = Some { () =>
+            roomCalls += 1
+            Future.successful(Right(Vector(hall)))
+          },
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(BaseNow, 21d))))),
+          clock = () => currentNow,
+          setInterval = (fn, ms) => {
+            nextId += 1
+            if ms == HomeFeed.RefreshMillis then refreshCallbacks = refreshCallbacks :+ fn
+            else tickCallbacks = tickCallbacks :+ fn
+            nextId
+          },
+          clearInterval = _ => (),
+        ),
+      )
+
+      feed.start()
+      flushMicrotasks()
+        .flatMap { _ =>
+          assert(refreshCallbacks.length == 1)
+          assert(tickCallbacks.length == 1)
+          val refresh1 = refreshCallbacks(0)
+          val tick1 = tickCallbacks(0)
+
+          feed.stop()
+          val roomCallsAtStop = roomCalls
+          val notifsAtStop = notifications
+          val nowAtStop = feed.state.nowMillis
+
+          // Late callbacks firing after stop must not mutate state or notify
+          currentNow = BaseNow + 15000d
+          refresh1()
+          tick1()
+          assert(roomCalls == roomCallsAtStop)
+          assert(notifications == notifsAtStop)
+          assert(feed.state.nowMillis == nowAtStop)
+
+          // Restart registers fresh callbacks in a new stopEpoch
+          feed.start()
+          flushMicrotasks().map(_ => (refresh1, tick1))
+        }
+        .flatMap { (refresh1, tick1) =>
+          assert(refreshCallbacks.length == 2)
+          assert(tickCallbacks.length == 2)
+          val roomCallsAfterRestart = roomCalls
+          val notifsAfterRestart = notifications
+          val nowAfterRestart = feed.state.nowMillis
+
+          // Stale callbacks from before stop/start must still be no-ops while the new run is active
+          currentNow = BaseNow + 30000d
+          refresh1()
+          tick1()
+          assert(roomCalls == roomCallsAfterRestart)
+          assert(notifications == notifsAfterRestart)
+          assert(feed.state.nowMillis == nowAfterRestart)
+
+          // Active run's callbacks still execute normally
+          tickCallbacks(1)()
+          assert(feed.state.nowMillis == currentNow)
+          assert(notifications == notifsAfterRestart + 1)
+
+          refreshCallbacks(1)()
+          flushMicrotasks().map(_ => roomCallsAfterRestart)
+        }
+        .map { roomCallsAfterRestart =>
+          assert(roomCalls == roomCallsAfterRestart + 1)
+          feed.stop()
+          val notifsAfterSecondStop = notifications
+          currentNow = BaseNow + 45000d
+          refreshCallbacks(1)()
+          tickCallbacks(1)()
+          assert(notifications == notifsAfterSecondStop)
         }
     }
   }

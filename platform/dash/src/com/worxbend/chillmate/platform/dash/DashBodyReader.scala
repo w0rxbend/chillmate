@@ -13,8 +13,8 @@ import scala.util.Using
 import scala.util.control.NonFatal
 
 private[dash] object DashBodyReader:
-  private val MaxBodyChars: Int = 1048576
-  private val MaxBodyBytes: Long = MaxBodyChars.toLong * 3L
+  val MaxBodyChars: Int = 1048576
+  val MaxBodyBytes: Long = MaxBodyChars.toLong * 3L
   private val StreamBufferChars: Int = 8192
 
   enum BodyRead:
@@ -46,7 +46,8 @@ private[dash] object DashBodyReader:
 
   private def readStream(stream: HttpContent.StreamContent): BodyRead =
     Option(stream.openStream) match
-      case None => BodyRead.Empty
+      case None =>
+        if stream.length > MaxBodyBytes then BodyRead.Oversized else BodyRead.Empty
       case Some(input) =>
         if stream.length > MaxBodyBytes then Using.resource(input)(_ => BodyRead.Oversized)
         else

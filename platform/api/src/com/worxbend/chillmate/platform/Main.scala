@@ -125,7 +125,9 @@ object Main:
 
   private def closeClientSuppressing(client: HttpSyncClient, primary: Throwable): Unit =
     try client.close()
-    catch case NonFatal(secondary) => primary.addSuppressed(secondary)
+    catch
+      case NonFatal(secondary) =>
+        if secondary ne primary then primary.addSuppressed(secondary)
 
   private final class CloseOnceSyncClient(delegate: HttpSyncClient) extends HttpSyncClient:
     private val closed = new AtomicBoolean(false)

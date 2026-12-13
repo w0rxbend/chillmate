@@ -65,9 +65,7 @@ final class HubFetchGate(
       case interrupted: InterruptedException =>
         rethrowInterrupted(interrupted)
       case other =>
-        ScrapeHttpError.classify(other) match
-          case ScrapeHttpError.Cause.Interrupted(interrupted) => rethrowInterrupted(interrupted)
-          case _                                              => throw other
+        ScrapeHttpError.findInterrupted(other).fold(throw other)(rethrowInterrupted)
 
   private def rethrowInterrupted(interrupted: InterruptedException): Nothing =
     Thread.currentThread().interrupt()

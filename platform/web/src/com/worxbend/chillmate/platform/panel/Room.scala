@@ -22,7 +22,8 @@ private[panel] final case class Reading(gauge: Gauge, value: Double, observedAtM
 
 /** One sensor on the dashboard: where it lives, its name, and its latest readings. */
 private[panel] final case class Room(id: RoomId, hub: String, title: String, mac: String, readings: Vector[Reading]):
-  def value(gauge: Gauge): Option[Double] = readings.find(_.gauge == gauge).map(_.value)
+  def value(gauge: Gauge): Option[Double] =
+    readings.find(reading => reading.gauge == gauge && reading.value.isFinite).map(_.value)
 
   /** Seconds since the hub last heard the sensor: its age at the scrape plus the time since. */
   def silentSeconds(nowMillis: Double): Option[Double] =

@@ -287,7 +287,7 @@ class MetricsReadTest extends UniTest:
       override def getCause: Throwable = cycleRef
     val pureCycle2 = new HttpException("cycle", cause = pureCycle1)
     cycleRef = pureCycle2
-    assert(ScrapeHttpError.classify(pureCycle1) == ScrapeHttpError.Cause.Other(None))
+    assert(ScrapeHttpError.classify(pureCycle1) == ScrapeHttpError.Cause.Other(Some(pureCycle2)))
   }
 
   test("MetricsRead unwraps InterruptedException from HttpException and restores interrupt flag") {
@@ -505,6 +505,117 @@ class MetricsReadTest extends UniTest:
     val statuslessNestedRetry410 = HttpException("outer", Retry.MaxRetryException(retryCtx.nextRetry(nested410)))
     assert(ScrapeHttpError.classify(statuslessNestedRetry410) == ScrapeHttpError.Cause.Status(410, nested410))
     assert(MetricsRead.read(failingClient(statuslessNestedRetry410), HubUrl) == ReadBody.Status(410))
+  }
+
+  test("SafeIoChannel preserves InterruptedException wrapped in IOException, falls back for anonymous IOException, and delegates close once") {
+    def sendThrowing(error: Throwable): (Throwable, Int) =
+      val closeCalls = new AtomicInteger(0)
+      val factory = MetricsRead.guardNullIoMessages(new HttpChannelFactory:
+        override def newChannel: HttpChannel =
+          new HttpChannel:
+            override def send(request: Request, config: HttpClientConfig): Response = throw error
+            override def close(): Unit =
+              val _ = closeCalls.incrementAndGet()
+        override def newAsyncChannel: HttpAsyncChannel =
+          throw new UnsupportedOperationException("unused")
+      )
+      val channel = factory.newChannel
+      val thrown =
+        try
+          val _ = channel.send(Request.get(HubUrl), HttpClientConfig())
+          fail("Expected exception to be thrown.")
+        catch case error: Throwable => error
+        finally channel.close()
+      (thrown, closeCalls.get())
+
+    val namedInterrupt = new InterruptedException("stop")
+    try
+      val (thrown, closes) = sendThrowing(new IOException("", namedInterrupt))
+      assert(thrown eq namedInterrupt)
+      assert(Thread.currentThread().isInterrupted)
+      assert(closes == 1)
+    finally
+      val _ = Thread.interrupted()
+
+    val nullMsgInterrupt = new InterruptedException()
+    try
+      val (thrown, closes) = sendThrowing(new IOException("request failed", nullMsgInterrupt))
+      val rewritten = thrown match
+        case interrupted: InterruptedException => interrupted
+        case other                             => fail(s"Expected InterruptedException, got $other.")
+      assert(rewritten ne nullMsgInterrupt)
+      assert(rewritten.getMessage == "InterruptedException")
+      assert(rewritten.getCause == null)
+      assert(rewritten.getStackTrace.sameElements(nullMsgInterrupt.getStackTrace))
+      assert(Thread.currentThread().isInterrupted)
+      assert(closes == 1)
+    finally
+      val _ = Thread.interrupted()
+
+    val anonInterrupt = new InterruptedException() {}
+    try
+      val (thrown, closes) = sendThrowing(new IOException("request failed", new RuntimeException("wrap", anonInterrupt)))
+      val rewritten = thrown match
+        case interrupted: InterruptedException => interrupted
+        case other                             => fail(s"Expected InterruptedException, got $other.")
+      assert(rewritten ne anonInterrupt)
+      assert(rewritten.getMessage == "InterruptedException")
+      assert(rewritten.getCause == null)
+      assert(rewritten.getStackTrace.sameElements(anonInterrupt.getStackTrace))
+      assert(Thread.currentThread().isInterrupted)
+      assert(closes == 1)
+    finally
+      val _ = Thread.interrupted()
+
+    val anonIo = new IOException() {}
+    assert(anonIo.getClass.getSimpleName.isEmpty)
+    val (anonThrown, anonCloses) = sendThrowing(anonIo)
+    val rewrittenAnonIo = anonThrown match
+      case io: IOException => io
+      case other           => fail(s"Expected IOException, got $other.")
+    assert(rewrittenAnonIo ne anonIo)
+    assert(rewrittenAnonIo.getMessage == "IOException")
+    assert(rewrittenAnonIo.getCause == null)
+    assert(rewrittenAnonIo.getStackTrace.sameElements(anonIo.getStackTrace))
+    assert(anonCloses == 1)
+  }
+
+  test("ScrapeHttpError unwraps multi-hop Retry.MaxRetryException causes and preserves cyclic statusless HttpException") {
+    val retryCtx = RetriableHubError.policy(0, 0, 1)
+
+    val nestedIo = new IOException("reset")
+    val multiHopRetryIo = Retry.MaxRetryException(retryCtx.nextRetry(new RuntimeException("wrap", nestedIo)))
+    assert(ScrapeHttpError.classify(multiHopRetryIo) == ScrapeHttpError.Cause.Transport(nestedIo))
+    assert(RetriableHubError.isRetriable(multiHopRetryIo))
+
+    val multiHopRetryUnchecked = Retry.MaxRetryException(retryCtx.nextRetry(new UncheckedIOException(nestedIo)))
+    assert(ScrapeHttpError.classify(multiHopRetryUnchecked) == ScrapeHttpError.Cause.Transport(nestedIo))
+
+    val nested410 = HttpException("gone", HttpStatus.Gone_410)
+    val multiHopRetry410 = Retry.MaxRetryException(retryCtx.nextRetry(new RuntimeException("wrap", nested410)))
+    assert(ScrapeHttpError.classify(multiHopRetry410) == ScrapeHttpError.Cause.Status(410, nested410))
+    assert(!RetriableHubError.isRetriable(multiHopRetry410))
+
+    val plainFailure = new IllegalStateException("plain")
+    val nonUnwrappableRetry = Retry.MaxRetryException(retryCtx.nextRetry(plainFailure))
+    assert(ScrapeHttpError.classify(nonUnwrappableRetry) == ScrapeHttpError.Cause.Other(Some(plainFailure)))
+
+    val nullCauseRetry = new Retry.MaxRetryException(retryCtx):
+      override def getCause: Throwable = null
+    assert(ScrapeHttpError.classify(nullCauseRetry) == ScrapeHttpError.Cause.Other(None))
+
+    var cycleRef: Throwable = null
+    val cyclicMaxRetry = new HttpMaxRetryException(Response(HttpStatus.InternalServerError_500), retryCtx, new Exception("seed")):
+      override def getCause: Throwable = cycleRef
+    val cyclicStatusless = new HttpException("cyclic statusless", cause = cyclicMaxRetry)
+    cycleRef = cyclicStatusless
+    assert(ScrapeHttpError.classify(cyclicMaxRetry) == ScrapeHttpError.Cause.Other(Some(cyclicStatusless)))
+
+    var selfRef: Throwable = null
+    val selfCyclicHttp = new HttpException("self-cycle"):
+      override def getCause: Throwable = selfRef
+    selfRef = selfCyclicHttp
+    assert(ScrapeHttpError.classify(selfCyclicHttp) == ScrapeHttpError.Cause.Other(Some(selfCyclicHttp)))
   }
 
   private def trackedStream(throwOnClose: Boolean = false): (AtomicBoolean, HttpContent) =

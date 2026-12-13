@@ -2,6 +2,7 @@ package com.worxbend.chillmate.platform.http
 
 import com.worxbend.chillmate.platform.text.StrictUtf8
 
+import java.util.ArrayDeque
 import java.util.Locale
 import scala.util.Using
 import wvlet.uni.http.HttpContent
@@ -26,10 +27,13 @@ object JsonBodyReader:
   def jsonObject(request: Request, requestId: String): Either[Response, Seq[(String, JSONValue)]] =
     readBoundedBytes(request, requestId).flatMap(decodeJsonObject(request, _, requestId))
 
-  /** An empty body counts as {}. */
+  /** An empty body counts as {} when Content-Type is omitted or valid JSON. */
   def jsonObjectOrEmpty(request: Request, requestId: String): Either[Response, Seq[(String, JSONValue)]] =
     readBoundedBytes(request, requestId).flatMap { bytes =>
-      if bytes.isEmpty then Right(Seq.empty) else decodeJsonObject(request, bytes, requestId)
+      if bytes.isEmpty then
+        if hasNoContentType(request) || isJsonContent(request) then Right(Seq.empty)
+        else Left(Problems.media(requestId))
+      else decodeJsonObject(request, bytes, requestId)
     }
 
   /** Reads at most MaxRequestBodyBytes from `request.content`, closing any StreamContent even on overflow. */
@@ -102,13 +106,28 @@ object JsonBodyReader:
     val seen = scala.collection.mutable.HashSet.empty[String]
     fields.collectFirst { case (key, _) if !seen.add(key) => key }
 
-  private def hasDuplicateKeys(value: JSONValue): Boolean =
+  private def hasDuplicateKeys(root: JSONValue): Boolean =
+    val pending = new ArrayDeque[JSONValue]()
+    pending.addLast(root)
+    var duplicate = false
+    while !duplicate && !pending.isEmpty do
+      pending.removeLast() match
+        case JSONObject(fields) =>
+          val seen = scala.collection.mutable.HashSet.empty[String]
+          val iter = fields.iterator
+          while !duplicate && iter.hasNext do
+            val (key, child) = iter.next()
+            if !seen.add(key) then duplicate = true
+            else enqueueContainer(pending, child)
+        case JSONArray(values) =>
+          values.foreach(enqueueContainer(pending, _))
+        case _ => ()
+    duplicate
+
+  private def enqueueContainer(pending: ArrayDeque[JSONValue], value: JSONValue): Unit =
     value match
-      case JSONObject(fields) =>
-        val seen = scala.collection.mutable.HashSet.empty[String]
-        fields.exists { case (key, child) => !seen.add(key) || hasDuplicateKeys(child) }
-      case JSONArray(values) => values.exists(hasDuplicateKeys)
-      case _                 => false
+      case _: JSONObject | _: JSONArray => pending.addLast(value)
+      case _                            => ()
 
   private def jsonPointer(field: String): String =
     val escaped = field.replace("~", "~0").replace("/", "~1")
@@ -116,6 +135,9 @@ object JsonBodyReader:
 
   private def invalidBody(requestId: String, detail: String): Response =
     Problems.invalid(requestId, detail, Vector.empty)
+
+  private def hasNoContentType(request: Request): Boolean =
+    request.headerValues(ContentTypes.Header).isEmpty && request.contentType.isEmpty
 
   private def isJsonContent(request: Request): Boolean =
     ContentTypes.of(request).exists { value =>
