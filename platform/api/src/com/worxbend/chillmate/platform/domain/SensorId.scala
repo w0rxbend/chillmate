@@ -9,6 +9,7 @@ object SensorId:
   def fromHub(hubId: HubId): SensorId = hubId.value
 
   def fromToken(token: String): SensorId =
+    require(token != null, "SensorId token must not be null.")
     val candidate = "s" + token
     require(IdPattern.isSensorToken(candidate), s"Invalid SensorId token: $token")
     candidate

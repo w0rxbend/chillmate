@@ -5,6 +5,8 @@ import com.worxbend.chillmate.platform.config.ServerConfig
 import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.http.PlatformServer
 import com.worxbend.chillmate.platform.scrape.MetricsRead
+import com.worxbend.chillmate.platform.store.ReadingStore
+import com.worxbend.chillmate.platform.store.ScrapeStore
 
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -70,6 +72,26 @@ class ApiDesignTest extends UniTest:
     }
     assert(closeCount.get() == 1)
     assert(serverAlreadyClosed.get())
+  }
+
+  test("the production design aliases ScrapeStore to the singleton ReadingStore") {
+    val closeCount = new AtomicInteger(0)
+    val client = new RecordingSyncClient(() => {
+      val _ = closeCount.incrementAndGet()
+    })
+    val design = ApiDesign.design(
+      ServerConfig(0),
+      ApiFixture.clock,
+      new SequenceIds,
+      new PGSimpleDataSource(),
+      client,
+    )
+    design.withSession { session =>
+      val readingStore = session.build[ReadingStore]
+      val scrapeStore = session.build[ScrapeStore]
+      assert(scrapeStore eq readingStore)
+    }
+    assert(closeCount.get() == 1)
   }
 
   test("Main.dataSource configures bounded connect and socket timeouts") {

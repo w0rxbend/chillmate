@@ -122,6 +122,7 @@ class DashJsonTest extends UniTest:
     invalid.foreach { raw =>
       assert(HubName.from(raw).isEmpty)
     }
+    assert(HubName.from(null).isEmpty)
   }
 
 object DashJsonTest:

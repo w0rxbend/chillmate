@@ -527,6 +527,7 @@ class HttpValidationTest extends UniTest:
     assert(TimeText.read("2026-12-02T15:00:00.123456789Z") == Some(Instant.parse("2026-12-02T15:00:00.123456789Z")))
 
     val invalid = Seq(
+      null,
       "2026-12-02T15:00Z",
       "2026-12-02t15:00:00Z",
       "2026-12-02T15:00:00z",
@@ -542,7 +543,7 @@ class HttpValidationTest extends UniTest:
     invalid.foreach(raw => assert(TimeText.read(raw).isEmpty))
   }
 
-  test("WireJson.number avoids 2^63 saturation to Long.MaxValue while preserving Long.MinValue") {
+  test("WireJson.number avoids 2^63 saturation to Long.MaxValue while preserving Long.MinValue and rejecting non-finite doubles") {
     assert(WireJson.number(87.0) == JSONLong(87L))
     assert(WireJson.number(-70.0) == JSONLong(-70L))
     assert(WireJson.number(23.4) == JSONDouble(23.4))
@@ -550,6 +551,11 @@ class HttpValidationTest extends UniTest:
     assert(WireJson.number(math.nextDown(Long.MaxValue.toDouble)) == JSONLong(9223372036854774784L))
     assert(WireJson.number(Long.MaxValue.toDouble) == JSONDouble(Long.MaxValue.toDouble))
     assert(WireJson.number(math.nextDown(Long.MinValue.toDouble)) == JSONDouble(math.nextDown(Long.MinValue.toDouble)))
+
+    Vector(Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity).foreach { nonFinite =>
+      val err = intercept[IllegalArgumentException](WireJson.number(nonFinite))
+      assert(err.getMessage.contains("Sample value must be finite."))
+    }
   }
 
   test("PlatformServer rejects unknown query parameters on getHub, getSensor, getSample, and getScrape") {

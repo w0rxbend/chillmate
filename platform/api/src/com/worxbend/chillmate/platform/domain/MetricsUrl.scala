@@ -8,11 +8,11 @@ opaque type MetricsUrl <: String = String
 
 object MetricsUrl:
   val MaxLength: Int = 2048
-  private val fast = "^http://[^/?#@\\s]+/metrics$".r
+  private val UrlShape = "^http://[^/?#@\\s]+/metrics$".r
   private val dnsLabel = "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$".r
 
   def accept(raw: String): Option[MetricsUrl] =
-    if raw == null || raw.length > MaxLength || !fast.matches(raw) then None
+    if raw == null || raw.length > MaxLength || !UrlShape.matches(raw) then None
     else
       try
         val uri = new URI(raw)

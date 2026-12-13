@@ -167,6 +167,34 @@ class DashTextTest extends UniTest:
     assert(DashText.lines(DashView.Failed(DashFailure.Problem("\uDF21\uD83C"))) == Vector("chillmate", "unknown"))
   }
 
+  test("visible maps null inputs to unknown") {
+    assert(DashText.lines(DashView.Failed(DashFailure.Problem(null))) == Vector("chillmate", "unknown"))
+
+    val nullSensor = SensorCard(null, null, Vector(GaugeReading("custom_gauge", null)))
+    val nullHub = HubCard(DashJsonTest.hubName("hubs/hall"), null, Vector(nullSensor))
+    assert(
+      DashText.lines(DashView.Ready(Vector(nullHub), false)) == Vector(
+        "chillmate",
+        "hubs/hall",
+        "  unknown",
+        "  unknown  unknown",
+        "    custom_gauge     unknown"
+      )
+    )
+  }
+
+  test("visible strips Bidi format and Unicode separator characters while preserving accented letters and emoji") {
+    val thermometer = "\uD83C\uDF21"
+    val mixed = s"caf\u00e9\u202E-\u2066$thermometer\u2028line\u2029end\uDB40\uDC01"
+    assert(DashText.lines(DashView.Failed(DashFailure.Problem(mixed))) == Vector("chillmate", s"caf\u00e9-${thermometer}lineend"))
+
+    assert(DashText.lines(DashView.Failed(DashFailure.Problem("\u202E\u2066\u2028\u2029"))) == Vector("chillmate", "unknown"))
+
+    val exact128 = "a" * 128
+    val prefixed = "\u202E\u2066\u2028\u2029" + exact128 + "z"
+    assert(DashText.lines(DashView.Failed(DashFailure.Problem(prefixed))) == Vector("chillmate", exact128))
+  }
+
   test("DashView.fromDefect uses getSimpleName when available and falls back to getName for anonymous subclasses") {
     assert(DashView.fromDefect(new IllegalStateException("boom")) == DashView.Failed(DashFailure.Defect("IllegalStateException")))
 

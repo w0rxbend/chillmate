@@ -177,8 +177,12 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
       record: Option[ScrapeRecord => IdempotencyWrite],
   ): ScrapeRecord =
     val plan = ScrapePlan.of(commit, sensorsOn(tx, commit.hubId), ids)
-    plan.newSensors.foreach(sensor => session.execute(tx, SqlText.insertSensor)(StoreCodecs.bindInsertSensor(sensor)))
-    plan.samples.foreach(sample => session.execute(tx, SqlText.insertSample)(StoreCodecs.bindInsertSample(sample)))
+    session.executeBatch(tx, SqlText.insertSensor, plan.newSensors)((statement, sensor) =>
+      StoreCodecs.bindInsertSensor(sensor)(statement)
+    )
+    session.executeBatch(tx, SqlText.insertSample, plan.samples)((statement, sample) =>
+      StoreCodecs.bindInsertSample(sample)(statement)
+    )
     session.execute(tx, SqlText.insertScrape)(StoreCodecs.bindInsertScrape(plan.record))
     record.foreach(write => saveKey(tx, write(plan.record)))
     plan.record

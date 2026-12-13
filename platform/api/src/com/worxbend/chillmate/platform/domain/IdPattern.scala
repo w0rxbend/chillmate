@@ -1,5 +1,7 @@
 package com.worxbend.chillmate.platform.domain
 
+import scala.util.matching.Regex
+
 object IdPattern:
   val MaxPageTokenLength: Int = 2048
 
@@ -10,16 +12,20 @@ object IdPattern:
   private val requestRegex = "^[A-Za-z0-9._-]{1,128}$".r
   private val idempotencyRegex = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$".r
 
-  def isHub(value: String): Boolean = hubRegex.matches(value)
+  def isHub(value: String): Boolean = matches(hubRegex, value)
 
-  def isResource(value: String): Boolean = resourceRegex.matches(value)
+  def isResource(value: String): Boolean = matches(resourceRegex, value)
 
-  def isSensorToken(value: String): Boolean = sensorTokenRegex.matches(value)
+  def isSensorToken(value: String): Boolean = matches(sensorTokenRegex, value)
 
   def isSensor(value: String): Boolean = isHub(value) || isSensorToken(value)
 
-  def isPageToken(value: String): Boolean = value.length <= MaxPageTokenLength && pageTokenRegex.matches(value)
+  def isPageToken(value: String): Boolean =
+    value != null && value.length <= MaxPageTokenLength && pageTokenRegex.matches(value)
 
-  def isRequestId(value: String): Boolean = requestRegex.matches(value)
+  def isRequestId(value: String): Boolean = matches(requestRegex, value)
 
-  def isIdempotencyKey(value: String): Boolean = idempotencyRegex.matches(value)
+  def isIdempotencyKey(value: String): Boolean = matches(idempotencyRegex, value)
+
+  private def matches(regex: Regex, value: String): Boolean =
+    value != null && regex.matches(value)

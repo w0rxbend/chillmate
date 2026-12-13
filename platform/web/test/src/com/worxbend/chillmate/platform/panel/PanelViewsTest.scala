@@ -243,23 +243,31 @@ object PanelViewsTest extends TestSuite:
       }
     }
 
-    test("TvPage sets data-count and renders view-only article room cards without click listeners") {
-      val hall = room("hall", temperature = 21d)
-      val loft = room("loft", temperature = 19.5)
+    test("TvPage sets data-count, renders view-only article cards, and updates clock and freshness via injected clock") {
+      val t0 = new js.Date(2026, 11, 4, 9, 5, 0, 0).getTime()
+      var nowMillis = t0
+      val hall = roomWithReadings("hall", Vector(Reading(Gauge.Temperature, 21d, t0), Reading(Gauge.Age, 5d, t0)))
+      val loft = roomWithReadings("loft", Vector(Reading(Gauge.Temperature, 19.5, t0), Reading(Gauge.Age, 5d, t0)))
       var currentRooms = Vector.empty[Room]
       var refreshFn: () => Unit = () => ()
+      var tickFn: () => Unit = () => ()
       val env = new FakePageEnv()
-      env.onSetInterval = (fn, idx) => if idx == 1 then refreshFn = fn
+      env.onSetInterval = (fn, idx) =>
+        if idx == 1 then refreshFn = fn
+        else if idx == 2 then tickFn = fn
 
       env.withGlobals {
         val tv = TvPage(
           env.shell,
           rooms = Some(() => Future.successful(Right(currentRooms))),
-          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(t0, 21d))))),
+          clock = () => nowMillis,
         )
         tv.start()
         flushMicrotasks()
           .flatMap { _ =>
+            assert(env.clockEl.textContent == "09:05")
+            assert(env.dayEl.textContent == "Friday 4 December")
             assert(env.roomsEl.attrs.get("data-count") == Some("0"))
             assert(env.roomsEl.children.isEmpty)
 
@@ -274,7 +282,26 @@ object PanelViewsTest extends TestSuite:
             assert(cards.forall(_.tag == "article"))
             assert(cards.forall(_.attrs.get("class").contains("card")))
             assert(cards.forall(_.listenerCount("click") == 0))
+            assert(cards.forall(_.classList.contains("live")))
             assert(env.roomsEl.findAll(_.tag == "button").isEmpty)
+
+            nowMillis = t0 + 10d * 60d * 1000d
+            tickFn()
+            assert(env.clockEl.textContent == "09:15")
+            assert(env.dayEl.textContent == "Friday 4 December")
+            assert(env.roomsEl.children.toVector.forall(_.classList.contains("late")))
+
+            nowMillis = t0 + 35d * 60d * 1000d
+            tickFn()
+            assert(env.clockEl.textContent == "09:40")
+            assert(env.dayEl.textContent == "Friday 4 December")
+            assert(env.roomsEl.children.toVector.forall(_.classList.contains("silent")))
+
+            nowMillis = new js.Date(2026, 11, 5, 0, 10, 0, 0).getTime()
+            tickFn()
+            assert(env.clockEl.textContent == "00:10")
+            assert(env.dayEl.textContent == "Saturday 5 December")
+
             tv.stop()
           }
       }

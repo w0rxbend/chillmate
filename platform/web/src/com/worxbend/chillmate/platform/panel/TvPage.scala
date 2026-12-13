@@ -1,14 +1,16 @@
 package com.worxbend.chillmate.platform.panel
 
 import scala.concurrent.ExecutionContext
+import scala.scalajs.js
 
 /** The view-only TV page: clock, home summary, and one panel per room. Nothing on it takes input. */
 private[panel] final class TvPage(
     shell: PageShell,
     rooms: Option[RoomsLoader] = None,
     history: Option[HistoryLoader] = None,
+    clock: () => Double = () => js.Date.now(),
 )(using ExecutionContext):
-  private val feed = HomeFeed(paint, FeedRuntime(rooms = rooms, history = history))
+  private val feed = HomeFeed(paint, FeedRuntime(rooms = rooms, history = history, clock = clock))
 
   def start(): Unit = feed.start()
 

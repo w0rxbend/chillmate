@@ -9,23 +9,6 @@ private[panel] final case class Point(atMillis: Double, value: Double)
 private[panel] final case class SeriesStats(low: Double, high: Double, mean: Double)
 
 private[panel] object Series:
-  private final case class BucketAcc(timeSum: Double, valueSum: Double, count: Int):
-    def combine(other: BucketAcc): BucketAcc =
-      BucketAcc(timeSum + other.timeSum, valueSum + other.valueSum, count + other.count)
-
-    def toPoint: Point = Point(timeSum / count, valueSum / count)
-
-  private final case class StatsAcc(low: Double, high: Double, sum: Double, count: Int):
-    def add(value: Double): StatsAcc =
-      StatsAcc(
-        if value < low then value else low,
-        if value > high then value else high,
-        sum + value,
-        count + 1,
-      )
-
-    def toStats: SeriesStats = SeriesStats(low, high, sum / count)
-
   /** Samples with an unreadable time or a non-finite value are dropped. The result is in time order. */
   def of(rows: Vector[SampleRow]): Vector[Point] =
     rows
@@ -41,16 +24,31 @@ private[panel] object Series:
   def downsample(points: Vector[Point], buckets: Int): Vector[Point] =
     if points.length <= buckets || buckets <= 0 then points
     else
-      (points.headOption, points.lastOption) match
-        case (Some(first), Some(last)) =>
-          bucketAverage(points, buckets, first.atMillis, math.max(1d, last.atMillis - first.atMillis))
-        case _ => points
+      val start = points(0).atMillis
+      val span = math.max(1d, points(points.length - 1).atMillis - start)
+      bucketAverage(points, buckets, start, span)
 
+  /** Accumulates offsets from start in primitive arrays so summing >5,004 epoch-ms timestamps does not lose ULP precision. */
   private def bucketAverage(points: Vector[Point], buckets: Int, start: Double, span: Double): Vector[Point] =
-    val grouped = points.groupMapReduce(point => bucketIndex(point.atMillis, start, span, buckets))(point =>
-      BucketAcc(point.atMillis, point.value, 1)
-    )(_.combine(_))
-    (0 until buckets).iterator.flatMap(index => grouped.get(index).map(_.toPoint)).toVector
+    val timeOffsets = new Array[Double](buckets)
+    val valueSums = new Array[Double](buckets)
+    val counts = new Array[Int](buckets)
+    var index = 0
+    while index < points.length do
+      val point = points(index)
+      val bucket = bucketIndex(point.atMillis, start, span, buckets)
+      timeOffsets(bucket) += point.atMillis - start
+      valueSums(bucket) += point.value
+      counts(bucket) += 1
+      index += 1
+    val averaged = Vector.newBuilder[Point]
+    var bucket = 0
+    while bucket < buckets do
+      val count = counts(bucket)
+      if count > 0 then
+        averaged += Point(start + timeOffsets(bucket) / count, valueSums(bucket) / count)
+      bucket += 1
+    averaged.result()
 
   private def bucketIndex(atMillis: Double, start: Double, span: Double, buckets: Int): Int =
     val scaled = (atMillis - start) / span * buckets
@@ -58,10 +56,19 @@ private[panel] object Series:
     else if scaled >= buckets then buckets - 1
     else scaled.toInt
 
+  /** Computes lowest, highest, and mean over finite values, ignoring non-finite readings. */
   def stats(points: Vector[Point]): Option[SeriesStats] =
-    points.headOption.map { first =>
-      points.iterator
-        .drop(1)
-        .foldLeft(StatsAcc(first.value, first.value, first.value, 1))((acc, point) => acc.add(point.value))
-        .toStats
-    }
+    var low = Double.PositiveInfinity
+    var high = Double.NegativeInfinity
+    var sum = 0d
+    var count = 0
+    var index = 0
+    while index < points.length do
+      val reading = points(index).value
+      if reading.isFinite then
+        if reading < low then low = reading
+        if reading > high then high = reading
+        sum += reading
+        count += 1
+      index += 1
+    Option.when(count > 0)(SeriesStats(low, high, sum / count))

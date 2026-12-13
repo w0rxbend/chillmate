@@ -11,7 +11,7 @@ import com.worxbend.chillmate.platform.domain.ScrapeRecord
 import com.worxbend.chillmate.platform.domain.ScrapeTimes
 import com.worxbend.chillmate.platform.parse.ExpositionParser
 import com.worxbend.chillmate.platform.parse.ParseOutcome
-import com.worxbend.chillmate.platform.store.ReadingStore
+import com.worxbend.chillmate.platform.store.ScrapeStore
 
 import java.time.Clock
 
@@ -19,7 +19,7 @@ final class ScrapeService(
     gate: HubFetchGate,
     latest: LatestExposition,
     parser: ExpositionParser,
-    store: ReadingStore,
+    store: ScrapeStore,
     clock: Clock,
     ids: IdSource,
 ):
@@ -32,19 +32,26 @@ final class ScrapeService(
     val end = clock.instant()
     val finished = if end.isBefore(started) then started else end
     val times = ScrapeTimes(started, finished, finished)
-    def store(capture: Either[ScrapeOutcome.Failed, Vector[GaugeSample]], rawBody: Option[String]): ScrapeAttempt =
-      commit(hub, times, capture, record) match
-        case Some(saved) =>
-          rawBody.foreach(body => latest.remember(hub.id.value, body))
-          ScrapeAttempt.Stored(saved)
-        case None => ScrapeAttempt.MissingHub
     fetched match
       case HubFetch.Shed         => ScrapeAttempt.Shed
       case HubFetch.Open         => ScrapeAttempt.Open
-      case HubFetch.Text(text)   => store(parsed(text), Some(text))
-      case HubFetch.Invalid      => store(Left(ScrapeOutcome.expositionInvalid), None)
-      case HubFetch.Status(code) => store(Left(ScrapeOutcome.upstreamStatus(code)), None)
-      case HubFetch.Unavailable  => store(Left(ScrapeOutcome.upstreamUnavailable), None)
+      case HubFetch.Text(text)   => recordOutcome(hub, times, parsed(text), Some(text), record)
+      case HubFetch.Invalid      => recordOutcome(hub, times, Left(ScrapeOutcome.expositionInvalid), None, record)
+      case HubFetch.Status(code) => recordOutcome(hub, times, Left(ScrapeOutcome.upstreamStatus(code)), None, record)
+      case HubFetch.Unavailable  => recordOutcome(hub, times, Left(ScrapeOutcome.upstreamUnavailable), None, record)
+
+  private def recordOutcome(
+      hub: HubRecord,
+      times: ScrapeTimes,
+      capture: Either[ScrapeOutcome.Failed, Vector[GaugeSample]],
+      rawBody: Option[String],
+      record: Option[ScrapeRecord => IdempotencyWrite],
+  ): ScrapeAttempt =
+    commit(hub, times, capture, record) match
+      case Some(saved) =>
+        rawBody.foreach(body => latest.remember(hub.id.value, body))
+        ScrapeAttempt.Stored(saved)
+      case None => ScrapeAttempt.MissingHub
 
   private def parsed(text: String): Either[ScrapeOutcome.Failed, Vector[GaugeSample]] =
     parser.parse(text) match

@@ -1,7 +1,7 @@
 package com.worxbend.chillmate.platform.panel
 
 /** The gauges the hub exports, with the words the page shows for them.
-  * key is the gauge in the location hash. low and high bound a ring; a value outside is clamped.
+  * key is the gauge in the location hash. scale holds the ring bounds, decimal places, and chart minSpan.
   */
 private[panel] enum Gauge(
     val metric: String,
@@ -19,7 +19,9 @@ private[panel] enum Gauge(
   case Age extends Gauge("mijia_reading_age_seconds", "age", "Age", "seconds", GaugeScale(0, 600, 0, 60))
 
 private[panel] object Gauge:
-  def of(metric: String): Option[Gauge] = values.find(_.metric == metric)
+  private val ByMetric: Map[String, Gauge] = values.iterator.map(g => g.metric -> g).toMap
+
+  def of(metric: String): Option[Gauge] = ByMetric.get(metric)
 
   /** The gauges a person can chart in the detail sheet. */
   val Charted: Vector[Gauge] = Vector(Temperature, Humidity, Battery)

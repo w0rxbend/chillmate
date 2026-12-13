@@ -7,4 +7,5 @@ final case class ScrapeCommit(
     times: ScrapeTimes,
     metricsUrl: String,
     capture: Either[ScrapeOutcome.Failed, Vector[GaugeSample]],
-)
+):
+  require(MetricsUrl.accept(metricsUrl).isDefined, "Invalid MetricsUrl.")

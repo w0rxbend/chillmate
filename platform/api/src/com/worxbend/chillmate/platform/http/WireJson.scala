@@ -68,6 +68,7 @@ object WireJson:
     JSONObject(fields.result())
 
   def number(value: Double): JSONValue =
-    if value.isFinite && value == math.rint(value) && value >= Long.MinValue.toDouble && value < Long.MaxValue.toDouble
-    then JSONLong(value.toLong)
+    require(value.isFinite, "Sample value must be finite.")
+    if value == math.rint(value) && value >= Long.MinValue.toDouble && value < Long.MaxValue.toDouble then
+      JSONLong(value.toLong)
     else JSONDouble(value)

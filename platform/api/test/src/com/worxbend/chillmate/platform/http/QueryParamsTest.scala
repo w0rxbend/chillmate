@@ -35,6 +35,22 @@ class QueryParamsTest extends UniTest:
     assert(read("metric=%+1") == Right(Map("metric" -> "\u0001")))
   }
 
+  test("negative percent escapes are rejected as invalid arguments") {
+    Vector("metric=%-0", "metric=%-1", "metric=%-f%80%80%80", "metric=%-c%80", "%-0=1").foreach { query =>
+      val body = expectInvalid(read(query), InvalidParam)
+      assert(body.get("errors").isEmpty)
+    }
+  }
+
+  test("unpaired UTF-16 surrogates are rejected while valid surrogate pairs still decode") {
+    Vector("metric=\uD800", "metric=\uDC00", "metric=a\uD800b", "metric=\uDC00\uD800", "\uD800=1").foreach { query =>
+      val body = expectInvalid(read(query), InvalidParam)
+      assert(body.get("errors").isEmpty)
+    }
+    assert(read("metric=\uD83D\uDE00") == Right(Map("metric" -> "😀")))
+    assert(read("metric=a\uD83D\uDE00b") == Right(Map("metric" -> "a😀b")))
+  }
+
   test("a plus sign stays literal") {
     assert(read("metric=a+b") == Right(Map("metric" -> "a+b")))
   }

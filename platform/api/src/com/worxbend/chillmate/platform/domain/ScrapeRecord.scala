@@ -9,7 +9,10 @@ final case class ScrapeRecord(
     finishedAt: Instant,
     metricsUrl: String,
     outcome: ScrapeOutcome,
-)
+):
+  require(startedAt != null && finishedAt != null, "Scrape timestamps must not be null.")
+  require(!finishedAt.isBefore(startedAt), "Scrape finish time must not precede start time.")
+  require(MetricsUrl.accept(metricsUrl).isDefined, "Invalid MetricsUrl.")
 
 object ScrapeRecord:
   def of(commit: ScrapeCommit, outcome: ScrapeOutcome): ScrapeRecord =

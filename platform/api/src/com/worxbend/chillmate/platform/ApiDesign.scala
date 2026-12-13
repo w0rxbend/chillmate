@@ -11,6 +11,7 @@ import com.worxbend.chillmate.platform.scrape.LatestExposition
 import com.worxbend.chillmate.platform.scrape.MetricsFetcher
 import com.worxbend.chillmate.platform.scrape.ScrapeService
 import com.worxbend.chillmate.platform.store.ReadingStore
+import com.worxbend.chillmate.platform.store.ScrapeStore
 import com.worxbend.chillmate.platform.store.TimescaleReadingStore
 
 import java.time.Clock
@@ -39,6 +40,7 @@ object ApiDesign:
       .bindProvider[MetricsFetcher, HubFetchGate](fetcher => HubFetchGate.production(fetcher.fetch))
       .bindInstance[LatestExposition](LatestExposition.open)
       .bindImpl[ReadingStore, TimescaleReadingStore]
+      .bindProvider[ReadingStore, ScrapeStore](identity)
       .bindSingleton[ScrapeService]
       .bindSingleton[PlatformServer]
       .onStart(_.start())

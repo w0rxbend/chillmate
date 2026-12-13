@@ -152,11 +152,61 @@ class DashSessionTest extends UniTest:
   }
 
   test("a pipe prints one plain frame ending with a newline") {
-    val io = TerminalIO.inMemory(Seq.empty, TerminalSize(80, 24), false)
-    DashSession.run(io, () => DashSessionTest.view(1), identity)
-    assert(io.output.contains("living-room"))
-    assert(!io.output.contains("\u001b[2J"))
-    assert(io.output.endsWith("\n"))
+    val events = new CopyOnWriteArrayList[String]()
+    val written = new java.lang.StringBuilder
+    val io = DashSessionTest.recordingPipe(events, written)
+    DashSession.run(io, () => DashSessionTest.view(1), DashSessionTest.boldTitle)
+    val output = written.toString
+    assert(output.startsWith("chillmate\n"))
+    assert(output.contains("living-room"))
+    assert(!output.contains("\u001b[2J"))
+    assert(!output.contains("\u001b"))
+    assert(output.endsWith("\n"))
+    val trace = events.asScala.toVector
+    assert(!trace.contains("enterRawMode"))
+    assert(!trace.contains("exitRawMode"))
+    assert(!trace.contains("readInput"))
+    assert(!trace.contains("hideCursor"))
+    assert(!trace.contains("showCursor"))
+    assert(trace == Vector("flush"))
+  }
+
+  test("split-chunk ANSI escape sequences do not reload or quit and allow subsequent commands") {
+    val reloadLoads = new AtomicInteger
+    val reloadIo = TerminalIO.inMemory(
+      Seq(
+        "\u001b".getBytes(StandardCharsets.UTF_8),
+        "[A".getBytes(StandardCharsets.UTF_8),
+        "\u001b[".getBytes(StandardCharsets.UTF_8),
+        "Ar".getBytes(StandardCharsets.UTF_8),
+        "q".getBytes(StandardCharsets.UTF_8)
+      ),
+      TerminalSize(80, 24),
+      true
+    )
+    DashSession.run(reloadIo, () => DashSessionTest.view(reloadLoads.incrementAndGet()), DashSessionTest.boldTitle)
+    val term = TerminalEmulator(TerminalConfig().withSize(80, 24))
+    term.write(reloadIo.output)
+    val shown = term.screen.text
+    assert(reloadLoads.get() == 2)
+    assert(shown.contains("hall-2"))
+    assert(!shown.contains("hall-1"))
+
+    val quitLoads = new AtomicInteger
+    val quitIo = TerminalIO.inMemory(
+      Seq(
+        "\u001b".getBytes(StandardCharsets.UTF_8),
+        "[A".getBytes(StandardCharsets.UTF_8),
+        "\u001b[".getBytes(StandardCharsets.UTF_8),
+        "Aq".getBytes(StandardCharsets.UTF_8),
+        "r".getBytes(StandardCharsets.UTF_8)
+      ),
+      TerminalSize(80, 24),
+      true
+    )
+    DashSession.run(quitIo, () => DashSessionTest.view(quitLoads.incrementAndGet()), DashSessionTest.boldTitle)
+    assert(quitLoads.get() == 1)
+    assert(quitIo.output.contains("\u001b[?25h"))
   }
 
   test("a defect in load renders as a defect view in tty and pipe modes and tty recovers on reload") {
@@ -356,6 +406,24 @@ class DashSessionTest extends UniTest:
 
 object DashSessionTest:
   def boldTitle(line: String): String = s"\u001b[1m$line\u001b[0m"
+
+  def recordingPipe(events: CopyOnWriteArrayList[String], written: java.lang.StringBuilder): TerminalIO =
+    def record(event: String): Unit =
+      val _ = events.add(event)
+    new TerminalIO:
+      override def isTTY: Boolean = false
+      override def size: TerminalSize = TerminalSize(80, 24)
+      override def enterRawMode(): Unit = record("enterRawMode")
+      override def exitRawMode(): Unit = record("exitRawMode")
+      override def write(text: String): Unit =
+        if text.contains("\u001b[?25l") then record("hideCursor")
+        if text.contains("\u001b[?25h") then record("showCursor")
+        val _ = written.append(text)
+      override def flush(): Unit = record("flush")
+      override def readInput(onBytes: Array[Byte] => Boolean): Rx[Unit] =
+        record("readInput")
+        Rx.empty
+      override def onInterrupt(handler: () => Unit): Cancelable = Cancelable.empty
 
   def recordingTty(events: CopyOnWriteArrayList[String], inputs: Seq[Array[Byte]]): TerminalIO =
     def record(event: String): Unit =

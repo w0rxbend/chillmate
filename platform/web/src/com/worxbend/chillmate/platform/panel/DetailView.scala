@@ -5,7 +5,7 @@ import org.scalajs.dom
 /** What a person can choose on the detail chart. */
 private[panel] final case class ChartActions(pickGauge: Gauge => Unit, pickWindow: Window => Unit)
 
-/** The content of the room sheet: rings for every gauge, then one gauge over a window. */
+/** The content of the room sheet: rings for RingGauges, then one gauge over a window. */
 private[panel] object DetailView:
   private val RingGauges: Vector[Gauge] = Vector(Gauge.Temperature, Gauge.Humidity, Gauge.Battery, Gauge.Signal)
   private val TableRows: Int = 48
@@ -49,7 +49,7 @@ private[panel] object DetailView:
     val gauges = Gauge.Charted.map { gauge =>
       Segment(gauge.label, s"gauge:${gauge.key}", gauge == selection.gauge, () => actions.pickGauge(gauge))
     }
-    val windows = Window.values.toVector.map { window =>
+    val windows = Window.All.map { window =>
       Segment(window.wire, s"window:${window.wire}", window == selection.window, () => actions.pickWindow(window))
     }
     Html.append(Html.el("div", "sheet-controls"), segmented("Chart", gauges), segmented("Window", windows))

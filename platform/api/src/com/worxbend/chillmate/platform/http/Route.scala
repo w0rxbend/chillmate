@@ -19,18 +19,30 @@ enum Route:
   case Scrapes(hub: String)
   case OneScrape(hub: String, scrape: String)
 
-  def allowed: Vector[HttpMethod] = plan.binding.allowed
+  def allowed: Vector[HttpMethod] = binding.allowed
 
   /** The Allow header text. */
-  def allow: String = plan.binding.allow
+  def allow: String = binding.allow
 
-  def isAllowed(method: HttpMethod): Boolean = plan.binding.isAllowed(method)
+  def isAllowed(method: HttpMethod): Boolean = binding.isAllowed(method)
 
   /** Left names the first path id, from left to right, that does not match its pattern. */
   def target: Either[String, Target] = plan.validate()
 
   /** Checks method allowance before validating path ids, returning a method-bound endpoint. */
   private[http] def resolve(method: HttpMethod): RouteResolution = plan.resolve(method)
+
+  private def binding: Route.Binding[? <: Target] =
+    this match
+      case Route.Hubs            => Route.HubsBinding
+      case Route.Hub(_)          => Route.HubBinding
+      case Route.Scrape(_)       => Route.ScrapeBinding
+      case Route.Sensors(_)      => Route.SensorsBinding
+      case Route.Sensor(_, _)    => Route.SensorBinding
+      case Route.Samples(_, _)   => Route.SamplesBinding
+      case Route.Sample(_, _, _) => Route.SampleBinding
+      case Route.Scrapes(_)      => Route.ScrapesBinding
+      case Route.OneScrape(_, _) => Route.OneScrapeBinding
 
   private def plan: Route.Plan[? <: Target] =
     this match

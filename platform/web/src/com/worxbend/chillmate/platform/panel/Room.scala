@@ -8,7 +8,12 @@ private[panel] opaque type RoomId = String
 private[panel] object RoomId:
   given Ordering[RoomId] = Ordering.String
 
-  def apply(name: String): RoomId = name
+  def apply(name: String): RoomId =
+    require(name != null && name.nonEmpty, "RoomId must be non-empty.")
+    name
+
+  def from(raw: String): Option[RoomId] =
+    Option(raw).filter(_.nonEmpty)
 
   extension (id: RoomId) def value: String = id
 

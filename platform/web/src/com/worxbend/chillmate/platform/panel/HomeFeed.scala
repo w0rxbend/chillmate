@@ -65,6 +65,7 @@ private[panel] final class HomeFeed(
     def onStop: FeedModel =
       copy(
         control = control.copy(
+          refreshes = 0,
           timers = None,
           roomGeneration = control.roomGeneration + 1L,
           stopEpoch = control.stopEpoch + 1L,
@@ -124,17 +125,41 @@ private[panel] final class HomeFeed(
   def start(): Unit =
     if store.state.control.timers.isEmpty then
       val refreshId = runtime.setInterval(() => refresh(), HomeFeed.RefreshMillis)
-      val tickId = runtime.setInterval(() => change(_.copy(nowMillis = runtime.clock())), HomeFeed.TickMillis)
+      val tickId = registerTickOrRollback(refreshId)
       store.update(_.withTimers(TimerIds(refreshId, tickId)))
       refresh()
 
   def stop(): Unit =
     val activeTimers = store.state.control.timers
     store.update(_.onStop)
-    activeTimers.foreach { ids =>
-      runtime.clearInterval(ids.refresh)
-      runtime.clearInterval(ids.tick)
-    }
+    activeTimers.foreach(clearTimers)
+
+  private def registerTickOrRollback(refreshId: Int): Int =
+    try runtime.setInterval(() => change(_.copy(nowMillis = runtime.clock())), HomeFeed.TickMillis)
+    catch
+      case primary: Throwable =>
+        try runtime.clearInterval(refreshId)
+        catch case NonFatal(cleanupError) => if cleanupError ne primary then primary.addSuppressed(cleanupError)
+        throw primary
+
+  private def clearTimers(ids: TimerIds): Unit =
+    val refreshFailure =
+      try
+        runtime.clearInterval(ids.refresh)
+        None
+      catch case NonFatal(err) => Some(err)
+    val tickFailure =
+      try
+        runtime.clearInterval(ids.tick)
+        None
+      catch case NonFatal(err) => Some(err)
+    (refreshFailure, tickFailure) match
+      case (Some(first), Some(second)) =>
+        if second ne first then first.addSuppressed(second)
+        throw first
+      case (Some(first), None)  => throw first
+      case (None, Some(second)) => throw second
+      case (None, None)         => ()
 
   private[panel] def refresh(): Unit =
     store.update(_.beginRefresh)
@@ -166,9 +191,11 @@ private[panel] final class HomeFeed(
     }
 
   private def fetchRoomTrend(room: Room, nowMillis: Double): Future[Option[(RoomId, Vector[Point])]] =
-    fetchHistory(room, Gauge.Temperature, Window.Day, nowMillis)
-      .map(_.toOption.map(room.id -> _))
-      .recover { case NonFatal(_) => None }
+    try
+      fetchHistory(room, Gauge.Temperature, Window.Day, nowMillis)
+        .map(_.toOption.map(room.id -> _))
+        .recover { case NonFatal(_) => None }
+    catch case NonFatal(_) => Future.successful(None)
 
   private def applyTrendUpdates(
       requestEpoch: Long,

@@ -17,49 +17,76 @@ private[panel] final class DashPage(
     sheet: SheetSlots,
     rooms: Option[RoomsLoader] = None,
     history: Option[HistoryLoader] = None,
+    clock: () => Double = () => js.Date.now(),
 )(using ExecutionContext):
-  private val paintedChart = Store(Option.empty[ChartSnapshot])
-  private val started = Store(false)
-  private val closingProgrammatically = Store(false)
+  import DashPage.PageState
+
+  private val page = Store[PageState](PageState.Stopped)
   private val tracker = SheetTracker(
     PanelHash.read(dom.window.location.hash),
-    () => if started.state then paint(),
+    () => paintSheetSlot(),
     history = history,
+    clock = clock,
   )
-  private val feed = HomeFeed(onFeedChange, FeedRuntime(rooms = rooms, history = history))
+  private val feed = HomeFeed(onFeedChange, FeedRuntime(rooms = rooms, history = history, clock = clock))
   private val chartActions = ChartActions(
     gauge => choose(tracker.selection.copy(gauge = gauge)),
     window => choose(tracker.selection.copy(window = window)),
   )
   private val onClose: js.Function1[dom.Event, Unit] = _ =>
-    if closingProgrammatically.state then closingProgrammatically.update(_ => false)
-    else if !sheet.dialog.open then closeSheet()
+    page.state match
+      case PageState.Running(_, true) if !sheet.dialog.open =>
+        updateRunning(_.copy(dialogOpen = false))
+        closeSheet()
+      case _ => ()
+  private val onCancel: js.Function1[dom.Event, Unit] = event =>
+    if isRunning then
+      event.preventDefault()
+      closeSheet()
   private val onBackdropClick: js.Function1[dom.MouseEvent, Unit] = event => closeOnBackdrop(event)
   private val onHash: js.Function1[dom.Event, Unit] = _ => onHashChange()
 
   def start(): Unit =
-    if !started.state then
-      started.update(_ => true)
-      tracker.reset(PanelHash.read(dom.window.location.hash))
-      sheet.dialog.addEventListener("close", onClose)
-      sheet.dialog.addEventListener("click", onBackdropClick)
-      dom.window.addEventListener("hashchange", onHash)
-      feed.start()
+    if !isRunning then
+      page.update(_ => PageState.Running(paintedChart = None, dialogOpen = false))
+      try
+        tracker.reset(PanelHash.read(dom.window.location.hash))
+        sheet.dialog.addEventListener("close", onClose)
+        sheet.dialog.addEventListener("cancel", onCancel)
+        sheet.dialog.addEventListener("click", onBackdropClick)
+        dom.window.addEventListener("hashchange", onHash)
+        feed.start()
+      catch
+        case NonFatal(error) =>
+          try stop()
+          catch case NonFatal(cleanup) => if cleanup ne error then error.addSuppressed(cleanup)
+          throw error
 
   def stop(): Unit =
-    if started.state then
-      started.update(_ => false)
+    if isRunning then
+      page.update(_ => PageState.Stopped)
       sheet.dialog.removeEventListener("close", onClose)
+      sheet.dialog.removeEventListener("cancel", onCancel)
       sheet.dialog.removeEventListener("click", onBackdropClick)
       dom.window.removeEventListener("hashchange", onHash)
-      paintedChart.update(_ => None)
       tracker.stop()
       feed.stop()
-      if sheet.dialog.open then closeDialogProgrammatically()
+      if sheet.dialog.open then sheet.dialog.close()
+
+  private def isRunning: Boolean =
+    page.state match
+      case _: PageState.Running => true
+      case PageState.Stopped    => false
+
+  private def updateRunning(step: PageState.Running => PageState.Running): Unit =
+    page.update {
+      case running: PageState.Running => step(running)
+      case PageState.Stopped          => PageState.Stopped
+    }
 
   /** A pointer click outside the dialog box landed on the backdrop; ignore dialog padding and keyboard clicks. */
   private def closeOnBackdrop(event: dom.MouseEvent): Unit =
-    if event.target == sheet.dialog then
+    if isRunning && event.target == sheet.dialog then
       val rect = sheet.dialog.getBoundingClientRect()
       val box = DashPage.DialogBox(rect.left, rect.right, rect.top, rect.bottom)
       if DashPage.isOutsideDialog(event.detail, event.clientX, event.clientY, box) then closeSheet()
@@ -69,57 +96,70 @@ private[panel] final class DashPage(
     choose(tracker.selection.copy(room = None))
 
   private def onHashChange(): Unit =
-    tracker.select(PanelHash.read(dom.window.location.hash), feed.state.rooms) match
-      case SelectOutcome.Unchanged                                => ()
-      case SelectOutcome.Retried | SelectOutcome.SelectionChanged => paint()
+    if isRunning then
+      tracker.select(PanelHash.read(dom.window.location.hash), feed.state.rooms) match
+        case SelectOutcome.Unchanged                                => ()
+        case SelectOutcome.Retried | SelectOutcome.SelectionChanged => paintSheetSlot()
 
   private def choose(selection: DashSelection): Unit =
-    tracker.select(selection, feed.state.rooms) match
-      case SelectOutcome.Unchanged => ()
-      case SelectOutcome.Retried   => paint()
-      case SelectOutcome.SelectionChanged =>
-        dom.window.history.replaceState(js.Object(), "", PanelHash.write(selection))
-        paint()
+    if isRunning then
+      tracker.select(selection, feed.state.rooms) match
+        case SelectOutcome.Unchanged => ()
+        case SelectOutcome.Retried   => paintSheetSlot()
+        case SelectOutcome.SelectionChanged =>
+          dom.window.history.replaceState(js.Object(), "", PanelHash.write(selection))
+          paintSheetSlot()
 
   private def onFeedChange(state: FeedState): Unit =
-    if started.state then
+    if isRunning then
       tracker.onFeed(state)
       paint()
 
   private def paint(): Unit =
-    if started.state then
+    if isRunning then
       val state = feed.state
       shell.paintFrame(state)
       Html.replace(shell.rooms, state.cards.map(card => RoomCard.button(card, () => pick(card.room.id)))*)
-      tracker.openRoom(state.rooms) match
-        case Some(room) => paintSheet(state, room)
-        case None =>
-          paintedChart.update(_ => None)
-          if sheet.dialog.open then closeDialogProgrammatically()
+      paintSheetSlot()
+
+  private def paintSheetSlot(): Unit =
+    page.state match
+      case PageState.Stopped => ()
+      case PageState.Running(paintedChart, _) =>
+        val state = feed.state
+        tracker.openRoom(state.rooms) match
+          case Some(room) => paintSheet(state, room, paintedChart)
+          case None =>
+            updateRunning(_.copy(paintedChart = None))
+            if sheet.dialog.open then closeDialogProgrammatically()
+            else updateRunning(_.copy(dialogOpen = false))
 
   private def closeDialogProgrammatically(): Unit =
-    closingProgrammatically.update(_ => true)
+    updateRunning(_.copy(dialogOpen = false))
     try sheet.dialog.close()
     catch
       case NonFatal(error) =>
-        closingProgrammatically.update(_ => false)
+        updateRunning(_.copy(dialogOpen = sheet.dialog.open))
         throw error
 
   private def pick(id: RoomId): Unit = choose(tracker.selection.copy(room = Some(id)))
 
-  private def paintSheet(state: FeedState, room: Room): Unit =
+  private def paintSheet(state: FeedState, room: Room, paintedChart: Option[ChartSnapshot]): Unit =
     val snapshot = tracker.snapshot
     val accent = state.accentOf(room.id)
     sheet.dialog.setAttribute("style", s"--accent: $accent")
     Html.replace(sheet.live, DetailView.live(room, state.nowMillis, () => closeSheet())*)
-    if !paintedChart.state.contains(snapshot) then
+    if !paintedChart.contains(snapshot) then
       Html.replace(sheet.chart, DetailView.chart(snapshot, state.nowMillis, chartActions)*)
-      paintedChart.update(_ => Some(snapshot))
-    if !sheet.dialog.open then
-      closingProgrammatically.update(_ => false)
-      sheet.dialog.showModal()
+      updateRunning(_.copy(paintedChart = Some(snapshot)))
+    if !sheet.dialog.open then sheet.dialog.showModal()
+    updateRunning(_.copy(dialogOpen = true))
 
 private[panel] object DashPage:
+  private enum PageState:
+    case Stopped
+    case Running(paintedChart: Option[ChartSnapshot], dialogOpen: Boolean)
+
   private[panel] final case class DialogBox(left: Double, right: Double, top: Double, bottom: Double):
     def contains(x: Double, y: Double): Boolean =
       x >= left && x <= right && y >= top && y <= bottom

@@ -49,19 +49,27 @@ object DashText:
     s"    $label ${visible(reading.value)}"
 
   private def visible(raw: String): String =
-    val out = new java.lang.StringBuilder
-    var offset = 0
-    var kept = 0
-    while offset < raw.length && kept < VisibleLimit do
-      val codePoint = raw.codePointAt(offset)
-      offset += Character.charCount(codePoint)
-      if isPrintableCodePoint(codePoint) then
-        val _ = out.appendCodePoint(codePoint)
-        kept += 1
-    if kept == 0 then "unknown" else out.toString
+    if raw == null then "unknown"
+    else
+      val out = new java.lang.StringBuilder
+      var offset = 0
+      var kept = 0
+      while offset < raw.length && kept < VisibleLimit do
+        val codePoint = raw.codePointAt(offset)
+        offset += Character.charCount(codePoint)
+        if isPrintableCodePoint(codePoint) then
+          val _ = out.appendCodePoint(codePoint)
+          kept += 1
+      if kept == 0 then "unknown" else out.toString
 
   private def isPrintableCodePoint(codePoint: Int): Boolean =
-    !Character.isISOControl(codePoint) && !isSurrogateCodePoint(codePoint)
+    !Character.isISOControl(codePoint) &&
+      !isSurrogateCodePoint(codePoint) &&
+      !isUnsafeUnicodeControl(codePoint)
 
   private def isSurrogateCodePoint(codePoint: Int): Boolean =
     codePoint >= Character.MIN_SURROGATE.toInt && codePoint <= Character.MAX_SURROGATE.toInt
+
+  private def isUnsafeUnicodeControl(codePoint: Int): Boolean =
+    val kind = Character.getType(codePoint)
+    kind == Character.FORMAT || kind == Character.LINE_SEPARATOR || kind == Character.PARAGRAPH_SEPARATOR

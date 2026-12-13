@@ -31,17 +31,24 @@ object ApiClient:
       case Right(origin) =>
         withLeasedClient(openClient(), origin)(use)
 
-  private def withLeasedClient[A](client: HttpSyncClient, origin: Origin)(use: (() => DashView) => A): A =
-    val lease = new ClientLease(client)
-    val load: () => DashView = () =>
-      lease.withClient(DashView.Failed(DashFailure.Unreachable))(leased => ApiClient.load(leased, origin))
+  private enum LeaseRelease:
+    case Reader
+    case Owner
+
+  private def withPrimaryError[A](body: => A)(onExit: Option[Throwable] => Unit): A =
     var primary: Option[Throwable] = None
-    try use(load)
+    try body
     catch
       case error: Throwable =>
         primary = Some(error)
         throw error
-    finally lease.releaseOwner(primary)
+    finally onExit(primary)
+
+  private def withLeasedClient[A](client: HttpSyncClient, origin: Origin)(use: (() => DashView) => A): A =
+    val lease = new ClientLease(client)
+    val load: () => DashView = () =>
+      lease.withClient(DashView.Failed(DashFailure.Unreachable))(leased => ApiClient.load(leased, origin))
+    withPrimaryError(use(load))(lease.releaseOwner)
 
   def load(origin: String): DashView =
     OriginChoice.parse(origin) match
@@ -64,7 +71,7 @@ object ApiClient:
   private def read(client: HttpSyncClient, base: Origin): DashView =
     val loaded =
       for
-        body <- document(client, hubsUrl(base))
+        body <- fetchDocument(client, hubsUrl(base))
         hubs <- DashJson.hubs(body)
         cards <- hubCards(client, base, hubs)
       yield finished(cards)
@@ -88,12 +95,12 @@ object ApiClient:
     loop(0, hubs.hasMore)
 
   private def sensorPage(client: HttpSyncClient, base: Origin, name: HubName): Either[DashFailure, Page[SensorCard]] =
-    document(client, sensorsUrl(base, name)).flatMap(DashJson.sensors)
+    fetchDocument(client, sensorsUrl(base, name)).flatMap(DashJson.sensors)
 
   private def finished(cards: Page[HubCard]): DashView =
     if cards.rows.isEmpty && !cards.hasMore then DashView.Empty else DashView.Ready(cards.rows, cards.hasMore)
 
-  private def document(client: HttpSyncClient, url: String): Either[DashFailure, String] =
+  private def fetchDocument(client: HttpSyncClient, url: String): Either[DashFailure, String] =
     DashHttp.body(client, url).flatMap { reply =>
       if reply.statusCode == 200 then Right(reply.body)
       else Left(DashJson.failure(reply.statusCode, reply.body))
@@ -110,17 +117,10 @@ object ApiClient:
 
     def withClient[A](onClosed: => A)(action: HttpSyncClient => A): A =
       if !tryAcquire() then onClosed
-      else
-        var primary: Option[Throwable] = None
-        try action(client)
-        catch
-          case error: Throwable =>
-            primary = Some(error)
-            throw error
-        finally release(markClosing = false, primary)
+      else withPrimaryError(action(client))(release(LeaseRelease.Reader, _))
 
     def releaseOwner(primary: Option[Throwable]): Unit =
-      release(markClosing = true, primary)
+      release(LeaseRelease.Owner, primary)
 
     @tailrec
     private def tryAcquire(): Boolean =
@@ -130,17 +130,24 @@ object ApiClient:
       else tryAcquire()
 
     @tailrec
-    private def release(markClosing: Boolean, primary: Option[Throwable]): Unit =
+    private def release(role: LeaseRelease, primary: Option[Throwable]): Unit =
       val current = state.get()
       val count = current & LeaseCountMask
-      if count <= 0 then ()
+      val isDuplicateOwner =
+        role match
+          case LeaseRelease.Owner  => (current & ClosingBit) != 0
+          case LeaseRelease.Reader => false
+      if count <= 0 || isDuplicateOwner then ()
       else
         val nextCount = count - 1
-        val closingFlag = if markClosing then ClosingBit else current & ClosingBit
+        val closingFlag =
+          role match
+            case LeaseRelease.Owner  => ClosingBit
+            case LeaseRelease.Reader => current & ClosingBit
         val next = closingFlag | nextCount
         if state.compareAndSet(current, next) then
           if nextCount == 0 then closeClient(primary)
-        else release(markClosing, primary)
+        else release(role, primary)
 
     private def closeClient(primary: Option[Throwable]): Unit =
       try client.close()

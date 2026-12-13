@@ -19,17 +19,105 @@ object ChartRenderTest extends TestSuite:
 
     test("Chart.render hides pointer overlay on pointercancel as well as pointerleave") {
       withFakeDom() {
-        val points = Vector(Point(Now - 60000d, 20d), Point(Now, 21d))
+        val start = Now - Window.Hour.spanMillis
+        val points = Vector(Point(start, 20d), Point(Now, 22d))
+        val chart = ChartData(points, Gauge.Temperature, Window.Hour, Now)
+        val root = Chart.render(chart).asInstanceOf[FakeNode]
+        val plot = root.findAll(_.attrs.get("class").contains("chart-plot")).head
+        val cross = root.findAll(_.attrs.get("class").contains("chart-cross")).head
+        val dot = root.findAll(_.attrs.get("class").contains("chart-dot")).head
+        val tip = root.findAll(_.attrs.get("class").contains("chart-tip")).head
+        val overlay = Vector(cross, dot, tip)
+
+        plot.dispatch("pointermove", js.Dynamic.literal(clientX = 600d))
+        assert(overlay.forall(_.classList.contains("shown")))
+        assert(cross.attrs.get("style") == Some("left: 100%"))
+        assert(dot.attrs.get("style") == Some("left: 100%; top: 0%"))
+        assert(tip.attrs.get("style") == Some("left: 100%"))
+        assert(tip.textContent == s"22.0 °C, ${Chart.moment(Now, Window.Hour)}")
+
+        plot.dispatch("pointerleave", js.Dynamic.literal())
+        assert(overlay.forall(node => !node.classList.contains("shown")))
+
+        plot.dispatch("pointermove", js.Dynamic.literal(clientX = 0d))
+        assert(overlay.forall(_.classList.contains("shown")))
+        assert(cross.attrs.get("style") == Some("left: 0%"))
+        assert(dot.attrs.get("style") == Some("left: 0%; top: 100%"))
+        assert(tip.attrs.get("style") == Some("left: 0%"))
+        assert(tip.textContent == s"20.0 °C, ${Chart.moment(start, Window.Hour)}")
+
+        plot.dispatch("pointercancel", js.Dynamic.literal())
+        assert(overlay.forall(node => !node.classList.contains("shown")))
+      }
+    }
+
+    test("Chart.render falls back to x = 0 when plot rect width is non-positive") {
+      withFakeDom() {
+        val start = Now - Window.Hour.spanMillis
+        val points = Vector(Point(start, 20d), Point(Now, 22d))
         val root = Chart.render(ChartData(points, Gauge.Temperature, Window.Hour, Now)).asInstanceOf[FakeNode]
-        val plot = root.findAll(_.attrs.get("class").contains("chart-plot")).headOption
-        val tip = root.findAll(_.attrs.get("class").contains("chart-tip")).headOption
-        assert(plot.isDefined && tip.isDefined)
+        val plot = root.findAll(_.attrs.get("class").contains("chart-plot")).head
+        val cross = root.findAll(_.attrs.get("class").contains("chart-cross")).head
+        val dot = root.findAll(_.attrs.get("class").contains("chart-dot")).head
+        val tip = root.findAll(_.attrs.get("class").contains("chart-tip")).head
 
-        plot.foreach(_.dispatch("pointermove", js.Dynamic.literal(clientX = 600d)))
-        assert(tip.exists(_.classList.contains("shown")))
+        Vector(0d, -25d).foreach { badWidth =>
+          plot.rectWidth = badWidth
+          plot.dispatch("pointermove", js.Dynamic.literal(clientX = 550d))
+          assert(cross.classList.contains("shown"))
+          assert(cross.attrs.get("style") == Some("left: 0%"))
+          assert(dot.attrs.get("style") == Some("left: 0%; top: 100%"))
+          assert(tip.textContent == s"20.0 °C, ${Chart.moment(start, Window.Hour)}")
+        }
+      }
+    }
 
-        plot.foreach(_.dispatch("pointercancel", js.Dynamic.literal()))
-        assert(tip.exists(node => !node.classList.contains("shown")))
+    test("Chart.render builds SVG grid lines, aria-label, and y/x axis labels") {
+      withFakeDom() {
+        val start = Now - Window.Hour.spanMillis
+        val points = Vector(Point(start, 20d), Point(Now, 22d))
+        val root = Chart.render(ChartData(points, Gauge.Temperature, Window.Hour, Now)).asInstanceOf[FakeNode]
+
+        val svg = root.findAll(_.tag == "svg").head
+        assert(svg.attrs.get("class") == Some("chart-shape"))
+        assert(svg.attrs.get("viewBox") == Some("0 0 600 220"))
+        assert(svg.attrs.get("role") == Some("img"))
+        assert(svg.attrs.get("aria-label") == Some("Temperature over the last 1 hour"))
+
+        val gridLines = svg.findAll(_.attrs.get("class").contains("chart-grid"))
+        assert(gridLines.map(_.attrs.get("d")) == Vector(Some("M0 55 L600 55"), Some("M0 110 L600 110"), Some("M0 165 L600 165")))
+        assert(gridLines.forall(_.attrs.get("vector-effect") == Some("non-scaling-stroke")))
+
+        val yLabels = root.findAll(_.attrs.get("class").contains("chart-y")).head.findAll(_.attrs.get("class").contains("chart-label"))
+        assert(yLabels.map(_.textContent) == Vector("22.0 °C", "20.0 °C"))
+
+        val xLabels = root.findAll(_.attrs.get("class").contains("chart-x")).head.findAll(_.attrs.get("class").contains("chart-label"))
+        assert(xLabels.map(_.textContent) == Vector(Chart.moment(start, Window.Hour), "now"))
+      }
+    }
+
+    test("Visuals.ring omits value arc for None and non-finite inputs and clamps finite lows to MinimumArc") {
+      withFakeDom() {
+        Vector(None, Some(Double.NaN), Some(Double.PositiveInfinity), Some(Double.NegativeInfinity)).foreach { missing =>
+          val ring = Visuals.ring("ring-large", Gauge.Temperature, missing).asInstanceOf[FakeNode]
+          assert(ring.findAll(_.attrs.get("class").contains("ring-track")).length == 1)
+          assert(ring.findAll(_.attrs.get("class").contains("ring-value")).isEmpty)
+          assert(ring.findAll(_.attrs.get("class").contains("ring-number")).head.textContent == "–")
+          assert(ring.findAll(_.attrs.get("class").contains("ring-unit")).head.textContent == "°C")
+          assert(ring.findAll(_.attrs.get("class").contains("ring-name")).head.textContent == "Temperature")
+        }
+
+        val belowLow = Visuals.ring("ring-large", Gauge.Temperature, Some(5d)).asInstanceOf[FakeNode]
+        val belowArc = belowLow.findAll(_.attrs.get("class").contains("ring-value"))
+        assert(belowArc.length == 1)
+        assert(belowArc.head.attrs.get("d") == Some(Arc.path(50d, 42d, 0.02)))
+        assert(belowLow.findAll(_.attrs.get("class").contains("ring-number")).head.textContent == "5.0")
+
+        val midpoint = Visuals.ring("ring-large", Gauge.Humidity, Some(50d)).asInstanceOf[FakeNode]
+        val midArc = midpoint.findAll(_.attrs.get("class").contains("ring-value"))
+        assert(midArc.length == 1)
+        assert(midArc.head.attrs.get("d") == Some(Arc.path(50d, 42d, 0.5)))
+        assert(midpoint.findAll(_.attrs.get("class").contains("ring-number")).head.textContent == "50")
       }
     }
 

@@ -648,4 +648,263 @@ object HomeFeedTest extends TestSuite:
         assert(settledOk == Some(Right(7)))
         assert(settledFail == Some(Left(LoadFailure(None))))
     }
+
+    test("synchronous NonFatal throw from rooms settles cleanly without escaping start and allows recovery") {
+      val hall = room("hall", 21.5)
+      var calls = 0
+      var registered = Vector.empty[Int]
+      var cleared = Vector.empty[Int]
+      var directSettled = Option.empty[Either[LoadFailure, Int]]
+
+      HomeLoad.onResult[Int](throw new RuntimeException("sync onResult boom"))(outcome => directSettled = Some(outcome))
+
+      val feed = HomeFeed(
+        _ => (),
+        FeedRuntime(
+          rooms = Some { () =>
+            calls += 1
+            if calls == 1 then throw new RuntimeException("sync rooms boom")
+            else Future.successful(Right(Vector(hall)))
+          },
+          history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+          clock = () => BaseNow,
+          setInterval = (_, _) => {
+            val id = registered.length + 1
+            registered = registered :+ id
+            id
+          },
+          clearInterval = id => cleared = cleared :+ id,
+        ),
+      )
+
+      feed.start()
+      assert(registered == Vector(1, 2))
+      assert(cleared.isEmpty)
+
+      flushMicrotasks()
+        .flatMap { _ =>
+          assert(directSettled == Some(Left(LoadFailure(None))))
+          assert(feed.state.status == LoadStatus.Failed(LoadFailure(None)))
+          assert(feed.state.rooms.isEmpty)
+          feed.refresh()
+          flushMicrotasks()
+        }
+        .map { _ =>
+          assert(feed.state.status == LoadStatus.Ready)
+          assert(feed.state.rooms == Vector(hall))
+          feed.stop()
+          assert(cleared == Vector(1, 2))
+        }
+    }
+
+    test("synchronous NonFatal throw from history loader does not drop sibling rooms' trend updates") {
+      val hall = room("hall")
+      val kitchen = room("kitchen")
+      val kitchenPoints = Vector(Point(BaseNow, 23d))
+
+      val feed = HomeFeed(
+        _ => (),
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(Vector(hall, kitchen)))),
+          history = Some { (r, _, _, _) =>
+            if r.id == hall.id then throw new RuntimeException("sync hall boom")
+            else Future.successful(Right(kitchenPoints))
+          },
+          clock = () => BaseNow,
+        ),
+      )
+
+      feed.refresh()
+      flushMicrotasks().map { _ =>
+        assert(feed.state.trends.get(kitchen.id) == Some(kitchenPoints))
+        assert(feed.state.trends.get(hall.id).isEmpty)
+      }
+    }
+
+    test("start clears refresh interval and suppresses cleanup errors when tick registration throws") {
+      val hall = room("hall")
+      var failTick = true
+      var nextId = 0
+      var cleared = Vector.empty[Int]
+      val primaryErr = new RuntimeException("tick setInterval boom")
+
+      val feed = HomeFeed(
+        _ => (),
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+          clock = () => BaseNow,
+          setInterval = (_, ms) => {
+            if failTick && ms == HomeFeed.TickMillis then throw primaryErr
+            nextId += 1
+            nextId
+          },
+          clearInterval = id => cleared = cleared :+ id,
+        ),
+      )
+
+      val caught =
+        try
+          feed.start()
+          None
+        catch case err: Throwable => Some(err)
+
+      assert(caught.contains(primaryErr))
+      assert(primaryErr.getSuppressed.isEmpty)
+      assert(cleared == Vector(1))
+
+      // Feed stayed stopped after rollback, so a later start succeeds cleanly
+      failTick = false
+      feed.start()
+      flushMicrotasks().map { _ =>
+        assert(feed.state.rooms == Vector(hall))
+        feed.stop()
+        assert(cleared == Vector(1, 2, 3))
+
+        // Cleanup failure during rollback is suppressed onto the primary throwable
+        val primary2 = new RuntimeException("tick boom 2")
+        val cleanupErr = new RuntimeException("clearInterval rollback boom")
+        var cleared2 = Vector.empty[Int]
+        val feed2 = HomeFeed(
+          _ => (),
+          FeedRuntime(
+            rooms = Some(() => Future.successful(Right(Vector(hall)))),
+            history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+            clock = () => BaseNow,
+            setInterval = (_, ms) => {
+              if ms == HomeFeed.TickMillis then throw primary2
+              else 10
+            },
+            clearInterval = id => {
+              cleared2 = cleared2 :+ id
+              throw cleanupErr
+            },
+          ),
+        )
+        val caught2 =
+          try
+            feed2.start()
+            None
+          catch case err: Throwable => Some(err)
+
+        assert(caught2.contains(primary2))
+        assert(cleared2 == Vector(10))
+        assert(primary2.getSuppressed.toVector == Vector(cleanupErr))
+      }
+    }
+
+    test("stop clears both intervals independently and suppresses a second clearInterval error") {
+      val hall = room("hall")
+
+      def buildFeed(
+          failRefreshClear: Option[Throwable],
+          failTickClear: Option[Throwable],
+          clearedOut: Int => Unit,
+      ): HomeFeed =
+        var nextId = 0
+        HomeFeed(
+          _ => (),
+          FeedRuntime(
+            rooms = Some(() => Future.successful(Right(Vector(hall)))),
+            history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+            clock = () => BaseNow,
+            setInterval = (_, _) => {
+              nextId += 1
+              nextId
+            },
+            clearInterval = id => {
+              clearedOut(id)
+              if id == 1 then failRefreshClear.foreach(throw _)
+              if id == 2 then failTickClear.foreach(throw _)
+            },
+          ),
+        )
+
+      // Refresh clear fails, tick clear succeeds -> tick is still cleared and refresh error propagates
+      val refreshErr1 = new RuntimeException("clear refresh boom")
+      var cleared1 = Vector.empty[Int]
+      val feed1 = buildFeed(Some(refreshErr1), None, id => cleared1 = cleared1 :+ id)
+      feed1.start()
+      val caught1 =
+        try
+          feed1.stop()
+          None
+        catch case err: Throwable => Some(err)
+      assert(caught1.contains(refreshErr1))
+      assert(cleared1 == Vector(1, 2))
+      assert(refreshErr1.getSuppressed.isEmpty)
+
+      // Both clears fail -> tick is still cleared, second error suppressed onto first, second stop is a no-op
+      val refreshErr2 = new RuntimeException("clear refresh boom 2")
+      val tickErr2 = new RuntimeException("clear tick boom 2")
+      var cleared2 = Vector.empty[Int]
+      val feed2 = buildFeed(Some(refreshErr2), Some(tickErr2), id => cleared2 = cleared2 :+ id)
+      feed2.start()
+      val caught2 =
+        try
+          feed2.stop()
+          None
+        catch case err: Throwable => Some(err)
+      assert(caught2.contains(refreshErr2))
+      assert(cleared2 == Vector(1, 2))
+      assert(refreshErr2.getSuppressed.toVector == Vector(tickErr2))
+
+      feed2.stop()
+      assert(cleared2 == Vector(1, 2))
+
+      flushMicrotasks()
+    }
+
+    test("stop resets trend cadence so the first successful refresh after restart reloads trends immediately") {
+      val hall = room("hall", 21d)
+      val trend1 = Vector(Point(BaseNow, 21d))
+      val trend2 = Vector(Point(BaseNow + 60000d, 22.5))
+      var historyCalls = 0
+      var nextId = 0
+
+      val feed = HomeFeed(
+        _ => (),
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some { (_, _, _, _) =>
+            historyCalls += 1
+            Future.successful(Right(if historyCalls == 1 then trend1 else trend2))
+          },
+          clock = () => BaseNow,
+          setInterval = (_, _) => {
+            nextId += 1
+            nextId
+          },
+          clearInterval = _ => (),
+        ),
+      )
+
+      feed.start()
+      flushMicrotasks()
+        .flatMap { _ =>
+          assert(historyCalls == 1)
+          assert(feed.state.trends.get(hall.id) == Some(trend1))
+          // Second refresh (cadence 1 % 5 != 0) skips trend fetch
+          feed.refresh()
+          flushMicrotasks()
+        }
+        .flatMap { _ =>
+          assert(historyCalls == 1)
+          // Stop -> Start resets refreshes = 0 so first refresh reloads trends immediately
+          feed.stop()
+          feed.start()
+          flushMicrotasks()
+        }
+        .flatMap { _ =>
+          assert(historyCalls == 2)
+          assert(feed.state.trends.get(hall.id) == Some(trend2))
+          // Next refresh after restart resumes normal cadence (1 % 5 != 0 -> skips trends)
+          feed.refresh()
+          flushMicrotasks()
+        }
+        .map { _ =>
+          assert(historyCalls == 2)
+          feed.stop()
+        }
+    }
   }

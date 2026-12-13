@@ -57,6 +57,7 @@ private[panel] object PanelTestSupport:
     var focusedWith: js.UndefOr[js.Dynamic] = js.undefined
     var focusCalls: Int = 0
     var replaceChildrenCalls: Int = 0
+    var rectWidth: Double = 600d
 
     def setAttribute(name: String, value: String): Unit =
       attrs(name) = value
@@ -100,7 +101,7 @@ private[panel] object PanelTestSupport:
       }
 
     def getBoundingClientRect(): js.Dynamic =
-      js.Dynamic.literal(left = 0d, width = 600d)
+      js.Dynamic.literal(left = 0d, width = rectWidth)
 
     def listenerCount(eventType: String): Int =
       listeners.get(eventType).map(_.length).getOrElse(0)

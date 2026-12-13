@@ -1,5 +1,6 @@
 package com.worxbend.chillmate.platform.scrape
 
+import wvlet.uni.control.Retry
 import wvlet.uni.http.ContentType
 import wvlet.uni.http.HttpAsyncChannel
 import wvlet.uni.http.HttpChannel
@@ -12,11 +13,13 @@ import wvlet.uni.http.HttpStatus
 import wvlet.uni.http.HttpSyncClient
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
+import wvlet.uni.io.IOPath
 import wvlet.uni.test.UniTest
 
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
+import java.io.UncheckedIOException
 import java.net.ConnectException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeoutException
@@ -373,6 +376,135 @@ class MetricsReadTest extends UniTest:
     val cycleB = new IOException("cycle-b", cycleA)
     cycleA.initCause(cycleB)
     assert(sendThrowing(cycleA) eq cycleA)
+  }
+
+  test("MetricsRead guards null StreamContent.openStream and fast-rejects declared-oversized content without reading") {
+    val nullEmpty = HttpContent.stream(null: InputStream, 0L, None)
+    assert(MetricsRead.fromContent(PlainText, nullEmpty) == ReadBody.Text(""))
+
+    val nullUnknownLength = HttpContent.stream(null: InputStream, -1L, None)
+    assert(MetricsRead.fromContent(PlainText, nullUnknownLength) == ReadBody.Text(""))
+
+    val nullAtCap = HttpContent.stream(null: InputStream, MetricsRead.MaxBodyBytes.toLong, None)
+    assert(MetricsRead.fromContent(PlainText, nullAtCap) == ReadBody.Text(""))
+
+    val nullOversized = HttpContent.stream(null: InputStream, MetricsRead.MaxBodyBytes.toLong + 1L, None)
+    assert(MetricsRead.fromContent(PlainText, nullOversized) == ReadBody.Invalid)
+
+    val readCalls = new AtomicInteger(0)
+    val streamClosed = new AtomicBoolean(false)
+    val unreadStream = new InputStream:
+      override def read(): Int =
+        val _ = readCalls.incrementAndGet()
+        'a'.toInt
+      override def read(buffer: Array[Byte], offset: Int, length: Int): Int =
+        val _ = readCalls.incrementAndGet()
+        1
+      override def close(): Unit = streamClosed.set(true)
+    val declaredOversizedStream = HttpContent.stream(unreadStream, MetricsRead.MaxBodyBytes.toLong + 1L, None)
+    assert(MetricsRead.fromContent(PlainText, declaredOversizedStream) == ReadBody.Invalid)
+    assert(readCalls.get() == 0)
+    assert(streamClosed.get())
+
+    val unknownLengthClosed = new AtomicBoolean(false)
+    val unknownLengthInput = new SizedStream(new AtomicInteger(MetricsRead.MaxBodyBytes + 1), unknownLengthClosed)
+    val unknownLengthOversized = HttpContent.stream(unknownLengthInput, -1L, None)
+    assert(MetricsRead.fromContent(PlainText, unknownLengthOversized) == ReadBody.Invalid)
+    assert(unknownLengthClosed.get())
+
+    val declaredOversizedNonStream = HttpContent.FileContent(
+      IOPath.of("/nonexistent-oversized-metrics"),
+      0L,
+      MetricsRead.MaxBodyBytes.toLong + 1L,
+      Some(ContentType.TextPlain),
+    )
+    assert(MetricsRead.fromContent(PlainText, declaredOversizedNonStream) == ReadBody.Invalid)
+  }
+
+  test("ScrapeHttpError unwraps multi-hop interruptions, transport errors, and nested HTTP/retry chains") {
+    val retryCtx = RetriableHubError.policy(0, 0, 1)
+
+    val multiHopInterrupted = new InterruptedException("stop")
+    val synthetic500Interrupted = HttpMaxRetryException(
+      Response(HttpStatus.InternalServerError_500),
+      retryCtx,
+      new RuntimeException("wrap", multiHopInterrupted),
+    )
+    assert(ScrapeHttpError.classify(synthetic500Interrupted) == ScrapeHttpError.Cause.Interrupted(multiHopInterrupted))
+    val syntheticInterruptedClient = failingClient(synthetic500Interrupted)
+    try
+      val _ = intercept[InterruptedException](MetricsRead.read(syntheticInterruptedClient, HubUrl))
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+
+    val statusInterrupted = new InterruptedException("status stop")
+    val statusWithNestedInterrupt = new HttpException(
+      "missing",
+      status = Some(HttpStatus.NotFound_404),
+      cause = new RuntimeException("wrap", statusInterrupted),
+    )
+    assert(ScrapeHttpError.classify(statusWithNestedInterrupt) == ScrapeHttpError.Cause.Interrupted(statusInterrupted))
+    val statusInterruptedClient = failingClient(statusWithNestedInterrupt)
+    try
+      val _ = intercept[InterruptedException](MetricsRead.read(statusInterruptedClient, HubUrl))
+      assert(Thread.currentThread().isInterrupted)
+    finally
+      val _ = Thread.interrupted()
+
+    val nestedIo = new IOException("reset")
+    val synthetic500UncheckedIo = HttpMaxRetryException(
+      Response(HttpStatus.InternalServerError_500),
+      retryCtx,
+      new UncheckedIOException(nestedIo),
+    )
+    assert(ScrapeHttpError.classify(synthetic500UncheckedIo) == ScrapeHttpError.Cause.Transport(nestedIo))
+    val uncheckedIoClient = failingClient(synthetic500UncheckedIo)
+    val _ = intercept[HttpMaxRetryException](MetricsRead.read(uncheckedIoClient, HubUrl))
+
+    val nestedTimeout = new TimeoutException("slow")
+    val synthetic500WrappedTimeout = HttpMaxRetryException(
+      Response(HttpStatus.InternalServerError_500),
+      retryCtx,
+      new RuntimeException("wrap", nestedTimeout),
+    )
+    assert(ScrapeHttpError.classify(synthetic500WrappedTimeout) == ScrapeHttpError.Cause.Transport(nestedTimeout))
+
+    val nested410 = HttpException("gone", HttpStatus.Gone_410)
+    val synthetic500Wrapped410 = HttpMaxRetryException(
+      Response(HttpStatus.InternalServerError_500),
+      retryCtx,
+      new RuntimeException("wrap", nested410),
+    )
+    assert(ScrapeHttpError.classify(synthetic500Wrapped410) == ScrapeHttpError.Cause.Status(410, nested410))
+    assert(MetricsRead.read(failingClient(synthetic500Wrapped410), HubUrl) == ReadBody.Status(410))
+
+    val statuslessIo = HttpException("conn failed", nestedIo)
+    assert(ScrapeHttpError.classify(statuslessIo) == ScrapeHttpError.Cause.Transport(nestedIo))
+    val statuslessIoClient = failingClient(statuslessIo)
+    val _ = intercept[HttpException](MetricsRead.read(statuslessIoClient, HubUrl))
+
+    val statuslessTimeout = HttpException("timed out", nestedTimeout)
+    assert(ScrapeHttpError.classify(statuslessTimeout) == ScrapeHttpError.Cause.Transport(nestedTimeout))
+
+    val statuslessWrappedIo = HttpException("wrapped io", new UncheckedIOException(nestedIo))
+    assert(ScrapeHttpError.classify(statuslessWrappedIo) == ScrapeHttpError.Cause.Transport(nestedIo))
+
+    val statuslessNestedHttp = HttpException("outer", nested410)
+    assert(ScrapeHttpError.classify(statuslessNestedHttp) == ScrapeHttpError.Cause.Status(410, nested410))
+    assert(MetricsRead.read(failingClient(statuslessNestedHttp), HubUrl) == ReadBody.Status(410))
+
+    val innerMaxRetry410 = HttpMaxRetryException(Response(HttpStatus.Gone_410), retryCtx, new Exception("gone"))
+    val statuslessNestedMaxRetry = HttpException("outer", innerMaxRetry410)
+    assert(ScrapeHttpError.classify(statuslessNestedMaxRetry) == ScrapeHttpError.Cause.Status(410, innerMaxRetry410))
+    assert(MetricsRead.read(failingClient(statuslessNestedMaxRetry), HubUrl) == ReadBody.Status(410))
+
+    val statuslessNestedRetryIo = HttpException("outer", Retry.MaxRetryException(retryCtx.nextRetry(nestedIo)))
+    assert(ScrapeHttpError.classify(statuslessNestedRetryIo) == ScrapeHttpError.Cause.Transport(nestedIo))
+
+    val statuslessNestedRetry410 = HttpException("outer", Retry.MaxRetryException(retryCtx.nextRetry(nested410)))
+    assert(ScrapeHttpError.classify(statuslessNestedRetry410) == ScrapeHttpError.Cause.Status(410, nested410))
+    assert(MetricsRead.read(failingClient(statuslessNestedRetry410), HubUrl) == ReadBody.Status(410))
   }
 
   private def trackedStream(throwOnClose: Boolean = false): (AtomicBoolean, HttpContent) =

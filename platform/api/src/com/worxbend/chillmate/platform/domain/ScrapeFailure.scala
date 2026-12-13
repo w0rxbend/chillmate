@@ -15,7 +15,10 @@ enum ScrapeFailure(val code: String, val detail: String):
       case ExpositionInvalid | SensorConflict => status.contains(ScrapeOutcome.UpstreamOk)
 
 object ScrapeFailure:
+  private val ByCode: Map[String, ScrapeFailure] =
+    values.iterator.map(failure => failure.code -> failure).toMap
+
   def isUpstreamErrorStatus(code: Int): Boolean =
     code >= 100 && code <= 599 && code != ScrapeOutcome.UpstreamOk
 
-  def fromCode(code: String): Option[ScrapeFailure] = values.find(_.code == code)
+  def fromCode(code: String): Option[ScrapeFailure] = ByCode.get(code)

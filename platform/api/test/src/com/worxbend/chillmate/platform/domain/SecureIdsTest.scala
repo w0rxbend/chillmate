@@ -28,6 +28,9 @@ class SecureIdsTest extends UniTest:
 
     assert(IdSource.hex(Array[Byte](0x00, 0x0f, 0x10, 0xff.toByte)) == "000f10ff")
     assert(IdSource.hex(Array.emptyByteArray) == "")
+    val allBytes = (0 until 256).map(_.toByte).toArray
+    val expectedAllHex = (0 until 256).map(value => f"$value%02x").mkString
+    assert(IdSource.hex(allBytes) == expectedAllHex)
   }
 
   test("IdPattern enforces exact minimum and maximum boundaries for every identifier kind") {

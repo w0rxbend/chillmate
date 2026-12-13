@@ -37,12 +37,8 @@ final class HubFetchGate(
   private def attempt(metricsUrl: String): HubFetch =
     try retry.run(readOnce(metricsUrl))
     catch
-      case interrupted: InterruptedException =>
-        rethrowInterrupted(interrupted)
-      case expired: Retry.MaxRetryException =>
-        ScrapeHttpError.classify(expired) match
-          case ScrapeHttpError.Cause.Interrupted(interrupted) => rethrowInterrupted(interrupted)
-          case _                                              => throw expired
+      case error @ (_: InterruptedException | _: Retry.MaxRetryException) =>
+        rethrowIfInterrupted(error)
 
   private def readOnce(metricsUrl: String): HubFetch =
     try
@@ -52,12 +48,8 @@ final class HubFetchGate(
         case ReadBody.Status(code) =>
           if ScrapeFailure.isUpstreamErrorStatus(code) then HubFetch.Status(code) else HubFetch.Unavailable
     catch
-      case interrupted: InterruptedException =>
-        rethrowInterrupted(interrupted)
-      case NonFatal(error) =>
-        ScrapeHttpError.classify(error) match
-          case ScrapeHttpError.Cause.Interrupted(interrupted) => rethrowInterrupted(interrupted)
-          case _                                              => throw error
+      case error: InterruptedException => rethrowIfInterrupted(error)
+      case NonFatal(error)             => rethrowIfInterrupted(error)
 
   private def failureOutcome(error: Throwable): HubFetch =
     ScrapeHttpError.classify(error) match
@@ -67,6 +59,15 @@ final class HubFetchGate(
         HubFetch.Status(code)
       case ScrapeHttpError.Cause.Transport(_) | ScrapeHttpError.Cause.Other(_) =>
         HubFetch.Unavailable
+
+  private def rethrowIfInterrupted(error: Throwable): Nothing =
+    error match
+      case interrupted: InterruptedException =>
+        rethrowInterrupted(interrupted)
+      case other =>
+        ScrapeHttpError.classify(other) match
+          case ScrapeHttpError.Cause.Interrupted(interrupted) => rethrowInterrupted(interrupted)
+          case _                                              => throw other
 
   private def rethrowInterrupted(interrupted: InterruptedException): Nothing =
     Thread.currentThread().interrupt()

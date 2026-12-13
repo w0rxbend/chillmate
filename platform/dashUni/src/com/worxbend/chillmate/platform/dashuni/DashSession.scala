@@ -20,15 +20,13 @@ object DashSession:
 
   def run(io: TerminalIO, load: () => DashView, tintTitle: String => String): Unit =
     if io.isTTY then Screen(io, load, tintTitle).loop()
-    else write(io, "", DashText.text(safeLoad(load)) + "\n", tintTitle)
+    else
+      io.write(DashText.text(safeLoad(load)) + "\n")
+      io.flush()
 
   private def safeLoad(load: () => DashView): DashView =
     try load()
     catch case NonFatal(defect) => DashView.fromDefect(defect)
-
-  private def write(io: TerminalIO, prefix: String, body: String, tintTitle: String => String): Unit =
-    io.write(prefix + tintFirst(body, tintTitle))
-    io.flush()
 
   private def tintFirst(body: String, tintTitle: String => String): String =
     val split = body.indexOf('\n')
@@ -90,4 +88,5 @@ object DashSession:
         !quit
 
     private def paint(view: DashView): Unit =
-      write(io, ClearHome, withKeys(view), tintTitle)
+      io.write(ClearHome + tintFirst(withKeys(view), tintTitle))
+      io.flush()

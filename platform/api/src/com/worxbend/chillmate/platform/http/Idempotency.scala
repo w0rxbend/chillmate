@@ -36,7 +36,13 @@ private[http] enum KeyOutcome:
 
 /** Idempotency-Key handling for POST. Each request owns its claimed key; nothing is shared between requests. */
 final class Idempotency(store: IdempotencyStore, clock: Clock):
-  /** Runs the effect with the claimed key, or answers from the key without running it. */
+  /** Runs `effect` with the claimed key, or replays/rejects from the existing key without running it.
+    *
+    * On normal return the caller owns settlement of any claimed key via `complete`, `abandonKey`, or a
+    * transactional `Idempotency.snapshot` write; thrown failures abandon the key automatically.
+    * Callers reading `request` inside `effect` must pass a re-readable (non-streaming) body because
+    * fingerprinting reads `request` before `effect` runs without substituting a buffered copy.
+    */
   def withKey(request: Request, requestId: String)(effect: Option[String] => Response): Response =
     withKeyOutcome(request, requestId)((key, _) => KeyOutcome.Persisted(effect(key)))
 
@@ -92,7 +98,17 @@ final class Idempotency(store: IdempotencyStore, clock: Clock):
 
   /** A claimed key that fails before it is completed is released, so a retry is not answered with ABORTED. */
   private def runClaimed(key: String, action: => KeyOutcome): Response =
-    try settle(Some(key), action)
+    guardWithAbandon(key)(action) match
+      case KeyOutcome.Persisted(response) => response
+      case KeyOutcome.Cache(response) =>
+        guardWithAbandon(key)(complete(Some(key), response))
+        response
+      case KeyOutcome.Release(response) =>
+        abandonKey(Some(key))
+        response
+
+  private def guardWithAbandon[A](key: String)(block: => A): A =
+    try block
     catch
       case interrupted: InterruptedException =>
         try abandonOnFailure(key, interrupted)
@@ -102,19 +118,11 @@ final class Idempotency(store: IdempotencyStore, clock: Clock):
         abandonOnFailure(key, failure)
         throw failure
 
-  private def settle(key: Option[String], outcome: KeyOutcome): Response =
-    outcome match
-      case KeyOutcome.Persisted(response) => response
-      case KeyOutcome.Cache(response) =>
-        complete(key, response)
-        response
-      case KeyOutcome.Release(response) =>
-        abandonKey(key)
-        response
-
   private def abandonOnFailure(key: String, failure: Throwable): Unit =
     try store.abandonIdempotency(key)
-    catch case NonFatal(cleanup) => failure.addSuppressed(cleanup)
+    catch
+      case NonFatal(cleanup) =>
+        if cleanup ne failure then failure.addSuppressed(cleanup)
 end Idempotency
 
 object Idempotency:

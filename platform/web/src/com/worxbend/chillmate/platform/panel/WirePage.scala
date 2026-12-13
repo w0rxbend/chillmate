@@ -1,7 +1,11 @@
 package com.worxbend.chillmate.platform.panel
 
 import wvlet.uni.json.JSON.JSONArray
+import wvlet.uni.json.JSON.JSONDouble
+import wvlet.uni.json.JSON.JSONLong
+import wvlet.uni.json.JSON.JSONNull
 import wvlet.uni.json.JSON.JSONObject
+import wvlet.uni.json.JSON.JSONString
 import wvlet.uni.json.JSON.JSONValue
 
 /** The list envelope every page document shares. Field names follow openapi.yaml. */
@@ -10,15 +14,23 @@ private[panel] trait WirePage[+A]:
 
   def next_page_token: Option[String]
 
-  /** Required JSON array property name on the top-level page object, if wire-decoded. */
-  def rowsField: Option[String] = None
+  /** Required JSON array property name on the top-level page object. */
+  def rowsField: String
 
-  /** True when decoded collections and required row fields are non-null. */
-  def isValidWire: Boolean = true
+  /** True when decoded collections and required row fields satisfy wire invariants. */
+  def isValidWire: Boolean
+
+  /** True when a raw JSON row object matches this page's row schema without Weaver coercion. */
+  def isValidRowJson(rawRow: JSONObject): Boolean
 
 private[panel] object WirePage:
+  private val NextPageTokenField = "next_page_token"
+
   def isValidDocument(page: WirePage[?], parsed: JSONValue): Boolean =
-    hasExpectedRowsField(parsed, page.rowsField) && hasValidToken(page.next_page_token) && page.isValidWire
+    page != null && hasValidToken(page.next_page_token) && page.isValidWire && hasValidEnvelope(page, parsed)
+
+  def nonEmptyString(value: String): Boolean =
+    value != null && value.nonEmpty
 
   def nonNullStrings(fields: String*): Boolean =
     fields.forall(_ != null)
@@ -26,16 +38,73 @@ private[panel] object WirePage:
   def validRows[A](rows: Seq[A])(isValidRow: A => Boolean): Boolean =
     rows != null && rows.forall(row => row != null && isValidRow(row))
 
+  def hasString(obj: JSONObject, field: String): Boolean =
+    hasRequiredField(obj, field) {
+      case JSONString(value) => value != null
+      case _                 => false
+    }
+
+  def hasNonEmptyString(obj: JSONObject, field: String): Boolean =
+    hasRequiredField(obj, field) {
+      case JSONString(value) => nonEmptyString(value)
+      case _                 => false
+    }
+
+  def hasStrings(obj: JSONObject, fields: String*): Boolean =
+    fields.forall(hasString(obj, _))
+
+  def hasFiniteNumber(obj: JSONObject, field: String): Boolean =
+    hasRequiredField(obj, field) {
+      case _: JSONLong       => true
+      case JSONDouble(value) => value.isFinite
+      case _                 => false
+    }
+
+  def hasValidObjectArray(obj: JSONObject, field: String)(isValidElement: JSONObject => Boolean): Boolean =
+    hasRequiredField(obj, field) {
+      case JSONArray(elements) => validObjectElements(elements, isValidElement)
+      case _                   => false
+    }
+
+  private def hasValidEnvelope(page: WirePage[?], parsed: JSONValue): Boolean =
+    parsed match
+      case envelope: JSONObject if envelope.v != null =>
+        hasValidRawToken(envelope) &&
+        nonEmptyString(page.rowsField) &&
+        hasValidPageRows(envelope, page)
+      case _ => false
+
+  private def hasValidPageRows(envelope: JSONObject, page: WirePage[?]): Boolean =
+    val expectedLength = page.rowsOnPage.length
+    hasRequiredField(envelope, page.rowsField) {
+      case JSONArray(elements) =>
+        elements != null && elements.length == expectedLength && validObjectElements(elements, page.isValidRowJson)
+      case _ => false
+    }
+
+  private def validObjectElements(
+      elements: IndexedSeq[JSONValue],
+      isValidElement: JSONObject => Boolean,
+  ): Boolean =
+    elements != null && elements.forall {
+      case element: JSONObject => element.v != null && isValidElement(element)
+      case _                   => false
+    }
+
+  private def hasValidRawToken(envelope: JSONObject): Boolean =
+    fieldValues(envelope, NextPageTokenField).forall {
+      case JSONString(value) => value != null
+      case _: JSONNull       => true
+      case _                 => false
+    }
+
   private def hasValidToken(token: Option[String]): Boolean =
     token != null && token.forall(_ != null)
 
-  private def hasExpectedRowsField(parsed: JSONValue, rowsField: Option[String]): Boolean =
-    rowsField.forall(field => hasJsonArray(parsed, field))
+  private def hasRequiredField(obj: JSONObject, field: String)(isValid: JSONValue => Boolean): Boolean =
+    val values = fieldValues(obj, field)
+    values.nonEmpty && values.forall(isValid)
 
-  private def hasJsonArray(parsed: JSONValue, field: String): Boolean =
-    parsed match
-      case envelope: JSONObject =>
-        envelope.get(field) match
-          case Some(_: JSONArray) => true
-          case _                  => false
-      case _ => false
+  private def fieldValues(obj: JSONObject, field: String): Seq[JSONValue] =
+    if obj == null || obj.v == null then Seq.empty
+    else obj.v.collect { case (key, value) if key == field => value }

@@ -316,6 +316,7 @@ object DashPageTest extends TestSuite:
             env.sheet,
             rooms = Some(() => Future.successful(Right(currentRooms))),
             history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+            clock = () => Now,
           )
           page.start()
           flushMicrotasks()
@@ -363,6 +364,7 @@ object DashPageTest extends TestSuite:
           env.sheet,
           rooms = Some(() => roomsPromise.future),
           history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+          clock = () => Now,
         )
         // stop before start is a no-op
         page.stop()
@@ -370,12 +372,14 @@ object DashPageTest extends TestSuite:
 
         page.start()
         assert(env.dialog.listenerCount("close") == 1)
+        assert(env.dialog.listenerCount("cancel") == 1)
         assert(env.dialog.listenerCount("click") == 1)
         assert(env.windowListenerCount("hashchange") == 1)
         assert(env.registeredIntervals.length == 2)
 
         page.stop()
         assert(env.dialog.listenerCount("close") == 0)
+        assert(env.dialog.listenerCount("cancel") == 0)
         assert(env.dialog.listenerCount("click") == 0)
         assert(env.windowListenerCount("hashchange") == 0)
         assert(env.clearedIntervals == Vector(1, 2))
@@ -392,10 +396,12 @@ object DashPageTest extends TestSuite:
             // Can start and stop again cleanly
             page.start()
             assert(env.dialog.listenerCount("close") == 1)
+            assert(env.dialog.listenerCount("cancel") == 1)
             assert(env.dialog.listenerCount("click") == 1)
             assert(env.windowListenerCount("hashchange") == 1)
             page.stop()
             assert(env.dialog.listenerCount("close") == 0)
+            assert(env.dialog.listenerCount("cancel") == 0)
             assert(env.dialog.listenerCount("click") == 0)
             assert(env.windowListenerCount("hashchange") == 0)
 
@@ -405,6 +411,7 @@ object DashPageTest extends TestSuite:
               env.shell,
               rooms = Some(() => tvPromise.future),
               history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+              clock = () => Now,
             )
             val beforeClear = env.clearedIntervals.length
             tv.start()
@@ -514,6 +521,7 @@ object DashPageTest extends TestSuite:
               if sheetRequests.length == 1 then inFlightHistory.future
               else Future.successful(Right(Vector(Point(Now, 88d))))
           },
+          clock = () => Now,
         )
 
         page.start()
@@ -577,6 +585,7 @@ object DashPageTest extends TestSuite:
             env.sheet,
             rooms = Some(() => Future.successful(Right(Vector(hall)))),
             history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+            clock = () => Now,
           )
           page.start()
           flushMicrotasks()
@@ -638,6 +647,7 @@ object DashPageTest extends TestSuite:
               Future.successful(Right(Vector(Point(Now, 40d + sheetHistoryCalls))))
             else Future.successful(Right(Vector(Point(Now, 21d))))
           },
+          clock = () => Now,
         )
 
         page.start()
@@ -681,6 +691,7 @@ object DashPageTest extends TestSuite:
           env.sheet,
           rooms = Some(() => Future.successful(Right(currentRooms))),
           history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+          clock = () => Now,
         )
         page.start()
         flushMicrotasks()
@@ -728,6 +739,7 @@ object DashPageTest extends TestSuite:
               historyCalls = historyCalls :+ (target.id, gauge, window)
             Future.successful(Right(Vector(Point(Now, 21d))))
           },
+          clock = () => Now,
         )
 
         page.start()
@@ -789,7 +801,7 @@ object DashPageTest extends TestSuite:
       }
     }
 
-    test("DashPage resets closingProgrammatically when dialog.close throws so later user close still clears room") {
+    test("DashPage restores dialogOpen when dialog.close throws so later user close still clears room") {
       val hall = room("hall")
       val loft = room("loft")
       val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Temperature, Window.Day))
@@ -803,6 +815,7 @@ object DashPageTest extends TestSuite:
           env.sheet,
           rooms = Some(() => Future.successful(Right(Vector(hall)))),
           history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+          clock = () => Now,
         )
         page.start()
         flushMicrotasks()
@@ -818,7 +831,7 @@ object DashPageTest extends TestSuite:
             assert(thrown == Some("close boom"))
             assert(env.dialog.open)
 
-            // Because closingProgrammatically was reset in catch, a subsequent user close clears selection and hash
+            // Because dialogOpen was restored to sheet.dialog.open in catch, a subsequent user close clears selection and hash
             env.dialog.close()
             flushMicrotasks()
           }
@@ -827,6 +840,594 @@ object DashPageTest extends TestSuite:
             assert(env.hash == closedHash)
             assert(env.replaceStateUrls.lastOption == Some(closedHash))
             page.stop()
+          }
+      }
+    }
+
+    test("DashPage.stop while open followed by same-turn and delayed start ignores stale async close") {
+      val hall = room("hall")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Temperature, Window.Day))
+      val closedHash = PanelHash.write(DashSelection(None, Gauge.Temperature, Window.Day))
+
+      def runSameTurnStart(): Future[Unit] =
+        val env = new FakePageEnv(initialHash = hallHash, asyncClose = true)
+        val secondLoad = Promise[Either[LoadFailure, Vector[Room]]]()
+        var roomCalls = 0
+        env.withGlobals {
+          val page = DashPage(
+            env.shell,
+            env.sheet,
+            rooms = Some { () =>
+              roomCalls += 1
+              if roomCalls == 1 then Future.successful(Right(Vector(hall)))
+              else secondLoad.future
+            },
+            history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+            clock = () => Now,
+          )
+          page.start()
+          flushMicrotasks()
+            .flatMap { _ =>
+              assert(env.dialog.open)
+              // stop queues an async 'close' event; same-turn start re-registers onClose before it fires
+              page.stop()
+              assert(!env.dialog.open)
+              page.start()
+              // Stale async 'close' runs while dialogOpen is false and !dialog.open -> must NOT clear hash
+              flushMicrotasks()
+            }
+            .flatMap { _ =>
+              assert(!env.dialog.open)
+              assert(env.hash == hallHash)
+              assert(env.replaceStateUrls.isEmpty)
+
+              secondLoad.success(Right(Vector(hall)))
+              flushMicrotasks()
+            }
+            .flatMap { _ =>
+              assert(env.dialog.open)
+              assert(env.hash == hallHash)
+              // Real user close now clears selection and hash
+              env.dialog.close()
+              flushMicrotasks()
+            }
+            .map { _ =>
+              assert(!env.dialog.open)
+              assert(env.hash == closedHash)
+              assert(env.replaceStateUrls.lastOption == Some(closedHash))
+              page.stop()
+            }
+        }
+
+      def runDelayedStart(): Future[Unit] =
+        val env = new FakePageEnv(initialHash = hallHash, asyncClose = true)
+        env.withGlobals {
+          val page = DashPage(
+            env.shell,
+            env.sheet,
+            rooms = Some(() => Future.successful(Right(Vector(hall)))),
+            history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+            clock = () => Now,
+          )
+          page.start()
+          flushMicrotasks()
+            .flatMap { _ =>
+              assert(env.dialog.open)
+              page.stop()
+              // Queued async 'close' fires while stopped (listener removed)
+              flushMicrotasks()
+            }
+            .flatMap { _ =>
+              assert(!env.dialog.open)
+              assert(env.hash == hallHash)
+              assert(env.replaceStateUrls.isEmpty)
+
+              page.start()
+              flushMicrotasks()
+            }
+            .flatMap { _ =>
+              assert(env.dialog.open)
+              // Subsequent user close works cleanly after delayed restart
+              env.dialog.close()
+              flushMicrotasks()
+            }
+            .map { _ =>
+              assert(!env.dialog.open)
+              assert(env.hash == closedHash)
+              assert(env.replaceStateUrls.lastOption == Some(closedHash))
+              page.stop()
+            }
+        }
+
+      runSameTurnStart().flatMap(_ => runDelayedStart())
+    }
+
+    test("DashPage async close-then-reopen race keeps dialog open and preserves user close ownership") {
+      val hall = room("hall")
+      val loft = room("loft")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Temperature, Window.Day))
+      val loftHash = PanelHash.write(DashSelection(Some(loft.id), Gauge.Temperature, Window.Day))
+      val closedHash = PanelHash.write(DashSelection(None, Gauge.Temperature, Window.Day))
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = true)
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+          clock = () => Now,
+        )
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(env.dialog.open)
+            // Switch hash to unloaded room -> closes dialog and queues async 'close'
+            env.hash = loftHash
+            env.dispatchWindow("hashchange")
+            assert(!env.dialog.open)
+
+            // Same turn, before async 'close' runs: reopen hall via room card click
+            val hallCard = env.roomsEl.findAll(_.attrs.get(Html.KeyAttribute).contains(s"room:${hall.id.value}")).head
+            hallCard.dispatch("click")
+            assert(env.dialog.open)
+            assert(env.hash == hallHash)
+
+            // Queued stale 'close' now fires while dialog is open -> must be ignored
+            flushMicrotasks()
+          }
+          .flatMap { _ =>
+            assert(env.dialog.open)
+            assert(env.hash == hallHash)
+            assert(!env.replaceStateUrls.contains(closedHash))
+
+            // Real subsequent native close still clears selection and hash
+            env.dialog.close()
+            flushMicrotasks()
+          }
+          .map { _ =>
+            assert(!env.dialog.open)
+            assert(env.hash == closedHash)
+            assert(env.replaceStateUrls.lastOption == Some(closedHash))
+            page.stop()
+          }
+      }
+    }
+
+    test("DashPage Escape cancel clears selection and hash synchronously before refresh or async close") {
+      val hall = room("hall")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Temperature, Window.Day))
+      val closedHash = PanelHash.write(DashSelection(None, Gauge.Temperature, Window.Day))
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = true)
+      var refreshFn: () => Unit = () => ()
+      var tickFn: () => Unit = () => ()
+      env.onSetInterval = (fn, idx) =>
+        if idx == 1 then refreshFn = fn
+        else if idx == 2 then tickFn = fn
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+          clock = () => Now,
+        )
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(env.dialog.open)
+            val showModalsBefore = env.dialog.showModalCalls
+            var prevented = false
+            env.dialog.dispatch("cancel", js.Dynamic.literal(preventDefault = () => prevented = true))
+
+            assert(prevented)
+            assert(!env.dialog.open)
+            assert(env.hash == closedHash)
+            assert(env.replaceStateUrls.lastOption == Some(closedHash))
+
+            // Immediate refresh and tick before async 'close' macrotask must not snap dialog back open
+            refreshFn()
+            tickFn()
+            flushMicrotasks().map(_ => showModalsBefore)
+          }
+          .map { showModalsBefore =>
+            assert(!env.dialog.open)
+            assert(env.dialog.showModalCalls == showModalsBefore)
+            assert(env.hash == closedHash)
+            page.stop()
+          }
+      }
+    }
+
+    test("DashPage ignores clicks on still-mounted room and sheet buttons after stop") {
+      val hall = room("hall")
+      val loft = room("loft")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Temperature, Window.Day))
+      var historyCalls = 0
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = false)
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall, loft)))),
+          history = Some { (_, _, _, _) =>
+            historyCalls += 1
+            Future.successful(Right(Vector(Point(Now, 21d))))
+          },
+          clock = () => Now,
+        )
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(env.dialog.open)
+            val loftCard = env.roomsEl.findAll(_.attrs.get(Html.KeyAttribute).contains(s"room:${loft.id.value}")).head
+            val closeBtn = env.liveEl.findAll(_.attrs.get(Html.KeyAttribute).contains("close")).head
+            val humBtn = env.chartEl.findAll(_.attrs.get(Html.KeyAttribute).contains("gauge:humidity")).head
+            val weekBtn = env.chartEl.findAll(_.attrs.get(Html.KeyAttribute).contains("window:7d")).head
+
+            page.stop()
+            val historyAfterStop = historyCalls
+            val showModalsAfterStop = env.dialog.showModalCalls
+            val liveAfterStop = env.liveEl.replaceChildrenCalls
+            val chartAfterStop = env.chartEl.replaceChildrenCalls
+
+            loftCard.dispatch("click")
+            humBtn.dispatch("click")
+            weekBtn.dispatch("click")
+            closeBtn.dispatch("click")
+
+            flushMicrotasks().map(_ => (historyAfterStop, showModalsAfterStop, liveAfterStop, chartAfterStop))
+          }
+          .map { (historyAfterStop, showModalsAfterStop, liveAfterStop, chartAfterStop) =>
+            assert(historyCalls == historyAfterStop)
+            assert(env.replaceStateUrls.isEmpty)
+            assert(env.hash == hallHash)
+            assert(!env.dialog.open)
+            assert(env.dialog.showModalCalls == showModalsAfterStop)
+            assert(env.liveEl.replaceChildrenCalls == liveAfterStop)
+            assert(env.chartEl.replaceChildrenCalls == chartAfterStop)
+          }
+      }
+    }
+
+    test("DashPage.start rolls back listeners, timers, and state on partial failure and suppresses cleanup errors") {
+      val hall = room("hall")
+      var shouldFail = true
+      val env = new FakePageEnv(initialHash = "", asyncClose = false)
+      env.onSetInterval = (_, idx) => if shouldFail && idx == 2 then throw new RuntimeException("startup boom")
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+          clock = () => Now,
+        )
+
+        // Force cleanup dialog.close() to throw too so rollback must suppress NonFatal cleanup errors
+        env.dialog.open = true
+        env.dialog.failNextClose = Some(new RuntimeException("cleanup boom"))
+
+        val thrown =
+          try
+            page.start()
+            None
+          catch case err: RuntimeException => Some(err.getMessage)
+
+        assert(thrown == Some("startup boom"))
+        assert(env.dialog.listenerCount("close") == 0)
+        assert(env.dialog.listenerCount("cancel") == 0)
+        assert(env.dialog.listenerCount("click") == 0)
+        assert(env.windowListenerCount("hashchange") == 0)
+        assert(env.clearedIntervals == Vector(1))
+
+        // After rollback to Stopped, a subsequent start succeeds cleanly
+        env.dialog.open = false
+        shouldFail = false
+        page.start()
+        flushMicrotasks().map { _ =>
+          assert(env.dialog.listenerCount("close") == 1)
+          assert(env.dialog.listenerCount("cancel") == 1)
+          assert(env.roomsEl.children.length == 1)
+          page.stop()
+        }
+      }
+    }
+
+    test("DashPage.start is idempotent when already running") {
+      val hall = room("hall")
+      var roomCalls = 0
+      val env = new FakePageEnv(initialHash = "", asyncClose = false)
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some { () =>
+            roomCalls += 1
+            Future.successful(Right(Vector(hall)))
+          },
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+          clock = () => Now,
+        )
+
+        page.start()
+        page.start()
+        flushMicrotasks().map { _ =>
+          assert(roomCalls == 1)
+          assert(env.dialog.listenerCount("close") == 1)
+          assert(env.dialog.listenerCount("cancel") == 1)
+          assert(env.dialog.listenerCount("click") == 1)
+          assert(env.windowListenerCount("hashchange") == 1)
+          assert(env.registeredIntervals == Vector(1, 2))
+          page.stop()
+        }
+      }
+    }
+
+    test("DashPage onHashChange retries failed chart on Retried and is a no-op on Unchanged") {
+      val hall = room("hall")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Humidity, Window.Day))
+      var humidityCalls = 0
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = false)
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some { (_, gauge, _, _) =>
+            if gauge == Gauge.Humidity then
+              humidityCalls += 1
+              if humidityCalls == 1 then Future.successful(Left(LoadFailure(Some(502))))
+              else Future.successful(Right(Vector(Point(Now, 48d))))
+            else Future.successful(Right(Vector(Point(Now, 21d))))
+          },
+          clock = () => Now,
+        )
+
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(humidityCalls == 1)
+            assert(env.chartEl.allText.contains("HTTP 502"))
+            val roomsBeforeRetry = env.roomsEl.replaceChildrenCalls
+
+            // Same hash while failed -> SelectOutcome.Retried
+            env.dispatchWindow("hashchange")
+            assert(env.roomsEl.replaceChildrenCalls == roomsBeforeRetry)
+            flushMicrotasks().map(_ => roomsBeforeRetry)
+          }
+          .flatMap { roomsBeforeRetry =>
+            assert(humidityCalls == 2)
+            assert(!env.chartEl.allText.contains("HTTP 502"))
+            assert(env.roomsEl.replaceChildrenCalls == roomsBeforeRetry)
+            assert(env.replaceStateUrls.isEmpty)
+
+            val liveBeforeUnchanged = env.liveEl.replaceChildrenCalls
+            val chartBeforeUnchanged = env.chartEl.replaceChildrenCalls
+
+            // Same hash while ready -> SelectOutcome.Unchanged
+            env.dispatchWindow("hashchange")
+            flushMicrotasks().map(_ => (roomsBeforeRetry, liveBeforeUnchanged, chartBeforeUnchanged))
+          }
+          .map { (roomsBeforeRetry, liveBeforeUnchanged, chartBeforeUnchanged) =>
+            assert(humidityCalls == 2)
+            assert(env.roomsEl.replaceChildrenCalls == roomsBeforeRetry)
+            assert(env.liveEl.replaceChildrenCalls == liveBeforeUnchanged)
+            assert(env.chartEl.replaceChildrenCalls == chartBeforeUnchanged)
+            page.stop()
+          }
+      }
+    }
+
+    test("DashPage sheet-only interactions do not rebuild rooms or summary slots") {
+      val hall = room("hall", temperature = 21d)
+      val loft = room("loft", temperature = 19d)
+      var refreshFn: () => Unit = () => ()
+      val env = new FakePageEnv(initialHash = "", asyncClose = false)
+      env.onSetInterval = (fn, idx) => if idx == 1 then refreshFn = fn
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall, loft)))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+          clock = () => Now,
+        )
+
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            val roomsAfterLoad = env.roomsEl.replaceChildrenCalls
+            val summaryAfterLoad = env.summaryEl.replaceChildrenCalls
+
+            val hallCard = env.roomsEl.findAll(_.attrs.get(Html.KeyAttribute).contains(s"room:${hall.id.value}")).head
+            hallCard.dispatch("click")
+            flushMicrotasks().map(_ => (roomsAfterLoad, summaryAfterLoad))
+          }
+          .flatMap { (roomsAfterLoad, summaryAfterLoad) =>
+            assert(env.dialog.open)
+            assert(env.roomsEl.replaceChildrenCalls == roomsAfterLoad)
+            assert(env.summaryEl.replaceChildrenCalls == summaryAfterLoad)
+
+            val humBtn = env.chartEl.findAll(_.attrs.get(Html.KeyAttribute).contains("gauge:humidity")).head
+            humBtn.dispatch("click")
+            flushMicrotasks().map(_ => (roomsAfterLoad, summaryAfterLoad))
+          }
+          .flatMap { (roomsAfterLoad, summaryAfterLoad) =>
+            val weekBtn = env.chartEl.findAll(_.attrs.get(Html.KeyAttribute).contains("window:7d")).head
+            weekBtn.dispatch("click")
+            flushMicrotasks().map(_ => (roomsAfterLoad, summaryAfterLoad))
+          }
+          .flatMap { (roomsAfterLoad, summaryAfterLoad) =>
+            env.hash = PanelHash.write(DashSelection(Some(loft.id), Gauge.Humidity, Window.Week))
+            env.dispatchWindow("hashchange")
+            flushMicrotasks().map(_ => (roomsAfterLoad, summaryAfterLoad))
+          }
+          .flatMap { (roomsAfterLoad, summaryAfterLoad) =>
+            val closeBtn = env.liveEl.findAll(_.attrs.get(Html.KeyAttribute).contains("close")).head
+            closeBtn.dispatch("click")
+            flushMicrotasks().map(_ => (roomsAfterLoad, summaryAfterLoad))
+          }
+          .flatMap { (roomsAfterLoad, summaryAfterLoad) =>
+            assert(!env.dialog.open)
+            assert(env.roomsEl.replaceChildrenCalls == roomsAfterLoad)
+            assert(env.summaryEl.replaceChildrenCalls == summaryAfterLoad)
+
+            // Feed refresh still performs a full repaint of rooms and summary
+            refreshFn()
+            flushMicrotasks().map(_ => (roomsAfterLoad, summaryAfterLoad))
+          }
+          .map { (roomsAfterLoad, summaryAfterLoad) =>
+            assert(env.roomsEl.replaceChildrenCalls > roomsAfterLoad)
+            assert(env.summaryEl.replaceChildrenCalls > summaryAfterLoad)
+            page.stop()
+          }
+      }
+    }
+
+    test("DashPage uses injected clock for clockEl, dayEl, and tickFn Live -> Late -> Silent freshness transitions") {
+      val t0 = new js.Date(2026, 11, 4, 9, 5, 0, 0).getTime()
+      var nowMillis = t0
+      val hall = roomWithReadings(
+        "hall",
+        Vector(Reading(Gauge.Temperature, 21.5, t0), Reading(Gauge.Age, 5d, t0)),
+      )
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Temperature, Window.Day))
+      var tickFn: () => Unit = () => ()
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = false)
+      env.onSetInterval = (fn, idx) => if idx == 2 then tickFn = fn
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(t0, 21.5))))),
+          clock = () => nowMillis,
+        )
+
+        page.start()
+        flushMicrotasks().map { _ =>
+          assert(env.clockEl.textContent == "09:05")
+          assert(env.dayEl.textContent == "Friday 4 December")
+          assert(env.roomsEl.children(0).classList.contains("live"))
+          assert(env.liveEl.allText.contains("Live"))
+
+          nowMillis = t0 + 10d * 60d * 1000d
+          tickFn()
+          assert(env.clockEl.textContent == "09:15")
+          assert(env.dayEl.textContent == "Friday 4 December")
+          assert(env.roomsEl.children(0).classList.contains("late"))
+          assert(env.liveEl.allText.contains("10 min ago"))
+
+          nowMillis = t0 + 35d * 60d * 1000d
+          tickFn()
+          assert(env.clockEl.textContent == "09:40")
+          assert(env.dayEl.textContent == "Friday 4 December")
+          assert(env.roomsEl.children(0).classList.contains("silent"))
+          assert(env.liveEl.allText.contains("No signal"))
+
+          page.stop()
+        }
+      }
+    }
+
+    test("synchronous NonFatal throw from history or PanelClock settles SheetTracker to Failed and allows retry") {
+      val hall = room("hall")
+      val rooms = Vector(hall)
+      val sel = DashSelection(Some(hall.id), Gauge.Temperature, Window.Day)
+      var calls = 0
+      var repaints = 0
+      var currentClock = Now
+
+      val tracker = SheetTracker(
+        DashSelection(None, Gauge.Temperature, Window.Day),
+        () => repaints += 1,
+        history = Some { (targetRoom, gauge, window, now) =>
+          calls += 1
+          calls match
+            case 1 => throw new RuntimeException("sync history boom")
+            case 2 => HomeLoad.historyWith(targetRoom, gauge, window, now)(_ => Future.successful(Right(Vector.empty)))
+            case _ => Future.successful(Right(Vector(Point(Now, 22.5))))
+        },
+        clock = () => currentClock,
+      )
+
+      tracker.onFeed(FeedState(rooms, Map.empty, LoadStatus.Ready, Some(Now), Now))
+      assert(tracker.select(sel, rooms) == SelectOutcome.SelectionChanged)
+
+      flushMicrotasks()
+        .flatMap { _ =>
+          // Sync throw from history settled to Failed instead of wedging in ChartLoad.InFlight
+          assert(tracker.snapshot.status == LoadStatus.Failed(LoadFailure(None)))
+          assert(repaints == 1)
+
+          // Retry via re-selection when clock produces NaN -> PanelClock.bounds throws RangeError synchronously
+          currentClock = Double.NaN
+          assert(tracker.select(sel, rooms) == SelectOutcome.Retried)
+          flushMicrotasks()
+        }
+        .flatMap { _ =>
+          assert(calls == 2)
+          assert(tracker.snapshot.status == LoadStatus.Failed(LoadFailure(None)))
+          assert(repaints == 2)
+
+          // Retry on next feed refresh recovers cleanly to Ready
+          currentClock = Now + 60000d
+          tracker.onFeed(FeedState(rooms, Map.empty, LoadStatus.Ready, Some(currentClock), currentClock))
+          flushMicrotasks()
+        }
+        .map { _ =>
+          assert(calls == 3)
+          assert(repaints == 3)
+          assert(tracker.snapshot.status == LoadStatus.Ready)
+          assert(tracker.snapshot.points == Vector(Point(Now, 22.5)))
+        }
+    }
+
+    test("DashPage.start settles synchronous NonFatal rooms throw cleanly without rolling back") {
+      val hall = room("hall", temperature = 21.5)
+      var calls = 0
+      var refreshFn: () => Unit = () => ()
+      val env = new FakePageEnv(initialHash = "", asyncClose = false)
+      env.onSetInterval = (fn, idx) => if idx == 1 then refreshFn = fn
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some { () =>
+            calls += 1
+            if calls == 1 then throw new RuntimeException("sync rooms boom")
+            else Future.successful(Right(Vector(hall)))
+          },
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21.5))))),
+          clock = () => Now,
+        )
+
+        page.start()
+        assert(env.dialog.listenerCount("close") == 1)
+        assert(env.registeredIntervals == Vector(1, 2))
+        assert(env.clearedIntervals.isEmpty)
+
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(env.statusEl.allText.contains("The rooms did not load."))
+            assert(env.roomsEl.children.isEmpty)
+            refreshFn()
+            flushMicrotasks()
+          }
+          .map { _ =>
+            assert(env.statusEl.allText.isEmpty)
+            assert(env.roomsEl.children.length == 1)
+            page.stop()
+            assert(env.clearedIntervals == Vector(1, 2))
           }
       }
     }

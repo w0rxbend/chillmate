@@ -31,6 +31,9 @@ private[panel] final case class LoadFailure(status: Option[Int])
   */
 private[panel] object PanelClient:
   private val MaxRetries: Int = 3
+  private val MinHttpStatus: Int = 100
+  private val MaxHttpStatus: Int = 599
+  private val HttpOkStatus: Int = 200
   private[panel] val MaxRows: Int = 20000
   private[panel] val MaxPages: Int = 200
   private val client = Http.client.withMaxRetry(MaxRetries).newAsyncClient
@@ -45,13 +48,14 @@ private[panel] object PanelClient:
     def completeFailure(error: Throwable): Unit = complete(outcome, Left(LoadFailure(statusOf(error))))
     try
       val stream = send(Request.get(url).withAccept("application/json"))
-        .map(response => complete(outcome, decodeResponse[A](response)))
-        .recover { case NonFatal(error) => completeFailure(error) }
-      RxRunner.runOnce(stream) {
+      val _ = RxRunner.runOnce(stream) {
+        case OnNext(response: Response) =>
+          try complete(outcome, decodeResponse[A](response))
+          catch case NonFatal(error) => completeFailure(error)
+        case OnNext(_)                  => complete(outcome, Left(LoadFailure(None)))
         case OnCompletion               => complete(outcome, Left(LoadFailure(None)))
         case OnFailure(NonFatal(error)) => completeFailure(error)
         case OnFailure(fatal)           => val _ = outcome.tryFailure(fatal)
-        case OnNext(_)                  => ()
       }
     catch case NonFatal(error) => completeFailure(error)
     outcome.future
@@ -117,7 +121,8 @@ private[panel] object PanelClient:
     acc.rows.length < limits.maxRows && acc.pagesRead < limits.maxPages
 
   private def decodeResponse[A](response: Response)(using Weaver[A]): Either[LoadFailure, A] =
-    if response.statusCode != 200 then Left(LoadFailure(Option.when(response.statusCode > 0)(response.statusCode)))
+    if response.statusCode != HttpOkStatus then
+      Left(LoadFailure(Option.when(isErrorStatus(response.statusCode))(response.statusCode)))
     else response.contentAsString.flatMap(decode[A]).toRight(LoadFailure(None))
 
   private def decode[A](text: String)(using weaver: Weaver[A]): Option[A] =
@@ -132,14 +137,42 @@ private[panel] object PanelClient:
       case page: WirePage[?] => WirePage.isValidDocument(page, parsed)
       case _                 => decoded != null
 
-  @tailrec
-  private def statusOf(error: Throwable): Option[Int] =
+  private def isErrorStatus(code: Int): Boolean =
+    code >= MinHttpStatus && code <= MaxHttpStatus && code != HttpOkStatus
+
+  private def isTransportError(error: Throwable): Boolean =
     error match
-      case http: HttpException => http.statusCode.filter(_ > 0)
-      case http: HttpMaxRetryException =>
-        http.getCause match
-          case _: js.JavaScriptException | _: IOException | _: TimeoutException => None
-          case inner: HttpException                                             => statusOf(inner)
-          case inner: HttpMaxRetryException if inner ne http                    => statusOf(inner)
-          case _ => Option(http.response).map(_.statusCode).filter(_ > 0)
-      case _ => None
+      case _: js.JavaScriptException | _: IOException | _: TimeoutException => true
+      case _                                                                => false
+
+  private def responseStatus(response: Response): Option[Int] =
+    Option(response).map(_.statusCode).filter(isErrorStatus)
+
+  private def httpStatus(http: HttpException): Option[Int] =
+    http.statusCode.filter(isErrorStatus).orElse(http.response.flatMap(responseStatus))
+
+  private def causeChain(start: Throwable): List[Throwable] =
+    @tailrec
+    def loop(current: Throwable, seen: List[Throwable]): List[Throwable] =
+      if current == null || seen.exists(_ eq current) then seen.reverse
+      else loop(current.getCause, current :: seen)
+
+    loop(start, Nil)
+
+  private def statusOf(error: Throwable): Option[Int] =
+    val chain = causeChain(error)
+    if chain.exists(isTransportError) then None
+    else statusFromChain(chain, retryFallback = None)
+
+  @tailrec
+  private def statusFromChain(remaining: List[Throwable], retryFallback: Option[Int]): Option[Int] =
+    remaining match
+      case Nil => retryFallback
+      case (http: HttpException) :: tail =>
+        httpStatus(http) match
+          case some @ Some(_) => some
+          case None           => statusFromChain(tail, retryFallback = None)
+      case (retry: HttpMaxRetryException) :: tail =>
+        statusFromChain(tail, responseStatus(retry.response).orElse(retryFallback))
+      case _ :: tail =>
+        statusFromChain(tail, retryFallback)

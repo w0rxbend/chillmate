@@ -1,5 +1,7 @@
 package com.worxbend.chillmate.platform.domain
 
+import java.util.HexFormat
+
 trait IdSource:
   def resourceId(): ResourceId
   def sensorToken(): String
@@ -12,4 +14,6 @@ object IdSource:
   val PageTokenBytes: Int = 32
   val RequestIdBytes: Int = 8
 
-  def hex(bytes: Array[Byte]): String = bytes.map(byte => f"${byte & 0xff}%02x").mkString
+  private val LowerHex: HexFormat = HexFormat.of()
+
+  def hex(bytes: Array[Byte]): String = LowerHex.formatHex(bytes)

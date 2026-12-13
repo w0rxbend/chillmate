@@ -5,16 +5,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
-import wvlet.uni.http.Http
 import wvlet.uni.http.HttpServer
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
-import wvlet.uni.rx.Cancelable
-import wvlet.uni.rx.OnCompletion
-import wvlet.uni.rx.OnFailure
-import wvlet.uni.rx.OnNext
-import wvlet.uni.rx.Rx
-import wvlet.uni.rx.RxRunner
 
 /** Concurrency state machine governing HTTP server bind, startup, and shutdown. */
 private[http] final class ServerLifecycle private (
@@ -29,7 +22,7 @@ private[http] final class ServerLifecycle private (
 
   def this(listenPort: Int, handler: Request => Response) =
     this(
-      () => ServerLifecycle.startHttpServer(listenPort, handler),
+      () => ServerReadiness.startHttpServer(listenPort, handler),
       PlatformServer.BindTimeoutSeconds,
       TimeUnit.SECONDS,
     )
@@ -126,7 +119,7 @@ private[http] final class ServerLifecycle private (
     catch case _: InterruptedException => Thread.currentThread().interrupt()
 
   private def finishOwnedStart(server: HttpServer, ready: CountDownLatch): Unit =
-    try ServerLifecycle.subscribeAndAwait(server, bindTimeout, bindTimeoutUnit)
+    try ServerReadiness.subscribeAndAwait(server, bindTimeout, bindTimeoutUnit)
     catch
       case interrupted: InterruptedException =>
         try
@@ -169,7 +162,7 @@ private[http] final class ServerLifecycle private (
       failure: Throwable,
   ): Boolean =
     try
-      ServerLifecycle.stopSuppressing(server, failure)
+      ServerReadiness.stopSuppressing(server, failure)
       completeRollback(stopped, ready)
     catch
       case fatal: Throwable =>
@@ -196,33 +189,37 @@ private[http] final class ServerLifecycle private (
     closed
 
   private def promoteRunning(server: HttpServer, ready: CountDownLatch): Unit =
-    val promoted = gate.synchronized {
+    val outcome = gate.synchronized {
       state.get match
         case Lifecycle.Starting(current, _) if current eq server =>
           state.set(Lifecycle.Running(server))
-          true
-        case Lifecycle.Idle | Lifecycle.Starting(_, _) | Lifecycle.RollingBack(_, _) | Lifecycle.Running(_) |
-            Lifecycle.Closing(_) | Lifecycle.Closed =>
-          false
+          PromoteOutcome.Promoted
+        case Lifecycle.Closing(_) | Lifecycle.Closed =>
+          PromoteOutcome.ClosedByPeer
+        case Lifecycle.Idle | Lifecycle.Starting(_, _) | Lifecycle.RollingBack(_, _) | Lifecycle.Running(_) =>
+          PromoteOutcome.Detached
     }
-    if promoted then ready.countDown()
-    else
-      val closedError = new IllegalStateException(ClosedMessage)
-      try ServerLifecycle.stopSuppressing(server, closedError)
-      finally ready.countDown()
-      throw closedError
+    outcome match
+      case PromoteOutcome.Promoted =>
+        ready.countDown()
+      case PromoteOutcome.ClosedByPeer =>
+        // close() transitioned Starting -> Closing and already owns server.stop() and ready.countDown().
+        throw new IllegalStateException(ClosedMessage)
+      case PromoteOutcome.Detached =>
+        val closedError = new IllegalStateException(ClosedMessage)
+        try ServerReadiness.stopSuppressing(server, closedError)
+        finally ready.countDown()
+        throw closedError
 
   private def throwClosedFailure(failure: Throwable): Nothing =
     failure match
-      case interrupted: InterruptedException => throw interrupted
-      case NonFatal(nonFatal)                => throw new IllegalStateException(ClosedMessage, nonFatal)
-      case fatal                             => throw fatal
+      case NonFatal(nonFatal) => throw new IllegalStateException(ClosedMessage, nonFatal)
+      case fatal              => throw fatal
 end ServerLifecycle
 
 private[http] object ServerLifecycle:
   private val ClosedMessage = "The server is closed."
   private val NotStartedMessage = "The server is not started."
-  private val BindTimeoutMessage = "The server did not bind."
 
   private enum Lifecycle:
     case Idle
@@ -248,6 +245,11 @@ private[http] object ServerLifecycle:
     case Closed
     case Detached
 
+  private enum PromoteOutcome:
+    case Promoted
+    case ClosedByPeer
+    case Detached
+
   private[http] def withBinder(
       bindServer: () => HttpServer,
       timeout: Long,
@@ -255,57 +257,5 @@ private[http] object ServerLifecycle:
   ): ServerLifecycle =
     new ServerLifecycle(bindServer, timeout, unit)
 
-  private def startHttpServer(listenPort: Int, handler: Request => Response): HttpServer =
-    Http.server
-      .withHost(PlatformServer.LoopbackHost)
-      .withPort(listenPort)
-      .withRxHandler(request => Rx.single(handler(request)))
-      .start()
-
   private[http] def awaitReady(server: HttpServer, timeout: Long, unit: TimeUnit): Unit =
-    try subscribeAndAwait(server, timeout, unit)
-    catch
-      case interrupted: InterruptedException =>
-        try stopSuppressing(server, interrupted)
-        finally Thread.currentThread().interrupt()
-        throw interrupted
-      case other: Throwable =>
-        stopSuppressing(server, other)
-        throw other
-
-  private def subscribeAndAwait(server: HttpServer, timeout: Long, unit: TimeUnit): Unit =
-    val latch = new CountDownLatch(1)
-    val bindFailure = new AtomicReference[Option[Throwable]](None)
-    val subscription = RxRunner.runOnce(server.whenReady) {
-      case OnNext(_) =>
-        latch.countDown()
-      case OnFailure(err) =>
-        val _ = bindFailure.compareAndSet(None, Some(err))
-        latch.countDown()
-      case OnCompletion => ()
-    }
-    try awaitBoundLatch(latch, bindFailure, timeout, unit)
-    catch
-      case primary: Throwable =>
-        cancelSuppressing(subscription, primary)
-        throw primary
-    subscription.cancel
-
-  private def awaitBoundLatch(
-      latch: CountDownLatch,
-      bindFailure: AtomicReference[Option[Throwable]],
-      timeout: Long,
-      unit: TimeUnit,
-  ): Unit =
-    if !latch.await(timeout, unit) then throw new IllegalStateException(BindTimeoutMessage)
-    bindFailure.get() match
-      case Some(failure) => throw failure
-      case None          => ()
-
-  private def cancelSuppressing(subscription: Cancelable, primary: Throwable): Unit =
-    try subscription.cancel
-    catch case NonFatal(secondary) => primary.addSuppressed(secondary)
-
-  private def stopSuppressing(server: HttpServer, primary: Throwable): Unit =
-    try server.stop()
-    catch case NonFatal(secondary) => primary.addSuppressed(secondary)
+    ServerReadiness.awaitReady(server, timeout, unit)

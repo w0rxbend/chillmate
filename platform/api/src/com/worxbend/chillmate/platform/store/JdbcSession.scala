@@ -72,6 +72,16 @@ private[store] final class JdbcSession(dataSource: DataSource):
   def execute(tx: JdbcSession.Tx, sql: String)(bind: PreparedStatement => Unit): Unit =
     val _ = update(tx, sql)(bind)
 
+  def executeBatch[A](tx: JdbcSession.Tx, sql: String, rows: Vector[A])(bind: (PreparedStatement, A) => Unit): Unit =
+    if rows.nonEmpty then
+      tx.withActiveStatement(sql) { statement =>
+        rows.foreach { row =>
+          bind(statement, row)
+          statement.addBatch()
+        }
+        val _ = statement.executeBatch()
+      }
+
   def withTextArray[A](tx: JdbcSession.Tx, values: Vector[String])(use: SqlArray => A): A =
     val array = tx.connection.createArrayOf("text", values.toArray[AnyRef])
     Using.resource(array)(use)(using JdbcSession.SqlArrayReleasable)
@@ -84,13 +94,11 @@ private[store] final class JdbcSession(dataSource: DataSource):
       tx.connection.commit()
       saved
     catch
-      case interrupted: InterruptedException =>
-        // Clear interrupt before rollback so JDBC cleanup runs uninterrupted; withOpenConnection restores it after close.
-        val _ = Thread.interrupted()
-        rollback(tx.connection, interrupted)
-        throw interrupted
       case error: Throwable =>
-        rollback(tx.connection, error)
+        // Clear interrupt before rollback so JDBC cleanup runs uninterrupted, then re-flag for withOpenConnection.
+        val wasInterrupted = clearInterrupt(error)
+        try rollback(tx.connection, error)
+        finally if wasInterrupted then Thread.currentThread().interrupt()
         throw error
 
   private def withConnection[A](body: JdbcSession.Tx => A): A =
@@ -113,16 +121,19 @@ private[store] final class JdbcSession(dataSource: DataSource):
       Using.resource(dataSource.getConnection()) { connection =>
         try use(connection)
         catch
-          case interrupted: InterruptedException =>
-            restoreInterrupt = true
-            val _ = Thread.interrupted()
-            throw interrupted
+          case error: Throwable =>
+            if clearInterrupt(error) then restoreInterrupt = true
+            throw error
       }
     catch
       case interrupted: InterruptedException =>
         restoreInterrupt = true
         throw interrupted
     finally if restoreInterrupt then Thread.currentThread().interrupt()
+
+  private def clearInterrupt(error: Throwable): Boolean =
+    // Call Thread.interrupted() first so the flag is cleared even when error is InterruptedException.
+    Thread.interrupted() || error.isInstanceOf[InterruptedException]
 
   private def rollback(connection: Connection, error: Throwable): Unit =
     try connection.rollback()

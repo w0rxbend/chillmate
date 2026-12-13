@@ -154,3 +154,110 @@ class DomainInvariantsTest extends UniTest:
     assert(ScrapeTimes(earlier, later, later).finished == later)
     val _ = intercept[IllegalArgumentException](ScrapeTimes(later, earlier, earlier))
   }
+
+  test("IdPattern and id factories safely reject null inputs without throwing NullPointerException") {
+    assert(!IdPattern.isHub(null))
+    assert(!IdPattern.isResource(null))
+    assert(!IdPattern.isSensorToken(null))
+    assert(!IdPattern.isSensor(null))
+    assert(!IdPattern.isPageToken(null))
+    assert(!IdPattern.isRequestId(null))
+    assert(!IdPattern.isIdempotencyKey(null))
+
+    assert(HubId.from(null).isEmpty)
+    assert(SensorId.from(null).isEmpty)
+    assert(ResourceId.from(null).isEmpty)
+
+    val _ = intercept[IllegalArgumentException](HubId.trusted(null))
+    val _ = intercept[IllegalArgumentException](SensorId.trusted(null))
+    val _ = intercept[IllegalArgumentException](SensorId.fromToken(null))
+    val _ = intercept[IllegalArgumentException](ResourceId.trusted(null))
+  }
+
+  test("StoredKey constructor, inFlight, State.Completed, and fromRow reject null fields") {
+    val fp = RequestFingerprint("POST", "/v1/hubs", "hub_id=hall", utf8("abc"))
+    val body = Some(utf8("body"))
+    val nullCases = Vector[(RequestFingerprint, Option[Int], Option[String], Option[Array[Byte]])](
+      (null, None, None, None),
+      (fp, null, None, None),
+      (fp, None, null, None),
+      (fp, Some(201), null, body),
+      (fp, Some(201), Some(null), body),
+    )
+    nullCases.foreach { (fingerprint, status, contentType, payload) =>
+      assert(StoredKey.fromRow(fingerprint, status, contentType, payload).isEmpty)
+      val _ = intercept[IllegalArgumentException](StoredKey(fingerprint, status, contentType, payload))
+    }
+
+    val _ = intercept[IllegalArgumentException](StoredKey.inFlight(null))
+    val _ = intercept[IllegalArgumentException](StoredKey.State.Completed(201, null, utf8("body")))
+    val _ = intercept[IllegalArgumentException](StoredKey.State.Completed(201, Some(null), utf8("body")))
+  }
+
+  test("GaugeSample and SampleRecord enforce finite Double values") {
+    val hub = HubId.trusted("hall")
+    val sensor = SensorId.fromHub(hub)
+    val sampleId = ResourceId.trusted("0123456789abcdefghij")
+    val scrapeId = ResourceId.trusted("0123456789abcdefghi0")
+
+    assert(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", -0.0).value == 0.0)
+    assert(SampleRecord(hub, sensor, sampleId, "mijia_temperature_celsius", 21.5, Now, scrapeId).value == 21.5)
+
+    Vector(Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity).foreach { nonFinite =>
+      val _ = intercept[IllegalArgumentException](
+        GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", nonFinite)
+      )
+      val _ = intercept[IllegalArgumentException](
+        SampleRecord(hub, sensor, sampleId, "mijia_temperature_celsius", nonFinite, Now, scrapeId)
+      )
+    }
+  }
+
+  test("ScrapeRecord enforces timestamp ordering and non-null timestamps") {
+    val hub = HubId.trusted("hall")
+    val scrapeId = ResourceId.trusted("0123456789abcdefghij")
+    val url = "http://127.0.0.1/metrics"
+    val earlier = Now
+    val later = Now.plusSeconds(5)
+
+    assert(ScrapeRecord(hub, scrapeId, earlier, earlier, url, ScrapeOutcome.Succeeded(1, 1)).finishedAt == earlier)
+    assert(ScrapeRecord(hub, scrapeId, earlier, later, url, ScrapeOutcome.Succeeded(1, 1)).finishedAt == later)
+
+    val _ = intercept[IllegalArgumentException](
+      ScrapeRecord(hub, scrapeId, later, earlier, url, ScrapeOutcome.Succeeded(1, 1))
+    )
+    val _ = intercept[IllegalArgumentException](
+      ScrapeRecord(hub, scrapeId, null, later, url, ScrapeOutcome.Succeeded(1, 1))
+    )
+    val _ = intercept[IllegalArgumentException](
+      ScrapeRecord(hub, scrapeId, earlier, null, url, ScrapeOutcome.Succeeded(1, 1))
+    )
+  }
+
+  test("HubRecord, ScrapeCommit, and ScrapeRecord validate MetricsUrl without leaking raw URL in error messages") {
+    val hub = HubId.trusted("hall")
+    val scrapeId = ResourceId.trusted("0123456789abcdefghij")
+    val times = ScrapeTimes(Now, Now, Now)
+    val outcome = ScrapeOutcome.Succeeded(0, 0)
+    val invalidUrls = Vector[String](
+      null,
+      "",
+      "https://127.0.0.1/metrics",
+      "http://127.0.0.1/other",
+      "http://user:topsecret@127.0.0.1/metrics",
+    )
+
+    invalidUrls.foreach { badUrl =>
+      val hubErr = intercept[IllegalArgumentException](HubRecord(hub, badUrl, Now, Now))
+      assert(hubErr.getMessage.contains("Invalid MetricsUrl."))
+      assert(!hubErr.getMessage.contains("topsecret"))
+
+      val commitErr = intercept[IllegalArgumentException](ScrapeCommit(hub, scrapeId, times, badUrl, Right(Vector.empty)))
+      assert(commitErr.getMessage.contains("Invalid MetricsUrl."))
+      assert(!commitErr.getMessage.contains("topsecret"))
+
+      val scrapeErr = intercept[IllegalArgumentException](ScrapeRecord(hub, scrapeId, Now, Now, badUrl, outcome))
+      assert(scrapeErr.getMessage.contains("Invalid MetricsUrl."))
+      assert(!scrapeErr.getMessage.contains("topsecret"))
+    }
+  }

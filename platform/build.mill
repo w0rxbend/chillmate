@@ -29,14 +29,14 @@ trait PlatformScala extends ScalaModule, WvletRepository:
     "-Werror",
   )
 
+// Pin JVM bytecode and standard-library APIs to Java 25 for JVM modules.
+trait JvmPlatformScala extends PlatformScala:
+  override def scalacOptions = super.scalacOptions() ++ Seq("-release:25")
+
   // JVM test modules that run on uni-test.
   trait UniTests extends ScalaTests, WvletRepository:
     def mvnDeps = super.mvnDeps() ++ Seq(mvn"org.wvlet.uni::uni-test:$UniVersion")
     def testFramework = "wvlet.uni.test.Framework"
-
-// Pin JVM bytecode and standard-library APIs to Java 25 for JVM modules.
-trait JvmPlatformScala extends PlatformScala:
-  override def scalacOptions = super.scalacOptions() ++ Seq("-release:25")
 
 object api extends JvmPlatformScala:
   def mvnDeps = Seq(
@@ -72,7 +72,10 @@ object dashUni extends JvmPlatformScala:
 
 object dashGlyphora extends JvmPlatformScala:
   def moduleDeps = Seq(dash)
-  def mvnDeps = Seq(mvn"com.worxbend::tui-dsl:$TuiVersion")
+  def mvnDeps = Seq(
+    mvn"org.wvlet.uni::uni:$UniVersion",
+    mvn"com.worxbend::tui-dsl:$TuiVersion"
+  )
 
   object test extends UniTests:
     override def mvnDeps = super.mvnDeps() ++ Seq(mvn"com.worxbend::tui-test:$TuiVersion")

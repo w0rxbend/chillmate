@@ -75,8 +75,8 @@ object QueryParams:
       decodedValue <- decodeComponent(value)
     yield (decodedName, decodedValue)
 
-  /** None when an escape is cut short, is not hex, or produces invalid UTF-8.
-    * A surrogate pair is encoded as one code point.
+  /** None when an escape is cut short, is not hex, contains an unpaired UTF-16 surrogate, or produces invalid UTF-8.
+    * A valid surrogate pair is encoded as one code point.
     */
   private def decodeComponent(raw: String): Option[String] =
     decodeFrom(raw, 0, new ByteArrayOutputStream).flatMap(StrictUtf8.decode)
@@ -96,13 +96,18 @@ object QueryParams:
           out.write(ch.toInt)
           decodeFrom(raw, index + 1, out)
         case _ =>
-          val width = Character.charCount(raw.codePointAt(index))
-          out.write(raw.substring(index, index + width).getBytes(StandardCharsets.UTF_8))
-          decodeFrom(raw, index + width, out)
+          val codePoint = raw.codePointAt(index)
+          if codePoint >= Character.MIN_SURROGATE.toInt && codePoint <= Character.MAX_SURROGATE.toInt then None
+          else
+            val width = Character.charCount(codePoint)
+            out.write(raw.substring(index, index + width).getBytes(StandardCharsets.UTF_8))
+            decodeFrom(raw, index + width, out)
 
-  /** Integer.parseInt also takes a sign, so "%+1" reads as 0x01. That quirk is kept on purpose. */
+  /** Integer.parseInt accepts a leading '+', so "%+1" reads as 0x01 (kept for compatibility).
+    * Leading '-' is rejected so negative escapes cannot wrap into high bytes via ByteArrayOutputStream.write.
+    */
   private def escapedByte(raw: String, index: Int): Option[Int] =
-    if index + 2 >= raw.length then None
+    if index + 2 >= raw.length || raw.charAt(index + 1) == '-' then None
     else
       try Some(Integer.parseInt(raw.substring(index + 1, index + 3), 16))
       catch case _: NumberFormatException => None

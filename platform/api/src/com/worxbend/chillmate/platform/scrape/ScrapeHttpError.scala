@@ -23,46 +23,28 @@ private[scrape] object ScrapeHttpError:
     case Status(code: Int, source: Throwable)
     case Other(cause: Option[Throwable])
 
+  private enum Step:
+    case Done(cause: Cause)
+    case Unwrap(next: Throwable)
+
   def classify(error: Throwable): Cause =
+    findInterrupted(error) match
+      case Some(interrupted) => Cause.Interrupted(interrupted)
+      case None              => unwrap(error)
+
+  def causeChainExists(root: Throwable)(predicate: Throwable => Boolean): Boolean =
+    findInCauseChain(root)(predicate).isDefined
+
+  def findInCauseChain(root: Throwable)(predicate: Throwable => Boolean): Option[Throwable] =
     val seen = new IdentityHashMap[Throwable, java.lang.Boolean]()
 
     @tailrec
-    def unwrap(current: Throwable): Cause =
-      if current == null || seen.put(current, java.lang.Boolean.TRUE) != null then
-        Cause.Other(None)
-      else
-        current match
-          case interrupted: InterruptedException =>
-            Cause.Interrupted(interrupted)
-          case transport @ (_: IOException | _: TimeoutException) =>
-            Cause.Transport(transport)
-          case expired: Retry.MaxRetryException =>
-            unwrap(expired.getCause)
-          case http: HttpMaxRetryException =>
-            http.getCause match
-              case cause @ (_: InterruptedException | _: IOException | _: TimeoutException |
-                  _: HttpMaxRetryException | _: HttpException | _: Retry.MaxRetryException) =>
-                unwrap(cause)
-              case other =>
-                validStatus(Option(http.response).map(_.statusCode)) match
-                  case Some(code) => Cause.Status(code, http)
-                  case None       => Cause.Other(Option(other))
-          case http: HttpException =>
-            http.getCause match
-              case interrupted: InterruptedException =>
-                Cause.Interrupted(interrupted)
-              case cause =>
-                validStatus(http.statusCode) match
-                  case Some(code) => Cause.Status(code, http)
-                  case None =>
-                    cause match
-                      case nested @ (_: HttpException | _: HttpMaxRetryException | _: Retry.MaxRetryException) =>
-                        unwrap(nested)
-                      case _ => Cause.Other(Some(http))
-          case other =>
-            Cause.Other(Some(other))
+    def walk(current: Throwable): Option[Throwable] =
+      if current == null || seen.put(current, java.lang.Boolean.TRUE) != null then None
+      else if predicate(current) then Some(current)
+      else walk(current.getCause)
 
-    unwrap(error)
+    walk(root)
 
   def closeErrorResponses(error: Throwable): Unit =
     val seen = new IdentityHashMap[Throwable, java.lang.Boolean]()
@@ -70,12 +52,7 @@ private[scrape] object ScrapeHttpError:
     @tailrec
     def walk(current: Throwable): Unit =
       if current != null && seen.put(current, java.lang.Boolean.TRUE) == null then
-        current match
-          case http: HttpMaxRetryException =>
-            Option(http.response).foreach(r => closeContent(r.content))
-          case http: HttpException =>
-            http.response.foreach(r => closeContent(r.content))
-          case _ => ()
+        closeResponseOf(current)
         walk(current.getCause)
 
     walk(error)
@@ -87,6 +64,67 @@ private[scrape] object ScrapeHttpError:
         catch
           case NonFatal(_) => () // Discard close errors on an already-rejected response stream.
       case _ => ()
+
+  private def unwrap(error: Throwable): Cause =
+    val seen = new IdentityHashMap[Throwable, java.lang.Boolean]()
+
+    @tailrec
+    def loop(current: Throwable): Cause =
+      if current == null || seen.put(current, java.lang.Boolean.TRUE) != null then
+        Cause.Other(None)
+      else
+        step(current, seen) match
+          case Step.Done(cause)  => cause
+          case Step.Unwrap(next) => loop(next)
+
+    loop(error)
+
+  private def step(current: Throwable, seen: IdentityHashMap[Throwable, java.lang.Boolean]): Step =
+    current match
+      case transport @ (_: IOException | _: TimeoutException) => Step.Done(Cause.Transport(transport))
+      case expired: Retry.MaxRetryException                   => Step.Unwrap(expired.getCause)
+      case http: HttpMaxRetryException                        => stepMaxRetry(http, seen)
+      case http: HttpException                                => stepHttpException(http)
+      case other                                              => Step.Done(Cause.Other(Some(other)))
+
+  private def stepMaxRetry(
+      http: HttpMaxRetryException,
+      seen: IdentityHashMap[Throwable, java.lang.Boolean],
+  ): Step =
+    findInCauseChain(http.getCause)(cause => !seen.containsKey(cause) && isUnwrappable(cause)) match
+      case Some(nested) => Step.Unwrap(nested)
+      case None =>
+        val cause = validStatus(Option(http.response).map(_.statusCode)) match
+          case Some(code) => Cause.Status(code, http)
+          case None       => Cause.Other(Option(http.getCause))
+        Step.Done(cause)
+
+  private def stepHttpException(http: HttpException): Step =
+    validStatus(http.statusCode) match
+      case Some(code) => Step.Done(Cause.Status(code, http))
+      case None =>
+        findInCauseChain(http.getCause)(isUnwrappable) match
+          case Some(nested) => Step.Unwrap(nested)
+          case None         => Step.Done(Cause.Other(Some(http)))
+
+  private def findInterrupted(root: Throwable): Option[InterruptedException] =
+    findInCauseChain(root) {
+      case _: InterruptedException => true
+      case _                       => false
+    }.collect { case interrupted: InterruptedException => interrupted }
+
+  private def isUnwrappable(cause: Throwable): Boolean =
+    cause match
+      case _: IOException | _: TimeoutException | _: HttpMaxRetryException | _: HttpException |
+          _: Retry.MaxRetryException =>
+        true
+      case _ => false
+
+  private def closeResponseOf(error: Throwable): Unit =
+    error match
+      case http: HttpMaxRetryException => Option(http.response).foreach(r => closeContent(r.content))
+      case http: HttpException         => http.response.foreach(r => closeContent(r.content))
+      case _                           => ()
 
   private def validStatus(status: Option[Int]): Option[Int] =
     status.filter(ScrapeFailure.isUpstreamErrorStatus)

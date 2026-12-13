@@ -359,4 +359,53 @@ object DashLogicTest extends TestSuite:
       assert(win.endMillis == Now + 180000d)
       assert(win.startMillis == Now + 180000d - Window.Day.spanMillis)
     }
+    test("Series.downsample preserves exact epoch-ms averages across >5,004 points in one bucket") {
+      val count = 10_000
+      val dense = (0 until count).iterator.map { i =>
+        Point(Now + i.toDouble, if i % 2 == 0 then 20d else 21d)
+      }.toVector :+ Point(Now + 3_600_000d, 25d)
+      val sampled = Series.downsample(dense, 2)
+      assert(sampled == Vector(Point(Now + 4999.5, 20.5), Point(Now + 3_600_000d, 25d)))
+    }
+    test("Series.stats skips non-finite values and returns None when none remain") {
+      val mixed = Vector(
+        Point(1d, Double.NaN),
+        Point(2d, 18d),
+        Point(3d, Double.PositiveInfinity),
+        Point(4d, 22d),
+        Point(5d, Double.NegativeInfinity),
+      )
+      assert(Series.stats(mixed) == Some(SeriesStats(18d, 22d, 20d)))
+
+      val nonFiniteOnly = Vector(
+        Point(1d, Double.NaN),
+        Point(2d, Double.PositiveInfinity),
+        Point(3d, Double.NegativeInfinity),
+      )
+      assert(Series.stats(nonFiniteOnly).isEmpty)
+    }
+    test("PlotDomain.x/y guard non-finite dimensions and Plot.nearest returns None for non-finite x") {
+      val domain = PlotDomain(100d, 200d, 10d, 20d)
+      val zeroSpanDomain = PlotDomain(100d, 100d, 10d, 10d)
+      Vector(Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity).foreach { badDim =>
+        assert(domain.x(150d, badDim) == 0d)
+        assert(domain.y(15d, badDim) == 0d)
+        assert(zeroSpanDomain.y(10d, badDim) == 0d)
+        assert(domain.y(Double.NaN, badDim) == 0d)
+      }
+
+      val points = Vector(Point(100d, 10d), Point(150d, 15d), Point(200d, 20d))
+      assert(Plot.nearest(points, domain, Double.NaN, 600d).isEmpty)
+      assert(Plot.nearest(points, domain, Double.PositiveInfinity, 600d).isEmpty)
+      assert(Plot.nearest(points, domain, Double.NegativeInfinity, 600d).isEmpty)
+    }
+    test("Gauge.of and Window.All/parse resolve cached enum lookups in order") {
+      assert(Gauge.of("mijia_temperature_celsius") == Some(Gauge.Temperature))
+      assert(Gauge.of("mijia_reading_age_seconds") == Some(Gauge.Age))
+      assert(Gauge.of("unknown_metric").isEmpty)
+      assert(Window.All == Vector(Window.Hour, Window.Day, Window.Week))
+      assert(Window.All.map(w => Window.parse(Some(w.wire))) == Window.All)
+      assert(Window.parse(Some("invalid")) == Window.Day)
+      assert(Window.parse(None) == Window.Day)
+    }
   }

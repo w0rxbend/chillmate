@@ -7,9 +7,14 @@ private[panel] enum Window(val wire: String, val spanMillis: Double, val label: 
   case Week extends Window("7d", WindowSpan.WeekMillis, "7 days")
 
 private[panel] object Window:
+  /** All chart windows in display order. */
+  val All: Vector[Window] = values.toVector
+
+  private val ByWire: Map[String, Window] = All.iterator.map(w => w.wire -> w).toMap
+
   /** An absent or unknown value is 24 hours. */
   def parse(raw: Option[String]): Window =
-    raw.flatMap(wire => values.find(_.wire == wire)).getOrElse(Day)
+    raw.flatMap(ByWire.get).getOrElse(Day)
 
 private object WindowSpan:
   val HourMillis: Double = 3600000d

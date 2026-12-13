@@ -10,4 +10,5 @@ final case class SampleRecord(
     value: Double,
     observedAt: Instant,
     scrapeId: ResourceId,
-)
+):
+  require(value.isFinite, "Sample value must be finite.")

@@ -40,7 +40,9 @@ final class Paging(store: CursorStore, ids: IdSource, clock: Clock):
   ): Either[Response, Option[A]] =
     resolveCursor(token, listing, requestId).flatMap(rawKey => decode(rawKey, requestId))
 
-  /** Slices one page from `rows` (one lookahead row signals another page), persists the next cursor if needed, and encodes the list response. */
+  /** Slices one page from `rows` (a lookahead row signals another page), persists the next cursor if needed,
+    * and encodes the list response. Requires `pageSize > 0`.
+    */
   def issuePageResponse[A](rows: Vector[A], pageSize: Int, listing: Listing)(
       sortKey: A => String,
       encode: A => JSONValue,

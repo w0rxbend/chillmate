@@ -13,7 +13,7 @@ object TimeText:
 
   /** None for text that does not match strict RFC 3339 (uppercase T and Z, no leap second). */
   def read(raw: String): Option[Instant] =
-    if !rfc3339.matches(raw) then None
-    else
+    if raw != null && rfc3339.matches(raw) then
       try Some(OffsetDateTime.parse(raw).toInstant)
       catch case _: DateTimeParseException => None
+    else None

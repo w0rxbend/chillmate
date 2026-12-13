@@ -52,9 +52,10 @@ final class PlatformServer(
         route.resolve(request.method) match
           case RouteResolution.MethodNotAllowed(allow) => Outcome(None, Problems.methodNotAllowed(requestId, allow))
           case RouteResolution.InvalidPathId(name)     => Outcome(None, badPathId(name, requestId))
-          case RouteResolution.Matched(endpoint)       => Outcome(Some(endpoint), handle(endpoint, request, requestId))
+          case RouteResolution.Matched(endpoint) =>
+            Outcome(Some(endpoint), invokeEndpoint(endpoint, request, requestId))
 
-  private def handle(endpoint: Endpoint, request: Request, requestId: String): Response =
+  private def invokeEndpoint(endpoint: Endpoint, request: Request, requestId: String): Response =
     endpoint match
       case Endpoint.ListHubs                   => hubHandlers.listHubs(request, requestId)
       case Endpoint.CreateHub                  => hubHandlers.createHub(request, requestId)

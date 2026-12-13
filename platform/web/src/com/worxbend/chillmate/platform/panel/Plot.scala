@@ -4,14 +4,14 @@ package com.worxbend.chillmate.platform.panel
 private[panel] final case class PlotDomain(startMillis: Double, endMillis: Double, low: Double, high: Double):
   def x(atMillis: Double, width: Double): Double =
     val span = endMillis - startMillis
-    if width <= 0d || span <= 0d || !atMillis.isFinite || !span.isFinite then 0d
+    if !width.isFinite || width <= 0d || !span.isFinite || span <= 0d || !atMillis.isFinite then 0d
     else Plot.clamp((atMillis - startMillis) / span * width, 0d, width)
 
   /** Higher values sit nearer the top of the box. */
   def y(value: Double, height: Double): Double =
     val span = high - low
-    if height <= 0d then 0d
-    else if span <= 0d || !value.isFinite || !span.isFinite then height / 2
+    if !height.isFinite || height <= 0d then 0d
+    else if !span.isFinite || span <= 0d || !value.isFinite then height / 2
     else Plot.clamp(height - (value - low) / span * height, 0d, height)
 
 /** Precomputed SVG path text and isolated single-point runs from one run-splitting pass. */
@@ -112,7 +112,8 @@ private[panel] object Plot:
 
   /** The point closest in time to x, for the chart's hover. */
   def nearest(points: Vector[Point], domain: PlotDomain, x: Double, width: Double): Option[Point] =
-    points.minByOption(point => math.abs(domain.x(point.atMillis, width) - x))
+    if !x.isFinite then None
+    else points.minByOption(point => math.abs(domain.x(point.atMillis, width) - x))
 
   def clamp(value: Double, min: Double, max: Double): Double =
     if !value.isFinite then min else math.min(max, math.max(min, value))

@@ -1,5 +1,6 @@
 package com.worxbend.chillmate.platform.panel
 
+import scala.annotation.tailrec
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.util.Failure
@@ -43,11 +44,14 @@ private[panel] object HomeLoad:
     val query = SampleQuery(room.hub, room.id, gauge, PanelClock.bounds(window, nowMillis))
     fetchSamples(query).map(_.map(Series.of))
 
-  /** Settles a loader Future, mapping non-fatal transport failures to Left(LoadFailure(None)). */
-  def onResult[A](future: Future[Either[LoadFailure, A]])(
+  /** Evaluates and settles a loader Future, mapping non-fatal sync or async failures to Left(LoadFailure(None)). */
+  def onResult[A](future: => Future[Either[LoadFailure, A]])(
       callback: Either[LoadFailure, A] => Unit
   )(using ExecutionContext): Unit =
-    future.onComplete {
+    val settled =
+      try future
+      catch case NonFatal(err) => Future.failed(err)
+    settled.onComplete {
       case Success(outcome)     => callback(outcome)
       case Failure(NonFatal(_)) => callback(Left(LoadFailure(None)))
       case Failure(_)           => ()
@@ -61,4 +65,16 @@ private[panel] object HomeLoad:
 
   /** The first failure, or every value. */
   private def sequence[A](outcomes: Vector[Either[LoadFailure, A]]): Either[LoadFailure, Vector[A]] =
-    outcomes.collectFirst { case Left(failure) => failure }.toLeft(outcomes.collect { case Right(value) => value })
+    val collected = Vector.newBuilder[A]
+
+    @tailrec
+    def loop(index: Int): Either[LoadFailure, Vector[A]] =
+      if index >= outcomes.length then Right(collected.result())
+      else
+        outcomes(index) match
+          case Left(failure) => Left(failure)
+          case Right(found)  =>
+            collected += found
+            loop(index + 1)
+
+    loop(0)

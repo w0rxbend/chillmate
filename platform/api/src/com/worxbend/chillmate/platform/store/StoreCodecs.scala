@@ -31,16 +31,16 @@ private[store] object StoreCodecs:
     HubRecord(
       HubId.trusted(rows.getString(1)),
       MetricsUrl.trusted(rows.getString(2)),
-      instant(rows, 3),
-      instant(rows, 4),
+      instant(rows, 3, "create_time"),
+      instant(rows, 4, "update_time"),
     )
 
   def readSensor(rows: ResultSet): SensorRecord =
     SensorRecord(
       HubId.trusted(rows.getString(1)),
       SensorId.trusted(rows.getString(2)),
-      rows.getString(3),
-      rows.getString(4),
+      requiredString(rows, 3, "display_name"),
+      requiredString(rows, 4, "mac"),
     )
 
   def readSample(hubId: HubId, sensorId: SensorId)(rows: ResultSet): SampleRecord =
@@ -48,9 +48,9 @@ private[store] object StoreCodecs:
       hubId,
       sensorId,
       ResourceId.trusted(rows.getString(2)),
-      rows.getString(3),
+      requiredString(rows, 3, "metric"),
       rows.getDouble(4),
-      instant(rows, 1),
+      instant(rows, 1, "observed_at"),
       ResourceId.trusted(rows.getString(5)),
     )
 
@@ -71,8 +71,8 @@ private[store] object StoreCodecs:
     ScrapeRecord(
       HubId.trusted(rows.getString(2)),
       ResourceId.trusted(scrapeId),
-      instant(rows, 1),
-      instant(rows, 5),
+      instant(rows, 1, "started_at"),
+      instant(rows, 5, "finished_at"),
       MetricsUrl.trusted(rows.getString(6)),
       outcome,
     )
@@ -81,14 +81,22 @@ private[store] object StoreCodecs:
     val bodySha256 = Option(rows.getBytes(4)).getOrElse(
       throw IllegalStateException("Stored idempotency key is missing its body digest.")
     )
-    val fingerprint =
-      RequestFingerprint(rows.getString(1), rows.getString(2), rows.getString(3), bodySha256)
+    val fingerprint = RequestFingerprint(
+      requiredString(rows, 1, "method"),
+      requiredString(rows, 2, "path"),
+      requiredString(rows, 3, "raw_query"),
+      bodySha256,
+    )
     StoredKey
       .fromRow(fingerprint, optionalInt(rows, 5), optionalString(rows, 6), Option(rows.getBytes(7)))
       .getOrElse(throw IllegalStateException("Stored idempotency key has an inconsistent response state."))
 
   def readCursor(rows: ResultSet): PageCursor =
-    PageCursor(rows.getString(1), rows.getString(2), rows.getString(3))
+    PageCursor(
+      requiredString(rows, 1, "list_name"),
+      requiredString(rows, 2, "fingerprint"),
+      requiredString(rows, 3, "sort_key"),
+    )
 
   def bindSensor(hubId: HubId, sensorId: SensorId)(statement: PreparedStatement): Unit =
     statement.setString(1, hubId.value)
@@ -233,8 +241,15 @@ private[store] object StoreCodecs:
       case Some(_) => statement.setString(index, "1")
       case None    => statement.setNull(index, Types.VARCHAR)
 
-  private def instant(rows: ResultSet, index: Int): Instant =
-    rows.getObject(index, classOf[OffsetDateTime]).toInstant
+  private def instant(rows: ResultSet, index: Int, column: String): Instant =
+    Option(rows.getObject(index, classOf[OffsetDateTime]))
+      .map(_.toInstant)
+      .getOrElse(throw IllegalStateException(s"Stored row is missing required timestamp column $column."))
+
+  private def requiredString(rows: ResultSet, index: Int, column: String): String =
+    Option(rows.getString(index)).getOrElse(
+      throw IllegalStateException(s"Stored row is missing required column $column.")
+    )
 
   private def optionalString(rows: ResultSet, index: Int): Option[String] =
     Option(rows.getString(index))

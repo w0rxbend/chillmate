@@ -851,6 +851,58 @@ class IdempotencyTest extends UniTest:
     assert(sameBytes(cached, replayed))
   }
 
+  test("KeyOutcome.Release abandons at most once on cleanup failure and avoids self-suppression") {
+    val releaseFailure = new IllegalStateException("release abandon failed")
+    val releaseStore = new FailingAbandonStore(new MemoryReadingStore(new SequenceIds), releaseFailure)
+    val releaseIdempotency = new Idempotency(releaseStore, ApiFixture.clock)
+    val releaseReq = createHub("rel-fail", Some(FirstKey))
+    val caughtRelease = intercept[IllegalStateException] {
+      val _ = releaseIdempotency.withKeyOutcome(releaseReq, "req-rel-fail") { (_, _) =>
+        KeyOutcome.Release(Problems.shed("req-rel-fail"))
+      }
+    }
+    assert(caughtRelease eq releaseFailure)
+    assert(caughtRelease.getSuppressed.isEmpty)
+    assert(releaseStore.abandonCalls.get() == 1)
+
+    // Same exception instance thrown by action and abandonOnFailure must not trigger self-suppression.
+    val sharedFailure = new IllegalStateException("shared store failure")
+    val sharedStore = new FailingAbandonStore(new MemoryReadingStore(new SequenceIds), sharedFailure)
+    val sharedIdempotency = new Idempotency(sharedStore, ApiFixture.clock)
+    val sharedReq = createHub("shared-fail", Some(SecondKey))
+    val caughtShared = intercept[IllegalStateException] {
+      val _ = sharedIdempotency.withKeyOutcome(sharedReq, "req-shared-fail")((_, _) => throw sharedFailure)
+    }
+    assert(caughtShared eq sharedFailure)
+    assert(caughtShared.getSuppressed.isEmpty)
+    assert(sharedStore.abandonCalls.get() == 1)
+
+    // KeyOutcome.Cache abandons the key once if completeIdempotency throws so a retry can proceed.
+    val cacheFailure = new IllegalStateException("complete failed")
+    val baseCacheStore = new MemoryReadingStore(new SequenceIds)
+    val cacheAbandons = new AtomicInteger(0)
+    val failingCacheStore = new IdempotencyStore:
+      def claimIdempotency(request: IdempotencyRequest): IdempotencyClaim = baseCacheStore.claimIdempotency(request)
+      def abandonIdempotency(key: String): Unit =
+        val _ = cacheAbandons.incrementAndGet()
+        baseCacheStore.abandonIdempotency(key)
+      def completeIdempotency(write: IdempotencyWrite): Unit = throw cacheFailure
+    val cacheIdempotency = new Idempotency(failingCacheStore, ApiFixture.clock)
+    val cacheReq = createHub("cache-fail", Some(FirstKey))
+    val caughtCache = intercept[IllegalStateException] {
+      val _ = cacheIdempotency.withKeyOutcome(cacheReq, "req-cache-fail") { (_, _) =>
+        KeyOutcome.Cache(Problems.notFound("req-cache-fail"))
+      }
+    }
+    assert(caughtCache eq cacheFailure)
+    assert(cacheAbandons.get() == 1)
+    val cacheFp = ApiFixture.requestFingerprint(cacheReq)
+    assert(
+      baseCacheStore.claimIdempotency(IdempotencyRequest(FirstKey, cacheFp, ApiFixture.clock.instant())) ==
+        IdempotencyClaim.Proceed
+    )
+  }
+
   @scala.annotation.nowarn("cat=deprecation")
   private def deprecatedWrite(idempotency: Idempotency, key: String, response: Response): IdempotencyWrite =
     idempotency.write(key, response)
@@ -886,6 +938,9 @@ class IdempotencyTest extends UniTest:
     def fetch(url: String): ReadBody = ReadBody.Text(ApiFixture.TemperatureLine)
 
   private final class FailingAbandonStore(delegate: IdempotencyStore, failure: Throwable) extends IdempotencyStore:
+    val abandonCalls: AtomicInteger = new AtomicInteger(0)
     def claimIdempotency(request: IdempotencyRequest): IdempotencyClaim = delegate.claimIdempotency(request)
-    def abandonIdempotency(key: String): Unit = throw failure
+    def abandonIdempotency(key: String): Unit =
+      val _ = abandonCalls.incrementAndGet()
+      throw failure
     def completeIdempotency(write: IdempotencyWrite): Unit = delegate.completeIdempotency(write)

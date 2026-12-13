@@ -17,6 +17,7 @@ import wvlet.uni.test.UniTest
 
 import java.io.EOFException
 import java.io.IOException
+import java.io.UncheckedIOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -463,6 +464,121 @@ class HubFetchGateTest extends UniTest:
           calls.incrementAndGet()
           if succeedNext.get() then ReadBody.Text("ok")
           else throw error,
+      )
+      try
+        val _ = intercept[InterruptedException](gate.fetch("hub", HubUrl))
+        assert(Thread.currentThread().isInterrupted)
+        assert(calls.get() == 1)
+      finally
+        val _ = Thread.interrupted()
+
+      succeedNext.set(true)
+      assert(gate.fetch("hub", HubUrl) == HubFetch.Text("ok"))
+    }
+  }
+
+  test("HubFetchGate unwraps multi-hop causes under synthetic 500 and statusless HttpException chains") {
+    val retryCtx = RetriableHubError.policy(0, 0, 1)
+
+    val multiHopIo = HttpMaxRetryException(
+      Response(HttpStatus.InternalServerError_500),
+      retryCtx,
+      new UncheckedIOException(new IOException("reset")),
+    )
+    assert(RetriableHubError.isRetriable(multiHopIo))
+    val multiHopIoCalls = new AtomicInteger(0)
+    val multiHopIoGate = gated(
+      2,
+      RateLimiter.unlimited,
+      CircuitBreaker.withFailureThreshold(5, 10),
+      _ =>
+        val _ = multiHopIoCalls.incrementAndGet()
+        throw multiHopIo,
+    )
+    assert(multiHopIoGate.fetch("hub", HubUrl) == HubFetch.Unavailable)
+    assert(multiHopIoCalls.get() == 2)
+
+    val multiHop410 = HttpMaxRetryException(
+      Response(HttpStatus.InternalServerError_500),
+      retryCtx,
+      new RuntimeException("wrap", HttpException("gone", HttpStatus.Gone_410)),
+    )
+    assert(!RetriableHubError.isRetriable(multiHop410))
+    val multiHop410Calls = new AtomicInteger(0)
+    val multiHop410Gate = gated(
+      2,
+      RateLimiter.unlimited,
+      CircuitBreaker.withFailureThreshold(1, 1),
+      _ =>
+        val _ = multiHop410Calls.incrementAndGet()
+        throw multiHop410,
+    )
+    assert(multiHop410Gate.fetch("hub", HubUrl) == HubFetch.Status(410))
+    assert(multiHop410Calls.get() == 1)
+
+    val statuslessIo = HttpException("conn failed", new IOException("reset"))
+    assert(RetriableHubError.isRetriable(statuslessIo))
+    val statuslessIoCalls = new AtomicInteger(0)
+    val statuslessIoGate = gated(
+      2,
+      RateLimiter.unlimited,
+      CircuitBreaker.withFailureThreshold(5, 10),
+      _ =>
+        statuslessIoCalls.incrementAndGet() match
+          case 1 => throw statuslessIo
+          case _ => ReadBody.Text("recovered"),
+    )
+    assert(statuslessIoGate.fetch("hub", HubUrl) == HubFetch.Text("recovered"))
+    assert(statuslessIoCalls.get() == 2)
+
+    val statuslessRetryIo = HttpException("outer", Retry.MaxRetryException(retryCtx.nextRetry(new IOException("reset"))))
+    assert(RetriableHubError.isRetriable(statuslessRetryIo))
+    val statuslessRetryIoGate = gated(2, RateLimiter.unlimited, CircuitBreaker.withFailureThreshold(5, 10), _ => throw statuslessRetryIo)
+    assert(statuslessRetryIoGate.fetch("hub", HubUrl) == HubFetch.Unavailable)
+
+    val statuslessNested410 = HttpException("outer", HttpException("gone", HttpStatus.Gone_410))
+    val statuslessMaxRetry410 = HttpException(
+      "outer",
+      HttpMaxRetryException(Response(HttpStatus.Gone_410), retryCtx, new Exception("gone")),
+    )
+    Seq(statuslessNested410, statuslessMaxRetry410).foreach { error =>
+      assert(!RetriableHubError.isRetriable(error))
+      val calls = new AtomicInteger(0)
+      val gate = gated(
+        2,
+        RateLimiter.unlimited,
+        CircuitBreaker.withFailureThreshold(1, 1),
+        _ =>
+          val _ = calls.incrementAndGet()
+          throw error,
+      )
+      assert(gate.fetch("hub", HubUrl) == HubFetch.Status(410))
+      assert(calls.get() == 1)
+    }
+
+    val multiHopInterruptCases: Seq[Throwable] = Seq(
+      HttpMaxRetryException(
+        Response(HttpStatus.InternalServerError_500),
+        retryCtx,
+        new RuntimeException("wrap", new InterruptedException("stop")),
+      ),
+      new HttpException(
+        "missing",
+        status = Some(HttpStatus.NotFound_404),
+        cause = new RuntimeException("wrap", new InterruptedException("status stop")),
+      ),
+    )
+    multiHopInterruptCases.foreach { error =>
+      assert(!RetriableHubError.isRetriable(error))
+      val calls = new AtomicInteger(0)
+      val succeedNext = new AtomicBoolean(false)
+      val gate = gated(
+        2,
+        RateLimiter.unlimited,
+        CircuitBreaker.withFailureThreshold(1, 1),
+        _ =>
+          val _ = calls.incrementAndGet()
+          if succeedNext.get() then ReadBody.Text("ok") else throw error,
       )
       try
         val _ = intercept[InterruptedException](gate.fetch("hub", HubUrl))

@@ -700,6 +700,344 @@ class PlatformServerTest extends UniTest:
     assert(caughtFatal eq fatal)
   }
 
+  test("ServerLifecycle close winning before promoteRunning stops once and keeps ready held until executeStop finishes") {
+    val beforePromote = new CountDownLatch(1)
+    val releasePromote = new CountDownLatch(1)
+    val stopEntered = new CountDownLatch(1)
+    val releaseStop = new CountDownLatch(1)
+    val stopCalls = new AtomicInteger(0)
+    lazy val stub: StubHttpServer = new StubHttpServer(
+      ready = new CancelHookRxVar(
+        OnNext(stub),
+        onCancel = () => {
+          beforePromote.countDown()
+          val _ = releasePromote.await(5L, TimeUnit.SECONDS)
+        },
+      ),
+      onStop = () => {
+        if stopCalls.incrementAndGet() == 1 then
+          stopEntered.countDown()
+          val _ = releaseStop.await(5L, TimeUnit.SECONDS)
+      },
+    )
+    val lifecycle = ServerLifecycle.withBinder(() => stub, 5L, TimeUnit.SECONDS)
+
+    val ownerError = new AtomicReference[Throwable]()
+    val owner = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => ownerError.set(failure)
+    })
+    val peerError = new AtomicReference[Throwable]()
+    val peerDone = new CountDownLatch(1)
+    val peer = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => peerError.set(failure)
+      finally peerDone.countDown()
+    })
+    val closerError = new AtomicReference[Throwable]()
+    val closer = new Thread(() => {
+      try lifecycle.close()
+      catch case failure: Throwable => closerError.set(failure)
+    })
+
+    try
+      owner.start()
+      assert(beforePromote.await(5L, TimeUnit.SECONDS))
+
+      peer.start()
+      awaitThreadWaiting(peer)
+
+      closer.start()
+      assert(stopEntered.await(5L, TimeUnit.SECONDS))
+
+      releasePromote.countDown()
+      owner.join(5_000L)
+      assert(!owner.isAlive)
+      val ownerClosed = ownerError.get() match
+        case closed: IllegalStateException => closed
+        case other                         => fail(s"Expected IllegalStateException for owner, got $other.")
+      assert(ownerClosed.getMessage == "The server is closed.")
+      assert(stopCalls.get() == 1)
+      assert(!peerDone.await(50L, TimeUnit.MILLISECONDS))
+
+      releaseStop.countDown()
+      closer.join(5_000L)
+      peer.join(5_000L)
+      assert(!closer.isAlive)
+      assert(!peer.isAlive)
+      assert(closerError.get() == null)
+      val peerClosed = peerError.get() match
+        case closed: IllegalStateException => closed
+        case other                         => fail(s"Expected IllegalStateException for peer, got $other.")
+      assert(peerClosed.getMessage == "The server is closed.")
+      assert(stopCalls.get() == 1)
+    finally
+      releasePromote.countDown()
+      releaseStop.countDown()
+      owner.join(5_000L)
+      closer.join(5_000L)
+      peer.join(5_000L)
+  }
+
+  test("ServerLifecycle peer start arriving during RollingBack succeeds once rollback returns to Idle") {
+    val bindError = new IOException("transient bind failure")
+    val rollbackEntered = new CountDownLatch(1)
+    val releaseRollback = new CountDownLatch(1)
+    val bindAttempts = new AtomicInteger(0)
+    val healthyStopCalls = new AtomicInteger(0)
+    val failingStub = new StubHttpServer(
+      ready = Rx.exception(bindError),
+      onStop = () => {
+        rollbackEntered.countDown()
+        val _ = releaseRollback.await(5L, TimeUnit.SECONDS)
+      },
+    )
+    lazy val healthyStub: StubHttpServer = new StubHttpServer(
+      ready = Rx.single(healthyStub),
+      onStop = () => { val _ = healthyStopCalls.incrementAndGet() },
+      port = 18081,
+    )
+    val lifecycle = ServerLifecycle.withBinder(
+      () =>
+        if bindAttempts.incrementAndGet() == 1 then failingStub
+        else healthyStub,
+      5L,
+      TimeUnit.SECONDS,
+    )
+
+    val ownerError = new AtomicReference[Throwable]()
+    val owner = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => ownerError.set(failure)
+    })
+    val peerError = new AtomicReference[Throwable]()
+    val peerDone = new CountDownLatch(1)
+    val peer = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => peerError.set(failure)
+      finally peerDone.countDown()
+    })
+
+    try
+      owner.start()
+      assert(rollbackEntered.await(5L, TimeUnit.SECONDS))
+
+      peer.start()
+      awaitThreadWaiting(peer)
+      assert(bindAttempts.get() == 1)
+      assert(!peerDone.await(50L, TimeUnit.MILLISECONDS))
+
+      releaseRollback.countDown()
+      owner.join(5_000L)
+      peer.join(5_000L)
+      assert(!owner.isAlive)
+      assert(!peer.isAlive)
+      assert(ownerError.get() eq bindError)
+      assert(peerError.get() == null)
+      assert(bindAttempts.get() == 2)
+      assert(lifecycle.localPort == 18081)
+    finally
+      releaseRollback.countDown()
+      owner.join(5_000L)
+      peer.join(5_000L)
+      lifecycle.close()
+    assert(healthyStopCalls.get() == 1)
+  }
+
+  test("ServerLifecycle fatal Error from server.stop() during rollback still releases latches via completeRollback") {
+    val bindError = new IOException("bind failed")
+    val fatalStop = new LinkageError("fatal rollback stop")
+    val rollbackEntered = new CountDownLatch(1)
+    val releaseRollback = new CountDownLatch(1)
+    val stub = new StubHttpServer(
+      ready = Rx.exception(bindError),
+      onStop = () => {
+        rollbackEntered.countDown()
+        val _ = releaseRollback.await(5L, TimeUnit.SECONDS)
+        throw fatalStop
+      },
+    )
+    val lifecycle = ServerLifecycle.withBinder(() => stub, 5L, TimeUnit.SECONDS)
+
+    val ownerError = new AtomicReference[Throwable]()
+    val owner = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => ownerError.set(failure)
+    })
+    val peerError = new AtomicReference[Throwable]()
+    val peer = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => peerError.set(failure)
+    })
+    val closerError = new AtomicReference[Throwable]()
+    val closer = new Thread(() => {
+      try lifecycle.close()
+      catch case failure: Throwable => closerError.set(failure)
+    })
+
+    try
+      owner.start()
+      assert(rollbackEntered.await(5L, TimeUnit.SECONDS))
+
+      peer.start()
+      awaitThreadWaiting(peer)
+
+      closer.start()
+      awaitThreadWaiting(closer)
+
+      releaseRollback.countDown()
+      owner.join(5_000L)
+      closer.join(5_000L)
+      peer.join(5_000L)
+      assert(!owner.isAlive)
+      assert(!closer.isAlive)
+      assert(!peer.isAlive)
+      assert(ownerError.get() eq fatalStop)
+      assert(closerError.get() == null)
+      val peerClosed = peerError.get() match
+        case closed: IllegalStateException => closed
+        case other                         => fail(s"Expected IllegalStateException for peer, got $other.")
+      assert(peerClosed.getMessage == "The server is closed.")
+      val portErr = intercept[IllegalStateException](lifecycle.localPort)
+      assert(portErr.getMessage == "The server is not started.")
+    finally
+      releaseRollback.countDown()
+      owner.join(5_000L)
+      closer.join(5_000L)
+      peer.join(5_000L)
+  }
+
+  test("ServerLifecycle server.stop() throwing during close() still transitions Closing to Closed and releases latches") {
+    val beforePromote = new CountDownLatch(1)
+    val releasePromote = new CountDownLatch(1)
+    val stopStarted = new CountDownLatch(1)
+    val releaseStop = new CountDownLatch(1)
+    val stopCalls = new AtomicInteger(0)
+    val stopFailure = new RuntimeException("stop failed during close")
+    lazy val stub: StubHttpServer = new StubHttpServer(
+      ready = new CancelHookRxVar(
+        OnNext(stub),
+        onCancel = () => {
+          beforePromote.countDown()
+          val _ = releasePromote.await(5L, TimeUnit.SECONDS)
+        },
+      ),
+      onStop = () => {
+        val _ = stopCalls.incrementAndGet()
+        stopStarted.countDown()
+        val _ = releaseStop.await(5L, TimeUnit.SECONDS)
+        throw stopFailure
+      },
+    )
+    val lifecycle = ServerLifecycle.withBinder(() => stub, 5L, TimeUnit.SECONDS)
+
+    val ownerError = new AtomicReference[Throwable]()
+    val owner = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => ownerError.set(failure)
+    })
+    val peerError = new AtomicReference[Throwable]()
+    val peer = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => peerError.set(failure)
+    })
+    val firstCloseError = new AtomicReference[Throwable]()
+    val firstClose = new Thread(() => {
+      try lifecycle.close()
+      catch case failure: Throwable => firstCloseError.set(failure)
+    })
+    val secondCloseError = new AtomicReference[Throwable]()
+    val secondClose = new Thread(() => {
+      try lifecycle.close()
+      catch case failure: Throwable => secondCloseError.set(failure)
+    })
+
+    try
+      owner.start()
+      assert(beforePromote.await(5L, TimeUnit.SECONDS))
+
+      peer.start()
+      awaitThreadWaiting(peer)
+
+      firstClose.start()
+      assert(stopStarted.await(5L, TimeUnit.SECONDS))
+
+      secondClose.start()
+      awaitThreadWaiting(secondClose)
+
+      releaseStop.countDown()
+      firstClose.join(5_000L)
+      secondClose.join(5_000L)
+      peer.join(5_000L)
+      assert(!firstClose.isAlive)
+      assert(!secondClose.isAlive)
+      assert(!peer.isAlive)
+      assert(firstCloseError.get() eq stopFailure)
+      assert(secondCloseError.get() == null)
+      val peerClosed = peerError.get() match
+        case closed: IllegalStateException => closed
+        case other                         => fail(s"Expected IllegalStateException for peer, got $other.")
+      assert(peerClosed.getMessage == "The server is closed.")
+
+      releasePromote.countDown()
+      owner.join(5_000L)
+      assert(!owner.isAlive)
+      val ownerClosed = ownerError.get() match
+        case closed: IllegalStateException => closed
+        case other                         => fail(s"Expected IllegalStateException for owner, got $other.")
+      assert(ownerClosed.getMessage == "The server is closed.")
+
+      lifecycle.close()
+      assert(stopCalls.get() == 1)
+      val startAfterClose = intercept[IllegalStateException](lifecycle.start())
+      assert(startAfterClose.getMessage == "The server is closed.")
+      val portAfterClose = intercept[IllegalStateException](lifecycle.localPort)
+      assert(portAfterClose.getMessage == "The server is not started.")
+    finally
+      releaseStop.countDown()
+      releasePromote.countDown()
+      firstClose.join(5_000L)
+      secondClose.join(5_000L)
+      peer.join(5_000L)
+      owner.join(5_000L)
+  }
+
+  test("ServerLifecycle synchronous throw from bindServer leaves state Idle and retryable") {
+    val bindError = new IOException("synchronous bind failure")
+    val bindAttempts = new AtomicInteger(0)
+    val stopCalls = new AtomicInteger(0)
+    lazy val healthyStub: StubHttpServer = new StubHttpServer(
+      ready = Rx.single(healthyStub),
+      onStop = () => { val _ = stopCalls.incrementAndGet() },
+      port = 18082,
+    )
+    val lifecycle = ServerLifecycle.withBinder(
+      () =>
+        if bindAttempts.incrementAndGet() == 1 then throw bindError
+        else healthyStub,
+      5L,
+      TimeUnit.SECONDS,
+    )
+
+    val thrown = intercept[IOException](lifecycle.start())
+    assert(thrown eq bindError)
+    val portBeforeRetry = intercept[IllegalStateException](lifecycle.localPort)
+    assert(portBeforeRetry.getMessage == "The server is not started.")
+
+    try
+      lifecycle.start()
+      assert(bindAttempts.get() == 2)
+      assert(lifecycle.localPort == 18082)
+    finally lifecycle.close()
+    assert(stopCalls.get() == 1)
+  }
+
+  private def awaitThreadWaiting(thread: Thread): Unit =
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L)
+    while thread.getState != Thread.State.WAITING && System.nanoTime() < deadline do
+      Thread.onSpinWait()
+    assert(thread.getState == Thread.State.WAITING)
+
   private final class FailingListHubsStore(failure: Throwable) extends ReadingStore:
     def listHubs(after: Option[HubId], limit: Int): Vector[HubRecord] = throw failure
     def insertHub(hub: HubRecord, record: Option[HubRecord => IdempotencyWrite]): Either[HubInsertError, HubRecord] = unused
@@ -726,10 +1064,15 @@ class PlatformServerTest extends UniTest:
       val _ = effect(event)
       Cancelable(() => throw onCancelError)
 
-  private final class StubHttpServer(ready: => Rx[HttpServer], onStop: () => Unit) extends HttpServer:
+  private final class CancelHookRxVar(event: RxEvent, onCancel: () => Unit) extends RxVar[HttpServer](null):
+    override def foreachEvent[U](effect: RxEvent => U): Cancelable =
+      val _ = effect(event)
+      Cancelable(() => onCancel())
+
+  private final class StubHttpServer(ready: => Rx[HttpServer], onStop: () => Unit, port: Int = 0) extends HttpServer:
     override def whenReady: Rx[HttpServer] = ready
-    override def localAddress: String = "127.0.0.1:0"
-    override def localPort: Int = 0
+    override def localAddress: String = s"127.0.0.1:$port"
+    override def localPort: Int = port
     override def isRunning: Boolean = true
     override def stop(): Unit = onStop()
     override def awaitTermination(): Unit = ()

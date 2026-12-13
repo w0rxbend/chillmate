@@ -19,15 +19,16 @@ private[panel] object Visuals:
     */
   def ring(css: String, gauge: Gauge, value: Option[Double]): dom.Element =
     val centre = RingBox / 2
+    val finite = value.filter(_.isFinite)
     val shape = Svg.el("svg", "class" -> "ring-shape", "viewBox" -> s"0 0 $RingBox $RingBox", "aria-hidden" -> "true")
     Html.add(shape, Svg.el("path", "class" -> "ring-track", "d" -> Arc.path(centre, RingRadius, 1d)))
-    value.foreach { reading =>
+    finite.foreach { reading =>
       val fraction = math.max(gauge.scale.fraction(reading), MinimumArc)
       Html.add(shape, Svg.el("path", "class" -> "ring-value", "d" -> Arc.path(centre, RingRadius, fraction)))
     }
     val middle = Html.append(
       Html.span("ring-middle"),
-      Html.spanText("ring-number", value.fold("–")(GaugeText.value(gauge, _))),
+      Html.spanText("ring-number", finite.fold("–")(GaugeText.value(gauge, _))),
       Html.spanText("ring-unit", gauge.unit),
     )
     val holder = Html.append(Html.span("ring-holder"), shape, middle)

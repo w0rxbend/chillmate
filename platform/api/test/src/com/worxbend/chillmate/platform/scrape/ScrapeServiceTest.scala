@@ -3,11 +3,16 @@ package com.worxbend.chillmate.platform.scrape
 import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.domain.HubId
 import com.worxbend.chillmate.platform.domain.HubRecord
+import com.worxbend.chillmate.platform.domain.IdempotencyWrite
+import com.worxbend.chillmate.platform.domain.ScrapeCommit
 import com.worxbend.chillmate.platform.domain.ScrapeFailure
 import com.worxbend.chillmate.platform.domain.ScrapeOutcome
+import com.worxbend.chillmate.platform.domain.ScrapePlan
+import com.worxbend.chillmate.platform.domain.ScrapeRecord
 import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.parse.PrometheusTextParser
 import com.worxbend.chillmate.platform.store.MemoryReadingStore
+import com.worxbend.chillmate.platform.store.ScrapeStore
 
 import wvlet.uni.control.CircuitBreaker
 import wvlet.uni.control.RateLimiter
@@ -262,6 +267,36 @@ class ScrapeServiceTest extends UniTest:
         assert(samples.nonEmpty)
         assert(samples.forall(_.observedAt == Instant.ofEpochMilli(2000L)))
       case other => fail(s"Expected Stored, got $other.")
+  }
+
+  test("ScrapeService accepts a narrow ScrapeStore without implementing ReadingStore") {
+    val ids = SequenceIds()
+    val recorded = scala.collection.mutable.ArrayBuffer.empty[ScrapeCommit]
+    val narrowStore = new ScrapeStore:
+      def commitScrape(commit: ScrapeCommit, record: Option[ScrapeRecord => IdempotencyWrite]): ScrapeRecord =
+        recorded += commit
+        ScrapePlan.of(commit, Vector.empty, ids).record
+
+      def commitScrapeIfPresent(
+          commit: ScrapeCommit,
+          record: Option[ScrapeRecord => IdempotencyWrite],
+      ): Option[ScrapeRecord] =
+        Some(commitScrape(commit, record))
+
+    val gate = gated(
+      0,
+      RateLimiter.unlimited,
+      CircuitBreaker.withFailureThreshold(5, 10),
+      _ => ReadBody.Text(ApiFixture.LivingRoom),
+    )
+    val service = new ScrapeService(gate, LatestExposition.open, PrometheusTextParser(), narrowStore, fixedClock, ids)
+
+    service.scrape(sampleHub, None) match
+      case ScrapeAttempt.Stored(record) =>
+        assert(record.outcome == ScrapeOutcome.Succeeded(1, 6))
+      case other => fail(s"Expected Stored, got $other.")
+    assert(recorded.length == 1)
+    assert(service.lastExposition(Hub) == Some(ApiFixture.LivingRoom))
   }
 
   private def gated(

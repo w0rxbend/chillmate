@@ -6,10 +6,7 @@ import com.worxbend.chillmate.platform.text.StrictUtf8
 
 import wvlet.uni.http.ContentType
 import wvlet.uni.http.Http
-import wvlet.uni.http.HttpAsyncChannel
-import wvlet.uni.http.HttpChannel
 import wvlet.uni.http.HttpChannelFactory
-import wvlet.uni.http.HttpClientConfig
 import wvlet.uni.http.HttpContent
 import wvlet.uni.http.HttpException
 import wvlet.uni.http.HttpMaxRetryException
@@ -18,10 +15,8 @@ import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 
 import java.io.ByteArrayOutputStream
-import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
-import java.util.IdentityHashMap
 import java.util.Locale
 import scala.annotation.tailrec
 import scala.util.Using
@@ -43,46 +38,8 @@ object MetricsRead:
       .withChannelFactory(guardNullIoMessages(config.channelFactory))
       .newSyncClient
 
-  // wvlet.uni's HttpMaxRetryException.fromCause unwraps root cause and calls HttpContent.text(cause.getMessage),
-  // which throws NPE when Java's HttpClient raises a ConnectException with a null message.
-  // Rewrite only when a null/empty message exists in the cause chain, omitting `io` as cause so the unwrapper
-  // does not reach it while preserving EOFException subtype and stack trace.
   private[scrape] def guardNullIoMessages(factory: HttpChannelFactory): HttpChannelFactory =
-    new SafeIoChannelFactory(factory)
-
-  private final class SafeIoChannelFactory(delegate: HttpChannelFactory) extends HttpChannelFactory:
-    override def newChannel: HttpChannel = new SafeIoChannel(delegate.newChannel)
-    override def newAsyncChannel: HttpAsyncChannel = delegate.newAsyncChannel
-
-  private final class SafeIoChannel(delegate: HttpChannel) extends HttpChannel:
-    override def send(request: Request, config: HttpClientConfig): Response =
-      try delegate.send(request, config)
-      catch
-        case io: IOException if hasEmptyMessageInChain(io) =>
-          throw sanitizeIoException(io)
-
-    override def close(): Unit = delegate.close()
-
-  private def hasEmptyMessageInChain(root: Throwable): Boolean =
-    val seen = new IdentityHashMap[Throwable, java.lang.Boolean]()
-
-    @tailrec
-    def walk(current: Throwable): Boolean =
-      if current == null || seen.put(current, java.lang.Boolean.TRUE) != null then false
-      else if Option(current.getMessage).forall(_.isEmpty) then true
-      else walk(current.getCause)
-
-    walk(root)
-
-  private def sanitizeIoException(io: IOException): IOException =
-    val fallbackName = Option(io.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("IOException")
-    val message = Option(io.getMessage).filter(_.nonEmpty).getOrElse(fallbackName)
-    val replacement: IOException =
-      io match
-        case _: EOFException => new EOFException(message)
-        case _               => new IOException(message)
-    replacement.setStackTrace(io.getStackTrace)
-    replacement
+    SafeIoChannel.wrapFactory(factory)
 
   def read(client: HttpSyncClient, metricsUrl: String): ReadBody =
     try
@@ -101,7 +58,7 @@ object MetricsRead:
         throw interrupted
       case http @ (_: HttpMaxRetryException | _: HttpException) =>
         ScrapeHttpError.closeErrorResponses(http)
-        handleHttpError(http)
+        recoverHttpFailure(http)
 
   def fromContent(contentType: Option[String], content: HttpContent): ReadBody =
     if !isPlainText(contentType) then
@@ -120,7 +77,7 @@ object MetricsRead:
       case Seq(single) => Some(single)
       case _           => None
 
-  private def handleHttpError(http: Throwable): ReadBody =
+  private def recoverHttpFailure(http: Throwable): ReadBody =
     val cause = ScrapeHttpError.classify(http)
     cause match
       case ScrapeHttpError.Cause.Interrupted(interrupted) =>
@@ -145,11 +102,23 @@ object MetricsRead:
 
   private def bytesOf(content: HttpContent): Either[MetricsReject, Array[Byte]] =
     content match
-      case stream: HttpContent.StreamContent =>
-        Using.resource(stream.openStream)(readAtMost)
-      case other =>
-        val bytes = other.toContentBytes
-        if bytes.length > MaxBodyBytes then Left(MetricsReject.TooLarge) else Right(bytes)
+      case stream: HttpContent.StreamContent => streamBytes(stream)
+      case other                             => bufferedBytes(other)
+
+  private def streamBytes(stream: HttpContent.StreamContent): Either[MetricsReject, Array[Byte]] =
+    Option(stream.openStream) match
+      case None =>
+        if stream.length > MaxBodyBytes then Left(MetricsReject.TooLarge) else Right(Array.emptyByteArray)
+      case Some(input) =>
+        Using.resource(input) { open =>
+          if stream.length > MaxBodyBytes then Left(MetricsReject.TooLarge) else readAtMost(open)
+        }
+
+  private def bufferedBytes(content: HttpContent): Either[MetricsReject, Array[Byte]] =
+    if content.length > MaxBodyBytes then Left(MetricsReject.TooLarge)
+    else
+      val bytes = content.toContentBytes
+      if bytes.length > MaxBodyBytes then Left(MetricsReject.TooLarge) else Right(bytes)
 
   @tailrec
   private def pull(

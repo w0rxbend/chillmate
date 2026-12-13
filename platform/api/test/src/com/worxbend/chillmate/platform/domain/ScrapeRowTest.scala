@@ -130,3 +130,12 @@ class ScrapeRowTest extends UniTest:
     val _ = intercept[IllegalArgumentException](ScrapeOutcome.Failed(ScrapeFailure.ExpositionInvalid, Some(500)))
     val _ = intercept[IllegalArgumentException](ScrapeOutcome.Failed(ScrapeFailure.SensorConflict, Some(409)))
   }
+
+  test("ScrapeFailure.fromCode resolves every enum code and returns None for unknown or null codes") {
+    ScrapeFailure.values.foreach { failure =>
+      assert(ScrapeFailure.fromCode(failure.code) == Some(failure))
+    }
+    assert(ScrapeFailure.fromCode("UNKNOWN_CODE").isEmpty)
+    assert(ScrapeFailure.fromCode("").isEmpty)
+    assert(ScrapeFailure.fromCode(null).isEmpty)
+  }

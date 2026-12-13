@@ -9,6 +9,9 @@ final case class StoredKey(
     contentType: Option[String],
     body: Option[Array[Byte]],
 ):
+  require(fingerprint != null, "StoredKey fingerprint must not be null.")
+  require(status != null, "StoredKey status must not be null.")
+  require(StoredKey.hasNonNullContentType(contentType), "StoredKey contentType must not be null or contain null.")
   require(StoredKey.hasNonNullBody(body), "StoredKey body must not be null or contain null.")
   require(
     StoredKey.isValidState(status, contentType, body),
@@ -57,6 +60,7 @@ object StoredKey:
     case object InFlight extends State
 
     final case class Completed(status: Int, contentType: Option[String], body: Array[Byte]) extends State:
+      require(hasNonNullContentType(contentType), "StoredKey.State.Completed contentType must not be null or contain null.")
       require(body != null, "StoredKey.State.Completed body must not be null.")
 
       override def equals(other: Any): Boolean =
@@ -81,9 +85,23 @@ object StoredKey:
       contentType: Option[String],
       body: Option[Array[Byte]],
   ): Option[StoredKey] =
-    Option.when(hasNonNullBody(body) && isValidState(status, contentType, body))(
+    Option.when(hasNonNullFields(fingerprint, status, contentType, body) && isValidState(status, contentType, body))(
       StoredKey(fingerprint, status, contentType, body)
     )
+
+  private def hasNonNullFields(
+      fingerprint: RequestFingerprint,
+      status: Option[Int],
+      contentType: Option[String],
+      body: Option[Array[Byte]],
+  ): Boolean =
+    fingerprint != null &&
+      status != null &&
+      hasNonNullContentType(contentType) &&
+      hasNonNullBody(body)
+
+  private def hasNonNullContentType(contentType: Option[String]): Boolean =
+    contentType != null && contentType.forall(_ != null)
 
   private def hasNonNullBody(body: Option[Array[Byte]]): Boolean =
     body != null && body.forall(_ != null)

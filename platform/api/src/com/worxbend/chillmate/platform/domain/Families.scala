@@ -10,7 +10,7 @@ object Families:
     "mijia_reading_age_seconds",
   )
   val known: Set[String] = order.toSet
+  private val RankByMetric: Map[String, Int] = order.zipWithIndex.toMap
 
   def rank(metric: String): Int =
-    val index = order.indexOf(metric)
-    if index < 0 then order.length else index
+    RankByMetric.getOrElse(metric, order.length)
