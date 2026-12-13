@@ -509,12 +509,18 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/IdempotencyInFlight"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "415":
           $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           $ref: "#/components/responses/IdempotencyMismatch"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/hubs/{hub}/sensors:
     parameters:
       - $ref: "#/components/parameters/hub"
@@ -1377,7 +1383,9 @@ components:
             - "tag:chillmate,2026-12-02:idempotency-key-reused"
             - "tag:chillmate,2026-12-02:payload-too-large"
             - "tag:chillmate,2026-12-02:unsupported-media-type"
+            - "tag:chillmate,2026-12-02:resource-exhausted"
             - "tag:chillmate,2026-12-02:internal"
+            - "tag:chillmate,2026-12-02:unavailable"
         title:
           type: string
         status:
@@ -1398,7 +1406,9 @@ components:
             - IDEMPOTENCY_KEY_REUSED
             - PAYLOAD_TOO_LARGE
             - UNSUPPORTED_MEDIA_TYPE
+            - RESOURCE_EXHAUSTED
             - INTERNAL
+            - UNAVAILABLE
         errors:
           type: array
           items:
@@ -1657,3 +1667,60 @@ components:
                 detail: The service failed. Retry if the method is safe to retry.
                 instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
                 code: INTERNAL
+    TooManyRequests:
+      description: |
+        The hub scrape was shed by the per-hub rate limiter
+        (`RESOURCE_EXHAUSTED`, HTTP 429). No scrape record was stored,
+        and any `Idempotency-Key` was released so the caller can retry
+        after waiting.
+      headers:
+        Retry-After:
+          description: Minimum wait time in seconds before retrying.
+          schema:
+            type: string
+            examples:
+              - "1"
+          required: true
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            shed:
+              summary: Scrape rate-limited
+              value:
+                type: "tag:chillmate,2026-12-02:resource-exhausted"
+                title: Resource exhausted
+                status: 429
+                detail: The hub scrape was shed. Retry after a short wait.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: RESOURCE_EXHAUSTED
+    ServiceUnavailable:
+      description: |
+        The hub scrape is temporarily paused because the per-hub circuit
+        breaker is open after repeated upstream failures (`UNAVAILABLE`,
+        HTTP 503). No scrape record was stored, and any `Idempotency-Key`
+        was released so the caller can retry once the hub recovers.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            paused:
+              summary: Scrape circuit breaker open
+              value:
+                type: "tag:chillmate,2026-12-02:unavailable"
+                title: Unavailable
+                status: 503
+                detail: The hub scrape is paused after repeated failures.
+                instance: "urn:chillmate:request:6f1c2a8e4b1d4a43"
+                code: UNAVAILABLE

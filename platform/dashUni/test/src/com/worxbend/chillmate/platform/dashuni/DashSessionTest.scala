@@ -10,6 +10,11 @@ import wvlet.uni.cli.TerminalIO
 import wvlet.uni.cli.TerminalSize
 import wvlet.uni.cli.term.TerminalConfig
 import wvlet.uni.cli.term.TerminalEmulator
+import wvlet.uni.http.Http
+import wvlet.uni.http.HttpClientConfig
+import wvlet.uni.http.HttpSyncClient
+import wvlet.uni.http.Request
+import wvlet.uni.http.Response
 import wvlet.uni.rx.Cancelable
 import wvlet.uni.rx.Rx
 import wvlet.uni.test.UniTest
@@ -253,19 +258,93 @@ class DashSessionTest extends UniTest:
     assert(primary.getSuppressed.toVector == Vector(showCursorErr, exitErr, flushErr))
   }
 
+  test("cleanup errors when primary succeeds throw the first error and suppress later ones") {
+    val showCursorErr = new IOException("show cursor failed")
+    val exitErr = new IOException("exit raw failed")
+    val flushErr = new IOException("flush failed")
+
+    val io = new TerminalIO:
+      private var inCleanup = false
+      override def isTTY: Boolean = true
+      override def size: TerminalSize = TerminalSize(80, 24)
+      override def enterRawMode(): Unit = ()
+      override def exitRawMode(): Unit = throw exitErr
+      override def write(text: String): Unit =
+        if text == "\u001b[?25h" then
+          inCleanup = true
+          throw showCursorErr
+      override def flush(): Unit =
+        if inCleanup then throw flushErr
+      override def readInput(onBytes: Array[Byte] => Boolean): Rx[Unit] =
+        Rx.single { val _ = onBytes("q".getBytes(StandardCharsets.UTF_8)) }
+      override def onInterrupt(handler: () => Unit): Cancelable = Cancelable.empty
+
+    val thrown =
+      try
+        DashSession.run(io, () => DashSessionTest.view(1), identity)
+        None
+      catch case e: Throwable => Some(e)
+
+    assert(thrown.contains(showCursorErr))
+    assert(showCursorErr.getSuppressed.toVector == Vector(exitErr, flushErr))
+  }
+
+  test("UniDash.runCommand skips opening HttpSyncClient on BadOrigin and reuses parsed Origin when valid") {
+    val openedBad = new AtomicBoolean(false)
+    val badIo = TerminalIO.inMemory(Seq.empty, TerminalSize(80, 24), false)
+    UniDash.runCommand(
+      badIo,
+      "ftp://127.0.0.1:8080",
+      () => {
+        openedBad.set(true)
+        throw IllegalStateException("client should not be opened")
+      },
+      identity
+    )
+    assert(!openedBad.get())
+    assert(badIo.output.contains("The platform origin must be an http URL."))
+
+    val openedGood = new AtomicInteger(0)
+    val seenUrls = new CopyOnWriteArrayList[String]()
+    val goodIo = TerminalIO.inMemory(Seq.empty, TerminalSize(80, 24), false)
+    val stub = new HttpSyncClient:
+      override def config: HttpClientConfig = Http.client.noRetry
+      override def send(request: Request): Response =
+        seenUrls.add(request.uri)
+        Response.ok.withJsonContent("""{"hubs":[]}""")
+      override def noRetry: HttpSyncClient = this
+      override def withMaxRetry(maxRetry: Int): HttpSyncClient = this
+      override def withConfig(newConfig: HttpClientConfig): HttpSyncClient = this
+
+    UniDash.runCommand(
+      goodIo,
+      "http://127.0.0.1:8080///",
+      () => {
+        openedGood.incrementAndGet()
+        stub
+      },
+      identity
+    )
+    assert(openedGood.get() == 1)
+    assert(seenUrls.asScala.toVector == Vector("http://127.0.0.1:8080/v1/hubs?page_size=100"))
+    assert(goodIo.output.contains("no hubs stored"))
+  }
+
 object DashSessionTest:
   def boldTitle(line: String): String = s"\u001b[1m$line\u001b[0m"
 
   def recordingTty(events: CopyOnWriteArrayList[String], inputs: Seq[Array[Byte]]): TerminalIO =
+    def record(event: String): Unit =
+      val _ = events.add(event)
     new TerminalIO:
       override def isTTY: Boolean = true
       override def size: TerminalSize = TerminalSize(80, 24)
-      override def enterRawMode(): Unit = events.add("enterRawMode")
-      override def exitRawMode(): Unit = events.add("exitRawMode")
+      override def enterRawMode(): Unit = record("enterRawMode")
+      override def exitRawMode(): Unit = record("exitRawMode")
       override def write(text: String): Unit =
-        if text == "\u001b[?25h" then events.add("showCursor")
-        else if text == "\u001b[?25l" then events.add("hideCursor")
-      override def flush(): Unit = events.add("flush")
+        if text == "\u001b[?25h" then record("showCursor")
+        else if text == "\u001b[?25l" then record("hideCursor")
+      override def flush(): Unit = record("flush")
       override def readInput(onBytes: Array[Byte] => Boolean): Rx[Unit] =
         Rx.single {
           val iter = inputs.iterator

@@ -7,39 +7,86 @@ import java.net.URISyntaxException
 opaque type Origin = String
 
 object Origin:
+  val MaxLength: Int = 2048
   private val MinPort: Int = 1
   private val MaxPort: Int = 65535
+  private val dnsLabel = "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$".r
 
   def parse(raw: String): Option[Origin] =
-    if raw == null || raw.exists(_.isControl) then None
-    else
-      val normalized = stripTrailingSlashes(raw.trim)
-      Option.when(valid(normalized))(normalized)
+    Option(raw)
+      .filter(value => value.length <= MaxLength && !value.exists(_.isControl))
+      .map(value => stripTrailingSlashes(value.trim))
+      .filter(valid)
 
   extension (origin: Origin) def value: String = origin
 
   private def stripTrailingSlashes(text: String): String =
-    var end = text.length
-    while end > 0 && text.charAt(end - 1) == '/' do end -= 1
-    if end == text.length then text else text.substring(0, end)
+    val lastNonSlash = text.lastIndexWhere(_ != '/')
+    if lastNonSlash < 0 then ""
+    else if lastNonSlash == text.length - 1 then text
+    else text.substring(0, lastNonSlash + 1)
 
   private def valid(raw: String): Boolean =
-    if raw.isEmpty || raw.exists(ch => ch.isControl || ch.isWhitespace) then false
+    if raw.isEmpty || raw.exists(_.isWhitespace) then false
     else
       try validUri(new URI(raw))
       catch case _: URISyntaxException => false
 
   private def validUri(uri: URI): Boolean =
-    val scheme = uri.getScheme
-    val host = uri.getHost
-    val authority = uri.getRawAuthority
-    val port = uri.getPort
-    val path = uri.getRawPath
-    (scheme == "http" || scheme == "https") &&
-    host != null && host.nonEmpty &&
-    authority != null && !authority.endsWith(":") &&
-    (port == -1 || (port >= MinPort && port <= MaxPort)) &&
-    uri.getRawUserInfo == null &&
-    path != null && path.isEmpty &&
-    uri.getRawQuery == null &&
-    uri.getRawFragment == null
+    isAllowedScheme(uri) &&
+      Option(uri.getRawUserInfo).isEmpty &&
+      hasEmptyPath(uri) &&
+      Option(uri.getRawQuery).isEmpty &&
+      Option(uri.getRawFragment).isEmpty &&
+      isAllowedHost(uri) &&
+      isValidPort(uri.getPort)
+
+  private def isAllowedScheme(uri: URI): Boolean =
+    Option(uri.getScheme).exists(scheme => scheme == "http" || scheme == "https")
+
+  private def hasEmptyPath(uri: URI): Boolean =
+    Option(uri.getRawPath).exists(_.isEmpty)
+
+  private def isValidPort(port: Int): Boolean =
+    port == -1 || (port >= MinPort && port <= MaxPort)
+
+  private def isAllowedHost(uri: URI): Boolean =
+    val authority = Option(uri.getRawAuthority)
+    val host = Option(uri.getHost).filter(_.nonEmpty)
+    (authority, host) match
+      case (Some(raw), Some(_)) if raw.startsWith("[") => isIpv6Authority(raw)
+      case (Some(raw), Some(hostName)) =>
+        hasValidAuthoritySuffix(raw, hostName) &&
+          (if hostName.forall(ch => isAsciiDigit(ch) || ch == '.') then isIpv4(hostName) else isDnsName(hostName))
+      case _ => false
+
+  private def hasValidAuthoritySuffix(authority: String, hostName: String): Boolean =
+    authority.startsWith(hostName) && {
+      val rest = authority.substring(hostName.length)
+      rest.isEmpty || isPortSuffix(rest)
+    }
+
+  private def isIpv6Authority(authority: String): Boolean =
+    val end = authority.indexOf(']')
+    end > 1 &&
+      authority.substring(1, end).forall(ch => isAsciiDigit(ch) || "abcdefABCDEF:.".contains(ch)) &&
+      (end == authority.length - 1 || isPortSuffix(authority.substring(end + 1)))
+
+  private def isPortSuffix(rest: String): Boolean =
+    rest.startsWith(":") && rest.length > 1 && rest.substring(1).forall(isAsciiDigit)
+
+  private def isIpv4(name: String): Boolean =
+    val parts = name.split("\\.", -1)
+    parts.length == 4 && parts.forall(isIpv4Octet)
+
+  private def isIpv4Octet(part: String): Boolean =
+    part.nonEmpty &&
+      part.length <= 3 &&
+      part.forall(isAsciiDigit) &&
+      (part.length == 1 || part.charAt(0) != '0') &&
+      part.toIntOption.exists(n => n >= 0 && n <= 255)
+
+  private def isAsciiDigit(ch: Char): Boolean = ch >= '0' && ch <= '9'
+
+  private def isDnsName(name: String): Boolean =
+    name.length <= 253 && name.split("\\.", -1).forall(label => dnsLabel.matches(label))

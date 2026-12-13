@@ -19,16 +19,13 @@ private[panel] object Chart:
     val plotted = Plotted(points, domain, data)
     val plot = Html.append(Html.el("div", "chart-plot"), shape(plotted))
     val pointer = Pointer(Html.el("div", "chart-cross"), Html.el("div", "chart-dot"), Html.el("div", "chart-tip"))
-    Html.append(plot, pointer.all*)
+    Html.add(plot, pointer.all*)
     follow(plot, pointer, plotted)
     Html.append(Html.el("div", "chart"), yLabels(domain, data.gauge), plot, xLabels(domain, data.window))
 
   /** Keeps samples past the client clock inside the window instead of skewing off the right edge. */
   private[panel] def domainFor(points: Vector[Point], data: ChartData): PlotDomain =
-    val endMillis = points.foldLeft(data.nowMillis) { (latest, point) =>
-      if point.atMillis.isFinite then math.max(latest, point.atMillis) else latest
-    }
-    Plot.domain(points, endMillis - data.window.spanMillis, endMillis, data.gauge.scale.minSpan)
+    Plot.windowDomain(points, data.nowMillis, data.window.spanMillis, data.gauge.scale.minSpan)
 
   /** The downsampled points, the range they map onto, and what they show. */
   private final case class Plotted(points: Vector[Point], domain: PlotDomain, data: ChartData)
@@ -61,12 +58,15 @@ private[panel] object Chart:
     )
     GridFractions.foreach { fraction =>
       val y = Plot.round(Height * fraction)
-      root.appendChild(path("chart-grid", s"M0 $y L$Width $y"))
+      Html.add(root, path("chart-grid", s"M0 $y L$Width $y"))
     }
     val computed = Plot.paths(points, domain, Width, Height)
-    root.appendChild(Svg.el("path", "class" -> "chart-area", "d" -> computed.area))
-    root.appendChild(path("chart-line", computed.line))
-    computed.singles.foreach(point => root.appendChild(pointMarker(point, domain)))
+    Html.add(
+      root,
+      Svg.el("path", "class" -> "chart-area", "d" -> computed.area),
+      path("chart-line", computed.line),
+    )
+    computed.singles.foreach(point => Html.add(root, pointMarker(point, domain)))
     root
 
   private def follow(plot: dom.Element, pointer: Pointer, plotted: Plotted): Unit =
@@ -109,9 +109,4 @@ private[panel] object Chart:
     )
 
   /** A clock time for a short window, a day and a time for a week. */
-  def moment(atMillis: Double, window: Window): String =
-    val date = new js.Date(atMillis)
-    window match
-      case Window.Week => s"${DisplayText.shortWeekday(date)} ${DisplayText.clock(date)}"
-      case Window.Hour => DisplayText.clock(date)
-      case Window.Day  => DisplayText.clock(date)
+  def moment(atMillis: Double, window: Window): String = DisplayText.moment(atMillis, window)

@@ -89,8 +89,37 @@ class AppConfigTest extends UniTest:
     assert(!AppConfig.load(Password).toString.contains("secret"))
   }
 
+  test("AppConfig.parse returns typed ConfigError values matching load messages") {
+    assert(AppConfig.parse(Map.empty) == Left(ConfigError.MissingRequired("CHILLMATE_DB_PASSWORD")))
+    assert(
+      AppConfig.parse(Password + ("CHILLMATE_LISTEN_PORT" -> "abc")) ==
+        Left(ConfigError.InvalidInteger("CHILLMATE_LISTEN_PORT"))
+    )
+    assert(
+      AppConfig.parse(Password + ("CHILLMATE_DB_PORT" -> "0")) ==
+        Left(ConfigError.OutOfRange("CHILLMATE_DB_PORT", 1, 65535))
+    )
+    assert(AppConfig.parse(Password) == Right(AppConfig.load(Password)))
+  }
+
+  test("ServerConfig and DatabaseConfig enforce port bounds and non-empty fields") {
+    assert(ServerConfig(0).listenPort == 0)
+    assert(ServerConfig(65535).listenPort == 65535)
+    val _ = intercept[IllegalArgumentException](ServerConfig(-1))
+    val _ = intercept[IllegalArgumentException](ServerConfig(65536))
+
+    assert(DatabaseConfig("localhost", 1, "db", "user", "pw").port == 1)
+    assert(DatabaseConfig("localhost", 65535, "db", "user", "pw").port == 65535)
+    val _ = intercept[IllegalArgumentException](DatabaseConfig("localhost", 0, "db", "user", "pw"))
+    val _ = intercept[IllegalArgumentException](DatabaseConfig("localhost", 65536, "db", "user", "pw"))
+    val _ = intercept[IllegalArgumentException](DatabaseConfig("", 5432, "db", "user", "pw"))
+    val _ = intercept[IllegalArgumentException](DatabaseConfig("localhost", 5432, "", "user", "pw"))
+    val _ = intercept[IllegalArgumentException](DatabaseConfig("localhost", 5432, "db", "", "pw"))
+    val _ = intercept[IllegalArgumentException](DatabaseConfig("localhost", 5432, "db", "user", ""))
+  }
+
   private def startFailure(env: Map[String, String]): Option[String] =
     try
-      AppConfig.load(env)
+      val _ = AppConfig.load(env)
       None
     catch case failure: IllegalStateException => Some(failure.getMessage)

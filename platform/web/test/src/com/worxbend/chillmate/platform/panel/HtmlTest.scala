@@ -23,6 +23,10 @@ object HtmlTest extends TestSuite:
     def replaceChildren(next: FakeElement*): Unit =
       children = js.Array(next*)
 
+    def appendChild(child: FakeElement): FakeElement =
+      val _ = children.push(child)
+      child
+
     def querySelectorAll(selector: String): js.Dynamic =
       val matched =
         if selector == s"[${Html.KeyAttribute}]" then children.filter(_.attrs.contains(Html.KeyAttribute))
@@ -62,6 +66,23 @@ object HtmlTest extends TestSuite:
         val withCss = Html.el("div", "card").asInstanceOf[FakeElement]
         assert(!emptyCss.attrs.contains("class"))
         assert(withCss.attrs.get("class") == Some("card"))
+      }
+    }
+
+    test("add and append attach children in order") {
+      val dummy = new FakeElement("body")
+      withFakeDom(dummy) {
+        val parent = Html.el("div", "wrap")
+        val first = Html.el("span", "one")
+        val second = Html.el("span", "two")
+        Html.add(parent, first, second)
+        val third = Html.el("span", "three")
+        val returned = Html.append(parent, third)
+        assert(returned eq parent)
+        assert(
+          parent.asInstanceOf[FakeElement].children.toVector.map(_.attrs.get("class")) ==
+            Vector(Some("one"), Some("two"), Some("three"))
+        )
       }
     }
 

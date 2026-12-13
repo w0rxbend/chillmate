@@ -1,0 +1,127 @@
+package com.worxbend.chillmate.platform.domain
+
+import java.nio.charset.StandardCharsets
+import java.time.Instant
+import wvlet.uni.test.UniTest
+
+class DomainInvariantsTest extends UniTest:
+  private val Now = Instant.parse("2026-12-13T10:00:00Z")
+
+  private def utf8(text: String): Array[Byte] = text.getBytes(StandardCharsets.UTF_8)
+
+  test("RequestFingerprint uses value-based Array[Byte] equality and hashCode with matches delegating to equals") {
+    val a = RequestFingerprint("POST", "/v1/hubs", "hub_id=hall", utf8("digest-1"))
+    val b = RequestFingerprint("POST", "/v1/hubs", "hub_id=hall", utf8("digest-1"))
+    val diffBytes = RequestFingerprint("POST", "/v1/hubs", "hub_id=hall", utf8("digest-2"))
+    val diffQuery = RequestFingerprint("POST", "/v1/hubs", "hub_id=attic", utf8("digest-1"))
+
+    assert(a.bodySha256 ne b.bodySha256)
+    assert(a == b)
+    assert(a.hashCode == b.hashCode)
+    assert(a.matches(b))
+    assert(a != diffBytes)
+    assert(!a.matches(diffBytes))
+    assert(a != diffQuery)
+    assert(!a.matches(diffQuery))
+    assert(!a.equals("not-a-fingerprint"))
+  }
+
+  test("IdempotencyWrite and IdempotencyClaim.Replay use value-based Array[Byte] equality and hashCode") {
+    val w1 = IdempotencyWrite("key-1", 201, Some("application/json"), utf8("""{"ok":true}"""))
+    val w2 = IdempotencyWrite("key-1", 201, Some("application/json"), utf8("""{"ok":true}"""))
+    val wDiff = IdempotencyWrite("key-1", 201, Some("application/json"), utf8("""{"ok":false}"""))
+
+    assert(w1.body ne w2.body)
+    assert(w1 == w2)
+    assert(w1.hashCode == w2.hashCode)
+    assert(w1 != wDiff)
+    assert(!w1.equals("other"))
+
+    val r1 = IdempotencyClaim.Replay(201, Some("application/json"), utf8("""{"ok":true}"""))
+    val r2 = IdempotencyClaim.Replay(201, Some("application/json"), utf8("""{"ok":true}"""))
+    val rDiff = IdempotencyClaim.Replay(201, Some("application/json"), utf8("""{"ok":false}"""))
+
+    assert(r1.body ne r2.body)
+    assert(r1 == r2)
+    assert(r1.hashCode == r2.hashCode)
+    assert(r1 != rDiff)
+    assert(r1 != IdempotencyClaim.InFlight)
+  }
+
+  test("StoredKey enforces completion invariants, supports value equality, and validates via fromRow") {
+    val fp1 = RequestFingerprint("POST", "/v1/hubs", "hub_id=hall", utf8("abc"))
+    val fp2 = RequestFingerprint("POST", "/v1/hubs", "hub_id=hall", utf8("abc"))
+
+    val inFlight1 = StoredKey.inFlight(fp1)
+    val inFlight2 = StoredKey(fp2, None, None, None)
+    assert(inFlight1.isInFlight)
+    assert(inFlight1 == inFlight2)
+    assert(inFlight1.hashCode == inFlight2.hashCode)
+    assert(StoredKey.fromRow(fp1, None, None, None) == Some(inFlight1))
+
+    val write = IdempotencyWrite("key-1", 201, Some("application/json"), utf8("body"))
+    val done1 = inFlight1.completed(write)
+    val done2 = StoredKey(fp2, Some(201), Some("application/json"), Some(utf8("body")))
+    assert(!done1.isInFlight)
+    assert(done1 == done2)
+    assert(done1.hashCode == done2.hashCode)
+    assert(done1 != inFlight1)
+    assert(StoredKey.fromRow(fp1, Some(201), Some("application/json"), Some(utf8("body"))) == Some(done1))
+
+    // Completed response without contentType is valid.
+    val noContentType = StoredKey(fp1, Some(204), None, Some(Array.emptyByteArray))
+    assert(!noContentType.isInFlight)
+    assert(StoredKey.fromRow(fp1, Some(204), None, Some(Array.emptyByteArray)) == Some(noContentType))
+
+    // Half-populated states are rejected both by constructor and by fromRow.
+    val invalidRows = Vector(
+      (Some(201), None, None),
+      (Some(201), Some("application/json"), None),
+      (None, None, Some(utf8("body"))),
+      (None, Some("application/json"), Some(utf8("body"))),
+      (None, Some("application/json"), None),
+    )
+    invalidRows.foreach { (status, contentType, body) =>
+      assert(StoredKey.fromRow(fp1, status, contentType, body).isEmpty)
+      intercept[IllegalArgumentException](StoredKey(fp1, status, contentType, body))
+    }
+  }
+
+  test("HubId, SensorId, and ResourceId trusted/fromToken factories enforce IdPattern and SensorId.fromHub converts safely") {
+    val hub = HubId.trusted("living-room")
+    assert(hub.value == "living-room")
+    assert(SensorId.fromHub(hub) == SensorId.trusted("living-room"))
+    assert(SensorId.fromToken("0123456789abcdef0123") == SensorId.trusted("s0123456789abcdef0123"))
+    assert(ResourceId.trusted("0123456789abcdefghij").value == "0123456789abcdefghij")
+
+    Vector("", "ab", "UPPER", "1starts-digit", "ends-dash-", "bad_char").foreach { bad =>
+      intercept[IllegalArgumentException](HubId.trusted(bad))
+    }
+    Vector("", "ab", "UPPER", "s12", "s0123456789ABCDEF0123", "bad_char").foreach { bad =>
+      intercept[IllegalArgumentException](SensorId.trusted(bad))
+    }
+    Vector("", "1", "0123456789ABCDEF0123", "not-valid-token!").foreach { bad =>
+      intercept[IllegalArgumentException](SensorId.fromToken(bad))
+    }
+    Vector("", "short", "0123456789ABCDEFGHIJ", "0123456789abcdefghijk").foreach { bad =>
+      intercept[IllegalArgumentException](ResourceId.trusted(bad))
+    }
+  }
+
+  test("SampleWindow rejects inverted ranges and SampleQuery requires positive limit") {
+    val earlier = Now
+    val later = Now.plusSeconds(60)
+    assert(SampleWindow(None, None, None).start.isEmpty)
+    assert(SampleWindow(None, Some(earlier), None).start.contains(earlier))
+    assert(SampleWindow(None, None, Some(later)).end.contains(later))
+    assert(SampleWindow(None, Some(earlier), Some(earlier)).start.contains(earlier))
+    assert(SampleWindow(None, Some(earlier), Some(later)).end.contains(later))
+    val _ = intercept[IllegalArgumentException](SampleWindow(None, Some(later), Some(earlier)))
+
+    val hub = HubId.trusted("hall")
+    val sensor = SensorId.fromHub(hub)
+    val window = SampleWindow(None, None, None)
+    assert(SampleQuery(hub, sensor, window, None, 1).limit == 1)
+    val _ = intercept[IllegalArgumentException](SampleQuery(hub, sensor, window, None, 0))
+    val _ = intercept[IllegalArgumentException](SampleQuery(hub, sensor, window, None, -5))
+  }

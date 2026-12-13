@@ -9,8 +9,13 @@ import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.parse.PrometheusTextParser
 import com.worxbend.chillmate.platform.store.MemoryReadingStore
 
+import java.nio.charset.StandardCharsets
 import java.time.Instant
+import wvlet.uni.http.ContentType
+import wvlet.uni.http.HttpContent
+import wvlet.uni.http.HttpStatus
 import wvlet.uni.http.Request
+import wvlet.uni.http.Response
 import wvlet.uni.json.JSON.JSONBoolean
 import wvlet.uni.json.JSON.JSONDouble
 import wvlet.uni.json.JSON.JSONLong
@@ -39,7 +44,7 @@ class HttpValidationTest extends UniTest:
       .post("http://127.0.0.1/v1/hubs?hub_id=hall")
       .withJsonContent("""{"nested":{"a":1,"a":2}}""")
     val nestedResult = JsonBodyReader.jsonObject(nestedDuplicate, RequestId)
-    ApiFixture.expectProblem(
+    ApiFixture.assertProblem(
       nestedResult.left.toOption.getOrElse(fail("Expected nested duplicate key rejection.")),
       ProblemShape(
         400,
@@ -50,6 +55,263 @@ class HttpValidationTest extends UniTest:
       ),
       requireNoStore = false,
     )
+
+    val arrayNestedDuplicate = Request
+      .post("http://127.0.0.1/v1/hubs?hub_id=hall")
+      .withJsonContent("""{"items":[{"a":1,"a":2}]}""")
+    val arrayNestedResult = JsonBodyReader.jsonObject(arrayNestedDuplicate, RequestId)
+    ApiFixture.assertProblem(
+      arrayNestedResult.left.toOption.getOrElse(fail("Expected array-nested duplicate key rejection.")),
+      ProblemShape(
+        400,
+        "INVALID_ARGUMENT",
+        "invalid-argument",
+        "Invalid argument",
+        "The request body must not contain duplicate keys.",
+      ),
+      requireNoStore = false,
+    )
+  }
+
+  test("JsonBodyReader rejects invalid UTF-8, malformed JSON, non-object roots, and enforces 4096-byte cap") {
+    val badUtf8 = Request
+      .post("http://127.0.0.1/v1/hubs?hub_id=hall")
+      .withContent(HttpContent.bytes(Array[Byte](0xff.toByte, 0xfe.toByte), ContentType.ApplicationJson))
+    ApiFixture.assertProblem(
+      JsonBodyReader.jsonObject(badUtf8, RequestId).left.toOption.getOrElse(fail("Expected invalid UTF-8 rejection.")),
+      ProblemShape(
+        400,
+        "INVALID_ARGUMENT",
+        "invalid-argument",
+        "Invalid argument",
+        "The request body must be valid UTF-8.",
+      ),
+      requireNoStore = false,
+    )
+
+    val malformed = Request
+      .post("http://127.0.0.1/v1/hubs?hub_id=hall")
+      .withJsonContent("{not-valid-json")
+    ApiFixture.assertProblem(
+      JsonBodyReader.jsonObject(malformed, RequestId).left.toOption.getOrElse(fail("Expected malformed JSON rejection.")),
+      ProblemShape(
+        400,
+        "INVALID_ARGUMENT",
+        "invalid-argument",
+        "Invalid argument",
+        "The request body is not valid JSON.",
+      ),
+      requireNoStore = false,
+    )
+
+    Vector("[]", "[1,2,3]").foreach { nonObject =>
+      val req = Request.post("http://127.0.0.1/v1/hubs?hub_id=hall").withJsonContent(nonObject)
+      ApiFixture.assertProblem(
+        JsonBodyReader.jsonObject(req, RequestId).left.toOption.getOrElse(fail(s"Expected non-object rejection for $nonObject.")),
+        ProblemShape(
+          400,
+          "INVALID_ARGUMENT",
+          "invalid-argument",
+          "Invalid argument",
+          "The request body must be a JSON object.",
+        ),
+        requireNoStore = false,
+      )
+    }
+
+    Vector("\"hello\"", "42", "true", "null").foreach { scalar =>
+      val req = Request.post("http://127.0.0.1/v1/hubs?hub_id=hall").withJsonContent(scalar)
+      ApiFixture.assertProblem(
+        JsonBodyReader.jsonObject(req, RequestId).left.toOption.getOrElse(fail(s"Expected scalar rejection for $scalar.")),
+        ProblemShape(
+          400,
+          "INVALID_ARGUMENT",
+          "invalid-argument",
+          "Invalid argument",
+          "The request body is not valid JSON.",
+        ),
+        requireNoStore = false,
+      )
+    }
+
+    val prefix = """{"pad":""""
+    val suffix = """"}"""
+    val exactLen = JsonBodyReader.MaxRequestBodyBytes - prefix.length - suffix.length
+    val exact4096 = prefix + ("a" * exactLen) + suffix
+    assert(exact4096.getBytes(StandardCharsets.UTF_8).length == 4096)
+    assert(JsonBodyReader.jsonObject(Request.post("http://127.0.0.1/v1/hubs").withJsonContent(exact4096), RequestId).isRight)
+
+    val over4097 = prefix + ("a" * (exactLen + 1)) + suffix
+    assert(over4097.getBytes(StandardCharsets.UTF_8).length == 4097)
+    ApiFixture.assertProblem(
+      JsonBodyReader
+        .jsonObject(Request.post("http://127.0.0.1/v1/hubs").withJsonContent(over4097), RequestId)
+        .left
+        .toOption
+        .getOrElse(fail("Expected 413 for 4097-byte body.")),
+      ProblemShape(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        "payload-too-large",
+        "Payload too large",
+        "The request body must be at most 4096 bytes.",
+      ),
+      requireNoStore = false,
+    )
+
+    // Multi-byte UTF-8 counts encoded bytes (not UTF-16 chars) against the 4096-byte cap.
+    val multiByteOver = prefix + ("a" * (exactLen - 1)) + "é" + suffix
+    assert(multiByteOver.length == 4096)
+    assert(multiByteOver.getBytes(StandardCharsets.UTF_8).length == 4097)
+    assert(
+      JsonBodyReader
+        .jsonObject(Request.post("http://127.0.0.1/v1/hubs").withJsonContent(multiByteOver), RequestId)
+        .left
+        .toOption
+        .map(_.statusCode) == Some(413)
+    )
+  }
+
+  test("RequestArguments.emptyScrapeBody allows empty or {} and rejects non-empty objects or bad Content-Type") {
+    val emptyReq = Request.post("http://127.0.0.1/v1/hubs/hall:scrape")
+    assert(RequestArguments.emptyScrapeBody(emptyReq, RequestId) == Right(()))
+
+    val emptyObjReq = Request.post("http://127.0.0.1/v1/hubs/hall:scrape").withJsonContent("{}")
+    assert(RequestArguments.emptyScrapeBody(emptyObjReq, RequestId) == Right(()))
+
+    val nonEmptyReq = Request.post("http://127.0.0.1/v1/hubs/hall:scrape").withJsonContent("""{"extra":1}""")
+    ApiFixture.assertProblem(
+      RequestArguments.emptyScrapeBody(nonEmptyReq, RequestId).left.toOption.getOrElse(fail("Expected non-empty scrape body rejection.")),
+      ProblemShape(
+        400,
+        "INVALID_ARGUMENT",
+        "invalid-argument",
+        "Invalid argument",
+        "The scrape body must be an empty object.",
+      ),
+      requireNoStore = false,
+    )
+
+    val badContentTypeReq = Request
+      .post("http://127.0.0.1/v1/hubs/hall:scrape")
+      .withTextContent("{}")
+      .withContentType(ContentType.TextPlain)
+    ApiFixture.assertProblem(
+      RequestArguments.emptyScrapeBody(badContentTypeReq, RequestId).left.toOption.getOrElse(fail("Expected 415 on bad Content-Type.")),
+      ProblemShape(
+        415,
+        "UNSUPPORTED_MEDIA_TYPE",
+        "unsupported-media-type",
+        "Unsupported media type",
+        "Content-Type must be application/json.",
+      ),
+      requireNoStore = false,
+    )
+
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(
+      new MemoryReadingStore(ids),
+      ids,
+      new PrometheusTextParser(),
+      new ScriptedFetcher(Reply.text(ApiFixture.TemperatureLine), Reply.text(ApiFixture.TemperatureLine)),
+    )
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+    assert(server.route(emptyReq).statusCode == 201)
+    assert(server.route(emptyObjReq).statusCode == 201)
+    ApiFixture.assertProblem(
+      server.route(nonEmptyReq),
+      ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "The scrape body must be an empty object."),
+    )
+    ApiFixture.assertProblem(
+      server.route(badContentTypeReq),
+      ProblemShape(415, "UNSUPPORTED_MEDIA_TYPE", "unsupported-media-type", "Unsupported media type", "Content-Type must be application/json."),
+    )
+  }
+
+  test("createHub and RequestArguments reject missing or invalid hub_id and missing metrics_url") {
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new ScriptedFetcher())
+
+    val missingHubId = server.route(
+      Request.post("http://127.0.0.1/v1/hubs").withJsonContent("""{"metrics_url":"http://127.0.0.1/metrics"}""")
+    )
+    val missingHubIdBody = ApiFixture.expectProblem(
+      missingHubId,
+      ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "hub_id is required."),
+    )
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(missingHubIdBody), "parameter") == "hub_id")
+
+    val invalidHubId = server.route(ApiFixture.createHubRequest("http://127.0.0.1", "BAD_ID"))
+    val invalidHubIdBody = ApiFixture.expectProblem(
+      invalidHubId,
+      ProblemShape(
+        400,
+        "INVALID_ARGUMENT",
+        "invalid-argument",
+        "Invalid argument",
+        "hub_id must match the hub id pattern.",
+      ),
+    )
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(invalidHubIdBody), "parameter") == "hub_id")
+
+    val missingUrl = server.route(Request.post("http://127.0.0.1/v1/hubs?hub_id=hall").withJsonContent("{}"))
+    val missingUrlBody = ApiFixture.expectProblem(
+      missingUrl,
+      ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "metrics_url is required."),
+    )
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(missingUrlBody), "pointer") == "#/metrics_url")
+  }
+
+  test("RequestArguments.sampleWindow rejects malformed interval bounds and accepts equal interval_start == interval_end") {
+    val badStart = RequestArguments.sampleWindow(Map("interval_start" -> "not-a-timestamp"), RequestId)
+    val badStartBody = ApiFixture.expectProblem(
+      badStart.left.toOption.getOrElse(fail("Expected malformed interval_start rejection.")),
+      ProblemShape(
+        400,
+        "INVALID_ARGUMENT",
+        "invalid-argument",
+        "Invalid argument",
+        "interval_start must be an RFC 3339 timestamp.",
+      ),
+      requireNoStore = false,
+    )
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(badStartBody), "parameter") == "interval_start")
+
+    val badEnd = RequestArguments.sampleWindow(Map("interval_end" -> "2026-12-02 15:00:00Z"), RequestId)
+    val badEndBody = ApiFixture.expectProblem(
+      badEnd.left.toOption.getOrElse(fail("Expected malformed interval_end rejection.")),
+      ProblemShape(
+        400,
+        "INVALID_ARGUMENT",
+        "invalid-argument",
+        "Invalid argument",
+        "interval_end must be an RFC 3339 timestamp.",
+      ),
+      requireNoStore = false,
+    )
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(badEndBody), "parameter") == "interval_end")
+
+    val ts = "2026-12-02T15:00:00Z"
+    val equalInstant = Instant.parse(ts)
+    assert(
+      RequestArguments.sampleWindow(Map("interval_start" -> ts, "interval_end" -> ts), RequestId) ==
+        Right(SampleWindow(None, Some(equalInstant), Some(equalInstant)))
+    )
+
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(
+      new MemoryReadingStore(ids),
+      ids,
+      new PrometheusTextParser(),
+      new ScriptedFetcher(Reply.text(ApiFixture.TemperatureLine)),
+    )
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+    assert(server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape")).statusCode == 201)
+    val equalWindowResp = server.route(
+      Request.get(s"http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples?interval_start=$ts&interval_end=$ts")
+    )
+    assert(equalWindowResp.statusCode == 200)
+    assert(ApiFixture.arrayField(ApiFixture.json(equalWindowResp), "samples").isEmpty)
   }
 
   test("JsonBodyReader distinguishes missing vs invalid vs text fields and keeps stringField intact") {
@@ -81,6 +343,20 @@ class HttpValidationTest extends UniTest:
       .withTextContent("""{"metrics_url":"http://127.0.0.1/metrics"}""")
       .setHeader("Content-Type", "application/json;")
     assert(JsonBodyReader.jsonObject(trailingSemi, RequestId).left.toOption.map(_.statusCode) == Some(415))
+
+    val duplicateContentType = Request
+      .post("http://127.0.0.1/v1/hubs")
+      .withTextContent("""{"metrics_url":"http://127.0.0.1/metrics"}""")
+      .setHeader("Content-Type", "application/json")
+      .addHeader("Content-Type", "application/json")
+    assert(JsonBodyReader.jsonObject(duplicateContentType, RequestId).left.toOption.map(_.statusCode) == Some(415))
+
+    val mixedContentType = Request
+      .post("http://127.0.0.1/v1/hubs")
+      .withJsonContent("""{"metrics_url":"http://127.0.0.1/metrics"}""")
+      .addHeader("Content-Type", "application/json")
+      .addHeader("Content-Type", "text/plain")
+    assert(JsonBodyReader.jsonObject(mixedContentType, RequestId).left.toOption.map(_.statusCode) == Some(415))
 
     val unknown = JsonBodyReader.rejectUnknown(Seq("a/b~c" -> JSONString("v")), Set("metrics_url"), RequestId)
     val body = ApiFixture.expectProblem(
@@ -123,6 +399,97 @@ class HttpValidationTest extends UniTest:
 
     assert(RequestArguments.maskedMetricsUrl(None, Seq.empty, RequestId) == Right(None))
     assert(RequestArguments.maskedMetricsUrl(Some(""), Seq.empty, RequestId) == Right(None))
+    assert(
+      RequestArguments.maskedMetricsUrl(
+        Some(""),
+        Seq("metrics_url" -> JSONString("http://127.0.0.1/metrics")),
+        RequestId,
+      ) == Right(None)
+    )
+    val invalidEmptyMask = RequestArguments.maskedMetricsUrl(
+      Some(""),
+      Seq("metrics_url" -> JSONString("https://example.com/other")),
+      RequestId,
+    )
+    val invalidEmptyMaskBody = ApiFixture.expectProblem(
+      invalidEmptyMask.left.toOption.getOrElse(fail("Expected invalid metrics_url rejection under empty mask.")),
+      ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", MetricsUrlDetail),
+      requireNoStore = false,
+    )
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(invalidEmptyMaskBody), "pointer") == "#/metrics_url")
+  }
+
+  test("listSensors, listSamples, and listScrapes validate stateless query params before parent existence while keeping cursor checks after") {
+    val ids = new SequenceIds
+    val store = new MemoryReadingStore(ids)
+    val server = ApiFixture.platform(store, ids, new PrometheusTextParser(), new ScriptedFetcher())
+    val notFound = ProblemShape(404, "NOT_FOUND", "not-found", "Not found", "The resource does not exist.")
+    val badPageSize = ProblemShape(
+      400,
+      "INVALID_ARGUMENT",
+      "invalid-argument",
+      "Invalid argument",
+      "page_size must be an integer greater than or equal to 0.",
+    )
+    val unknownParam = ProblemShape(
+      400,
+      "INVALID_ARGUMENT",
+      "invalid-argument",
+      "Invalid argument",
+      "Unknown query parameter bogus.",
+    )
+
+    // Missing hub: stateless query errors return 400 before 404.
+    ApiFixture.assertProblem(server.route(Request.get("http://127.0.0.1/v1/hubs/missing/sensors?page_size=-1")), badPageSize)
+    ApiFixture.assertProblem(server.route(Request.get("http://127.0.0.1/v1/hubs/missing/sensors?bogus=1")), unknownParam)
+    ApiFixture.assertProblem(server.route(Request.get("http://127.0.0.1/v1/hubs/missing/scrapes?page_size=-1")), badPageSize)
+    ApiFixture.assertProblem(server.route(Request.get("http://127.0.0.1/v1/hubs/missing/scrapes?bogus=1")), unknownParam)
+    ApiFixture.assertProblem(
+      server.route(Request.get("http://127.0.0.1/v1/hubs/missing/sensors/living-room/samples?page_size=-1")),
+      badPageSize,
+    )
+    ApiFixture.assertProblem(
+      server.route(Request.get("http://127.0.0.1/v1/hubs/missing/sensors/living-room/samples?bogus=1")),
+      unknownParam,
+    )
+    ApiFixture.assertProblem(
+      server.route(
+        Request.get(
+          "http://127.0.0.1/v1/hubs/missing/sensors/living-room/samples?interval_start=2026-12-02T16:00:00Z&interval_end=2026-12-02T15:00:00Z"
+        )
+      ),
+      ProblemShape(
+        400,
+        "INVALID_ARGUMENT",
+        "invalid-argument",
+        "Invalid argument",
+        "interval_end must be later than interval_start.",
+      ),
+    )
+
+    // Missing hub/sensor with valid stateless params and an invalid page_token still returns 404 (cursor check stays after parent check).
+    ApiFixture.assertProblem(server.route(Request.get("http://127.0.0.1/v1/hubs/missing/sensors?page_token=bad!token")), notFound)
+    ApiFixture.assertProblem(server.route(Request.get("http://127.0.0.1/v1/hubs/missing/scrapes?page_token=bad!token")), notFound)
+    ApiFixture.assertProblem(
+      server.route(Request.get("http://127.0.0.1/v1/hubs/missing/sensors/living-room/samples?page_token=bad!token")),
+      notFound,
+    )
+
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+    ApiFixture.assertProblem(
+      server.route(Request.get("http://127.0.0.1/v1/hubs/hall/sensors/missing/samples?interval_start=not-a-time")),
+      ProblemShape(
+        400,
+        "INVALID_ARGUMENT",
+        "invalid-argument",
+        "Invalid argument",
+        "interval_start must be an RFC 3339 timestamp.",
+      ),
+    )
+    ApiFixture.assertProblem(
+      server.route(Request.get("http://127.0.0.1/v1/hubs/hall/sensors/missing/samples?page_token=bad!token")),
+      notFound,
+    )
   }
 
   test("RequestArguments.sampleWindow rejects NUL bytes in metric while allowing unknown metrics without NUL") {
@@ -265,4 +632,77 @@ class HttpValidationTest extends UniTest:
         "metric must not contain NUL characters.",
       ),
     )
+  }
+
+  test("ContentTypes enforces single-header multiplicity and falls back to contentType on requests and responses") {
+    val reqHeader = Request.post("http://127.0.0.1/v1/hubs").setHeader("Content-Type", "application/json")
+    assert(ContentTypes.of(reqHeader) == Some("application/json"))
+
+    val reqFallback = Request
+      .post("http://127.0.0.1/v1/hubs")
+      .withContent(HttpContent.bytes(ApiFixture.bytes("{}"), ContentType("application/json")))
+    assert(reqFallback.headerValues("Content-Type").isEmpty)
+    assert(ContentTypes.of(reqFallback) == Some("application/json"))
+
+    val reqMulti = reqHeader.addHeader("Content-Type", "text/plain")
+    assert(ContentTypes.of(reqMulti).isEmpty)
+
+    val reqEmpty = Request.get("http://127.0.0.1/v1/hubs")
+    assert(ContentTypes.of(reqEmpty).isEmpty)
+
+    val respHeader = Response.ok.setHeader("Content-Type", "application/problem+json")
+    assert(ContentTypes.of(respHeader) == Some("application/problem+json"))
+    assert(Problems.isProblem(respHeader))
+
+    val respFallback = Response(HttpStatus.BadRequest_400)
+      .withContent(HttpContent.bytes(ApiFixture.bytes("{}"), ContentType("application/problem+json")))
+    assert(respFallback.headerValues("Content-Type").isEmpty)
+    assert(ContentTypes.of(respFallback) == Some("application/problem+json"))
+    assert(Problems.isProblem(respFallback))
+
+    val respMulti = Response.ok
+      .addHeader("Content-Type", "application/problem+json")
+      .addHeader("Content-Type", "application/json")
+    assert(ContentTypes.of(respMulti).isEmpty)
+    assert(!Problems.isProblem(respMulti))
+    assert(Idempotency.snapshot("123e4567-e89b-12d3-a456-426614174001", respMulti).contentType.isEmpty)
+  }
+
+  test("RequestArguments.maskedMetricsUrl validates update_mask before fields and handles all mask modes") {
+    val validFields = Seq("metrics_url" -> JSONString("http://127.0.0.1/metrics"))
+    val badFields = Seq("metrics_url" -> JSONLong(99L))
+
+    // Invalid update_mask takes precedence even when metrics_url is missing or non-string.
+    Vector(Seq.empty, badFields, validFields).foreach { fields =>
+      val badMask = RequestArguments.maskedMetricsUrl(Some("other"), fields, RequestId)
+      val body = ApiFixture.expectProblem(
+        badMask.left.toOption.getOrElse(fail("Expected invalid update_mask rejection.")),
+        ProblemShape(
+          400,
+          "INVALID_ARGUMENT",
+          "invalid-argument",
+          "Invalid argument",
+          "update_mask must be empty, *, or metrics_url.",
+        ),
+        requireNoStore = false,
+      )
+      assert(ApiFixture.stringField(ApiFixture.firstFieldError(body), "parameter") == "update_mask")
+    }
+
+    assert(RequestArguments.maskedMetricsUrl(None, validFields, RequestId) == Right(Some("http://127.0.0.1/metrics")))
+    assert(RequestArguments.maskedMetricsUrl(Some("*"), validFields, RequestId) == Right(Some("http://127.0.0.1/metrics")))
+    assert(
+      RequestArguments.maskedMetricsUrl(Some("metrics_url"), validFields, RequestId) ==
+        Right(Some("http://127.0.0.1/metrics"))
+    )
+
+    Vector(Some("*"), Some("metrics_url")).foreach { mask =>
+      val missing = RequestArguments.maskedMetricsUrl(mask, Seq.empty, RequestId)
+      val body = ApiFixture.expectProblem(
+        missing.left.toOption.getOrElse(fail(s"Expected missing metrics_url rejection for mask $mask.")),
+        ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "metrics_url is required."),
+        requireNoStore = false,
+      )
+      assert(ApiFixture.stringField(ApiFixture.firstFieldError(body), "pointer") == "#/metrics_url")
+    }
   }

@@ -90,3 +90,13 @@ class MetricsUrlTest extends UniTest:
     )
     rejected.foreach(url => assert(MetricsUrl.accept(url).isEmpty))
   }
+
+  test("MetricsUrl.trusted validates inputs and widens to String") {
+    val trusted: MetricsUrl = MetricsUrl.trusted("http://127.0.0.1:8080/metrics")
+    val asString: String = trusted
+    assert(asString == "http://127.0.0.1:8080/metrics")
+    val acceptedAsString: Option[String] = MetricsUrl.accept(asString)
+    assert(acceptedAsString == Some(asString))
+    val _ = intercept[IllegalArgumentException](MetricsUrl.trusted("https://127.0.0.1/metrics"))
+    val _ = intercept[IllegalArgumentException](MetricsUrl.trusted("http://user:pass@127.0.0.1/metrics"))
+  }

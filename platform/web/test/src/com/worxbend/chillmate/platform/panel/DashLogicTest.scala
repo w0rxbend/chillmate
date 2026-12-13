@@ -225,8 +225,12 @@ object DashLogicTest extends TestSuite:
       assert(Chart.moment(validDate.getTime(), Window.Week) == "Fri 09:05")
       assert(Chart.moment(validDate.getTime(), Window.Day) == "09:05")
       val invalidDate = new js.Date(Double.NaN)
+      assert(DisplayText.clock(invalidDate) == "")
       assert(DisplayText.shortWeekday(invalidDate) == "")
       assert(DisplayText.day(invalidDate) == "")
+      assert(DisplayText.moment(validDate.getTime(), Window.Week) == "Fri 09:05")
+      assert(DisplayText.moment(Double.NaN, Window.Week) == "")
+      assert(DisplayText.moment(Double.NaN, Window.Day) == "")
     }
     test("PageText.httpSuffix formats optional status codes") {
       assert(PageText.httpSuffix(LoadFailure(Some(503))) == ", HTTP 503")
@@ -352,5 +356,15 @@ object DashLogicTest extends TestSuite:
       assert(DisplayText.roomName("  guest_room  ") == "Guest room")
       assert(DisplayText.roomName("---") == "---")
       assert(DisplayText.roomName("___") == "___")
+    }
+    test("Plot.runs guards non-finite domain spans and Plot.windowDomain handles future skew") {
+      val points = Vector(Point(0d, 20d), Point(300000d, 21d), Point(1200000d, 22d))
+      assert(Plot.runs(points, PlotDomain(Double.NaN, Double.NaN, 0d, 10d)).length == 2)
+      assert(Plot.runs(points, PlotDomain(0d, Double.PositiveInfinity, 0d, 10d)).length == 2)
+
+      val skewed = Vector(Point(Now - 60000d, 20d), Point(Now + 180000d, 22d), Point(Double.NaN, 21d))
+      val win = Plot.windowDomain(skewed, Now, Window.Day.spanMillis, Gauge.Temperature.scale.minSpan)
+      assert(win.endMillis == Now + 180000d)
+      assert(win.startMillis == Now + 180000d - Window.Day.spanMillis)
     }
   }

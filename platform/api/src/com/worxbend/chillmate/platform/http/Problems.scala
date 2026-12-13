@@ -33,7 +33,7 @@ object Problems:
     problem(ProblemKind.InvalidArgument, detail, requestId, errors)
 
   def badPageToken(requestId: String): Response =
-    invalid(requestId, PageTokenDetail, field(PageTokenDetail, "page_token"))
+    invalid(requestId, PageTokenDetail, field(PageTokenDetail, WireParams.PageToken))
 
   def notFound(requestId: String): Response =
     problem(ProblemKind.NotFound, NotFoundDetail, requestId, Vector.empty)
@@ -45,7 +45,7 @@ object Problems:
     problem(ProblemKind.FailedPrecondition, ChildrenDetail, requestId, Vector.empty)
 
   def alreadyExists(requestId: String): Response =
-    val errors = Vector(FieldError(ExistsDetail, None, Some("hub_id"), ProblemKind.AlreadyExists.code))
+    val errors = Vector(FieldError.forParameter(ExistsDetail, WireParams.HubId, ProblemKind.AlreadyExists))
     problem(ProblemKind.AlreadyExists, ExistsDetail, requestId, errors)
 
   def aborted(requestId: String): Response =
@@ -53,7 +53,7 @@ object Problems:
 
   def reused(requestId: String): Response =
     val kind = ProblemKind.IdempotencyKeyReused
-    problem(kind, ReusedDetail, requestId, Vector(FieldError(ReusedDetail, None, Some("Idempotency-Key"), kind.code)))
+    problem(kind, ReusedDetail, requestId, Vector(FieldError.forParameter(ReusedDetail, Idempotency.KeyHeader, kind)))
 
   def payload(requestId: String): Response =
     problem(ProblemKind.PayloadTooLarge, PayloadDetail, requestId, Vector.empty)
@@ -65,24 +65,24 @@ object Problems:
     problem(ProblemKind.Internal, InternalDetail, requestId, Vector.empty)
 
   def shed(requestId: String): Response =
-    problem(ProblemKind.ResourceExhausted, ShedDetail, requestId, Vector.empty)
+    problem(ProblemKind.ResourceExhausted, ShedDetail, requestId, Vector.empty).setHeader("Retry-After", "1")
 
   def paused(requestId: String): Response =
     problem(ProblemKind.Unavailable, PausedDetail, requestId, Vector.empty)
 
   def field(detail: String, parameter: String): Vector[FieldError] =
-    Vector(FieldError(detail, None, Some(parameter), ProblemKind.InvalidArgument.code))
+    Vector(FieldError.forParameter(detail, parameter, ProblemKind.InvalidArgument))
 
   def pointer(detail: String, pointer: String): Vector[FieldError] =
-    Vector(FieldError(detail, Some(pointer), None, ProblemKind.InvalidArgument.code))
+    Vector(FieldError.forPointer(detail, pointer, ProblemKind.InvalidArgument))
 
   def isProblem(response: Response): Boolean =
-    response.header("Content-Type").orElse(response.contentType.map(ContentType.value)).exists(_.startsWith(ProblemJson))
+    ContentTypes.of(response).exists(_.startsWith(ProblemJson))
 
   private def problem(kind: ProblemKind, detail: String, requestId: String, errors: Vector[FieldError]): Response =
     Response(kind.status)
       .withContent(HttpContent.text(document(kind, detail, requestId, errors).toJSON, problemType))
-      .setHeader("Content-Type", ProblemJson)
+      .setHeader(ContentTypes.Header, ProblemJson)
 
   private def document(kind: ProblemKind, detail: String, requestId: String, errors: Vector[FieldError]): JSONObject =
     val fields = Vector.newBuilder[(String, JSONValue)]

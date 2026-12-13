@@ -23,7 +23,7 @@ object HomeFeedTest extends TestSuite:
 
   private def flushMicrotasks(): Future[Unit] =
     val done = Promise[Unit]()
-    js.timers.setTimeout(0)(done.success(()))
+    val _ = js.timers.setTimeout(0)(done.success(()))
     done.future
 
   val tests: Tests = Tests {
@@ -378,6 +378,184 @@ object HomeFeedTest extends TestSuite:
         currentNow = BaseNow + 15000d
         tickFn()
         assert(feed.state.nowMillis == BaseNow + 15000d)
+        feed.stop()
+      }
+    }
+
+    test("failed Future from rooms settles cleanly to Failed(LoadFailure(None)) and honors generation guard") {
+      val first = Promise[Either[LoadFailure, Vector[Room]]]()
+      val second = Promise[Either[LoadFailure, Vector[Room]]]()
+      var calls = 0
+      val hall = room("hall", 21d)
+
+      val feed = HomeFeed(
+        _ => (),
+        rooms = Some { () =>
+          calls += 1
+          calls match
+            case 1 => Future.failed(new RuntimeException("unexpected transport throw"))
+            case 2 => first.future
+            case _ => second.future
+        },
+        history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+        clock = () => BaseNow,
+      )
+
+      feed.refresh()
+      flushMicrotasks()
+        .flatMap { _ =>
+          assert(feed.state.status == LoadStatus.Failed(LoadFailure(None)))
+          // Start overlapping refreshes: newer succeeds, older fails with a failed Future -> stale failure is dropped
+          feed.refresh()
+          feed.refresh()
+          second.success(Right(Vector(hall)))
+          flushMicrotasks()
+        }
+        .flatMap { _ =>
+          assert(feed.state.status == LoadStatus.Ready)
+          assert(feed.state.rooms == Vector(hall))
+          first.failure(new RuntimeException("stale failure"))
+          flushMicrotasks()
+        }
+        .map { _ =>
+          assert(feed.state.status == LoadStatus.Ready)
+          assert(feed.state.rooms == Vector(hall))
+        }
+    }
+
+    test("one room's failed history Future does not drop sibling rooms' trend updates") {
+      val hall = room("hall")
+      val kitchen = room("kitchen")
+      val kitchenPoints = Vector(Point(BaseNow, 23d))
+
+      val feed = HomeFeed(
+        _ => (),
+        rooms = Some(() => Future.successful(Right(Vector(hall, kitchen)))),
+        history = Some { (r, _, _, _) =>
+          if r.id == hall.id then Future.failed(new RuntimeException("hall boom"))
+          else Future.successful(Right(kitchenPoints))
+        },
+        clock = () => BaseNow,
+      )
+
+      feed.refresh()
+      flushMicrotasks().map { _ =>
+        assert(feed.state.trends.get(kitchen.id) == Some(kitchenPoints))
+        assert(feed.state.trends.get(hall.id).isEmpty)
+      }
+    }
+
+    test("partial new-room trend load does not discard an in-flight full-cadence trend load for other rooms") {
+      val hall = room("hall")
+      val kitchen = room("kitchen")
+      val loft = room("loft")
+      val initialHall = Vector(Point(BaseNow, 20d))
+      val initialKitchen = Vector(Point(BaseNow, 21d))
+      val updatedHall = Vector(Point(BaseNow + 60000d, 20.5))
+      val updatedKitchen = Vector(Point(BaseNow + 60000d, 21.5))
+      val loftTrend = Vector(Point(BaseNow + 60000d, 19d))
+
+      var currentRooms = Vector(hall, kitchen)
+      var cadenceFull = false
+      val hallFull = Promise[Either[LoadFailure, Vector[Point]]]()
+      val kitchenFull = Promise[Either[LoadFailure, Vector[Point]]]()
+      val loftPartial = Promise[Either[LoadFailure, Vector[Point]]]()
+
+      val feed = HomeFeed(
+        _ => (),
+        rooms = Some(() => Future.successful(Right(currentRooms))),
+        history = Some { (r, _, _, _) =>
+          if r.id == loft.id then loftPartial.future
+          else if !cadenceFull then
+            Future.successful(Right(if r.id == hall.id then initialHall else initialKitchen))
+          else if r.id == hall.id then hallFull.future
+          else kitchenFull.future
+        },
+        clock = () => BaseNow,
+      )
+
+      def doRefresh(): Future[Unit] =
+        feed.refresh()
+        flushMicrotasks()
+
+      // Refresh 1 (cadence 0) seeds hall & kitchen trends; refreshes 2..5 advance cadence to 4.
+      doRefresh()
+        .flatMap(_ => doRefresh())
+        .flatMap(_ => doRefresh())
+        .flatMap(_ => doRefresh())
+        .flatMap(_ => doRefresh())
+        .flatMap { _ =>
+          assert(feed.state.trends == Map(hall.id -> initialHall, kitchen.id -> initialKitchen))
+          // Refresh 6 (cadence 5 % 5 == 0) starts in-flight full-cadence load for hall & kitchen
+          cadenceFull = true
+          doRefresh()
+        }
+        .flatMap { _ =>
+          // Refresh 7 (cadence 6 % 5 != 0) introduces loft -> starts partial trend load for loft only
+          currentRooms = Vector(hall, kitchen, loft)
+          doRefresh()
+        }
+        .flatMap { _ =>
+          loftPartial.success(Right(loftTrend))
+          flushMicrotasks()
+        }
+        .flatMap { _ =>
+          assert(feed.state.trends.get(loft.id) == Some(loftTrend))
+          // Now the earlier full-cadence load for hall & kitchen completes and must NOT be discarded
+          hallFull.success(Right(updatedHall))
+          kitchenFull.success(Right(updatedKitchen))
+          flushMicrotasks()
+        }
+        .map { _ =>
+          assert(feed.state.trends.get(hall.id) == Some(updatedHall))
+          assert(feed.state.trends.get(kitchen.id) == Some(updatedKitchen))
+          assert(feed.state.trends.get(loft.id) == Some(loftTrend))
+        }
+    }
+
+    test("in-flight trend load from before stop is rejected after stop") {
+      val hall = room("hall")
+      val pending = Promise[Either[LoadFailure, Vector[Point]]]()
+      var updatesAfterStop = 0
+      var stopped = false
+
+      val feed = HomeFeed(
+        _ => if stopped then updatesAfterStop += 1,
+        rooms = Some(() => Future.successful(Right(Vector(hall)))),
+        history = Some((_, _, _, _) => pending.future),
+        clock = () => BaseNow,
+        setInterval = (_, _) => 1,
+        clearInterval = _ => (),
+      )
+
+      feed.start()
+      flushMicrotasks()
+        .flatMap { _ =>
+          feed.stop()
+          stopped = true
+          pending.success(Right(Vector(Point(BaseNow, 21d))))
+          flushMicrotasks()
+        }
+        .map { _ =>
+          assert(updatesAfterStop == 0)
+          assert(feed.state.trends.isEmpty)
+        }
+    }
+
+    test("HomeFeed accepts FeedRuntime for grouped I/O and timer callbacks") {
+      val hall = room("hall", 22d)
+      val runtime = FeedRuntime(
+        rooms = Some(() => Future.successful(Right(Vector(hall)))),
+        history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(BaseNow, 22d))))),
+        clock = () => BaseNow,
+        setInterval = (_, _) => 1,
+        clearInterval = _ => (),
+      )
+      val feed = HomeFeed(_ => (), runtime)
+      feed.start()
+      flushMicrotasks().map { _ =>
+        assert(feed.state.rooms == Vector(hall))
+        assert(feed.state.trends.get(hall.id) == Some(Vector(Point(BaseNow, 22d))))
         feed.stop()
       }
     }

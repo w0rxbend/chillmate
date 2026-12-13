@@ -6,7 +6,6 @@ import com.worxbend.chillmate.platform.domain.HubRecord
 import com.worxbend.chillmate.platform.domain.IdSource
 import com.worxbend.chillmate.platform.domain.IdempotencyWrite
 import com.worxbend.chillmate.platform.domain.ScrapeCommit
-import com.worxbend.chillmate.platform.domain.ScrapeFailure
 import com.worxbend.chillmate.platform.domain.ScrapeOutcome
 import com.worxbend.chillmate.platform.domain.ScrapeRecord
 import com.worxbend.chillmate.platform.domain.ScrapeTimes
@@ -32,20 +31,23 @@ final class ScrapeService(
     val fetched = gate.fetch(hub.id.value, hub.metricsUrl)
     val finished = clock.instant()
     val times = ScrapeTimes(started, finished, finished)
-    remember(hub.id, fetched)
     def store(capture: Either[ScrapeOutcome.Failed, Vector[GaugeSample]]): ScrapeAttempt =
-      ScrapeAttempt.Stored(commit(hub, times, capture, record))
+      commit(hub, times, capture, record) match
+        case Some(saved) =>
+          remember(hub.id, fetched)
+          ScrapeAttempt.Stored(saved)
+        case None => ScrapeAttempt.MissingHub
     fetched match
       case HubFetch.Shed         => ScrapeAttempt.Shed
       case HubFetch.Open         => ScrapeAttempt.Open
       case HubFetch.Text(text)   => store(parsed(text))
-      case HubFetch.Invalid      => store(Left(invalid))
-      case HubFetch.Status(code) => store(failed(ScrapeFailure.UpstreamStatus, Some(code)))
-      case HubFetch.Unavailable  => store(failed(ScrapeFailure.UpstreamUnavailable, None))
+      case HubFetch.Invalid      => store(Left(ScrapeOutcome.expositionInvalid))
+      case HubFetch.Status(code) => store(Left(ScrapeOutcome.upstreamStatus(code)))
+      case HubFetch.Unavailable  => store(Left(ScrapeOutcome.upstreamUnavailable))
 
   private def parsed(text: String): Either[ScrapeOutcome.Failed, Vector[GaugeSample]] =
     parser.parse(text) match
-      case ParseOutcome.Rejected          => Left(invalid)
+      case ParseOutcome.Rejected          => Left(ScrapeOutcome.expositionInvalid)
       case ParseOutcome.Accepted(samples) => Right(samples)
 
   private def commit(
@@ -53,17 +55,10 @@ final class ScrapeService(
       times: ScrapeTimes,
       capture: Either[ScrapeOutcome.Failed, Vector[GaugeSample]],
       record: Option[ScrapeRecord => IdempotencyWrite],
-  ): ScrapeRecord =
-    store.commitScrape(ScrapeCommit(hub.id, ids.resourceId(), times, hub.metricsUrl, capture), record)
+  ): Option[ScrapeRecord] =
+    store.commitScrapeIfPresent(ScrapeCommit(hub.id, ids.resourceId(), times, hub.metricsUrl, capture), record)
 
   private def remember(hubId: HubId, fetched: HubFetch): Unit =
     fetched match
       case HubFetch.Text(body) => latest.remember(hubId.value, body)
       case _                   => ()
-
-  private def failed(failure: ScrapeFailure, status: Option[Int]): Either[ScrapeOutcome.Failed, Vector[GaugeSample]] =
-    Left(ScrapeOutcome.Failed(failure, status))
-
-  /** The hub answered 200, but the body was not a usable exposition. */
-  private def invalid: ScrapeOutcome.Failed =
-    ScrapeOutcome.Failed(ScrapeFailure.ExpositionInvalid, Some(ScrapeOutcome.UpstreamOk))

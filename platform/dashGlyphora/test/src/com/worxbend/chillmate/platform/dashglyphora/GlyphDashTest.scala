@@ -13,6 +13,7 @@ import wvlet.uni.test.UniTest
 
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class GlyphDashTest extends UniTest:
@@ -20,18 +21,19 @@ class GlyphDashTest extends UniTest:
     val loads = new AtomicInteger
     val app = GlyphDash(() => GlyphDashTest.ready(loads.incrementAndGet()))
     Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
-      pilot.waitUntil("the gauge is drawn")(pilot.screenText.contains("hubs/hall-1"))
+      pilot.await("the gauge is drawn")(pilot.screenText.contains("hubs/hall-1"))
       assert(pilot.screenText.contains("chillmate"))
       assert(pilot.screenText.contains("living-room"))
       assert(pilot.screenText.contains("temperature C"))
       assert(pilot.screenText.contains("23.4"))
       val afterFirst = loads.get()
-      pilot.press("r").waitForIdle()
-      pilot.waitUntil("the reload is drawn")(pilot.screenText.contains("hall-2"))
+      pilot.pressKey("r")
+      pilot.awaitIdle()
+      pilot.await("the reload is drawn")(pilot.screenText.contains("hall-2"))
       assert(loads.get() > afterFirst)
       assert(pilot.screenText.contains("hubs/hall-2"))
       assert(!pilot.screenText.contains("hall-1"))
-      pilot.press("q")
+      pilot.pressKey("q")
       assert(pilot.awaitTermination())
     }
   }
@@ -43,13 +45,13 @@ class GlyphDashTest extends UniTest:
       GlyphDashTest.ready(1)
     )
     Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
-      pilot.waitUntil("loading is drawn")(pilot.screenText.contains("reading hubs"))
+      pilot.await("loading is drawn")(pilot.screenText.contains("reading hubs"))
       assert(pilot.screenText.contains("chillmate"))
       assert(pilot.screenText.contains("reading hubs"))
       release.countDown()
-      pilot.waitUntil("ready state is drawn")(pilot.screenText.contains("hubs/hall-1"))
+      pilot.await("ready state is drawn")(pilot.screenText.contains("hubs/hall-1"))
       assert(!pilot.screenText.contains("reading hubs"))
-      pilot.press("q")
+      pilot.pressKey("q")
       assert(pilot.awaitTermination())
     }
   }
@@ -57,10 +59,10 @@ class GlyphDashTest extends UniTest:
   test("shows Empty state when no hubs are stored") {
     val app = GlyphDash(() => DashView.Empty)
     Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
-      pilot.waitUntil("empty state is drawn")(pilot.screenText.contains("no hubs stored"))
+      pilot.await("empty state is drawn")(pilot.screenText.contains("no hubs stored"))
       assert(pilot.screenText.contains("chillmate"))
       assert(pilot.screenText.contains("no hubs stored"))
-      pilot.press("q")
+      pilot.pressKey("q")
       assert(pilot.awaitTermination())
     }
   }
@@ -74,14 +76,14 @@ class GlyphDashTest extends UniTest:
         case n => GlyphDashTest.ready(n)
     )
     Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
-      pilot.waitUntil("initial ready is drawn")(pilot.screenText.contains("hubs/hall-1"))
-      pilot.press("r")
-      pilot.waitUntil("failed state is drawn")(pilot.screenText.contains("The platform could not be reached."))
+      pilot.await("initial ready is drawn")(pilot.screenText.contains("hubs/hall-1"))
+      pilot.pressKey("r")
+      pilot.await("failed state is drawn")(pilot.screenText.contains("The platform could not be reached."))
       assert(!pilot.screenText.contains("hubs/hall-1"))
-      pilot.press("r")
-      pilot.waitUntil("recovered ready is drawn")(pilot.screenText.contains("hubs/hall-3"))
+      pilot.pressKey("r")
+      pilot.await("recovered ready is drawn")(pilot.screenText.contains("hubs/hall-3"))
       assert(!pilot.screenText.contains("The platform could not be reached."))
-      pilot.press("q")
+      pilot.pressKey("q")
       assert(pilot.awaitTermination())
     }
   }
@@ -102,14 +104,14 @@ class GlyphDashTest extends UniTest:
     )
     Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
       assert(firstStarted.await(5, TimeUnit.SECONDS))
-      pilot.press("r")
-      pilot.waitUntil("the newer reload is drawn")(pilot.screenText.contains("hubs/hall-2"))
+      pilot.pressKey("r")
+      pilot.await("the newer reload is drawn")(pilot.screenText.contains("hubs/hall-2"))
       releaseFirst.countDown()
       assert(firstFinished.await(5, TimeUnit.SECONDS))
-      pilot.waitForIdle()
+      pilot.awaitIdle()
       assert(pilot.screenText.contains("hubs/hall-2"))
       assert(!pilot.screenText.contains("hubs/hall-1"))
-      pilot.press("q")
+      pilot.pressKey("q")
       assert(pilot.awaitTermination())
     }
   }
@@ -130,14 +132,14 @@ class GlyphDashTest extends UniTest:
     )
     Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
       assert(firstStarted.await(5, TimeUnit.SECONDS))
-      pilot.press("r")
-      pilot.waitUntil("the newer reload is drawn")(pilot.screenText.contains("hubs/hall-2"))
+      pilot.pressKey("r")
+      pilot.await("the newer reload is drawn")(pilot.screenText.contains("hubs/hall-2"))
       releaseFirst.countDown()
       assert(firstFinished.await(5, TimeUnit.SECONDS))
-      pilot.waitForIdle()
+      pilot.awaitIdle()
       assert(pilot.screenText.contains("hubs/hall-2"))
       assert(!pilot.screenText.contains("The dashboard failed with IllegalStateException."))
-      pilot.press("q")
+      pilot.pressKey("q")
       assert(pilot.awaitTermination())
     }
   }
@@ -145,9 +147,9 @@ class GlyphDashTest extends UniTest:
   test("a failed read stays on the error line") {
     val app = GlyphDash(() => DashView.Failed(DashFailure.Unreachable))
     Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
-      pilot.waitUntil("the error is drawn")(pilot.screenText.contains("The platform could not be reached."))
+      pilot.await("the error is drawn")(pilot.screenText.contains("The platform could not be reached."))
       assert(pilot.screenText.contains("chillmate"))
-      pilot.press("q")
+      pilot.pressKey("q")
       assert(pilot.awaitTermination())
     }
   }
@@ -155,14 +157,65 @@ class GlyphDashTest extends UniTest:
   test("a defect in the loader is not shown as an outage") {
     val app = GlyphDash(() => throw IllegalStateException("broken loader"))
     Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
-      pilot.waitUntil("the defect is drawn")(
+      pilot.await("the defect is drawn")(
         pilot.screenText.contains("The dashboard failed with IllegalStateException.")
       )
       assert(pilot.screenText.contains("chillmate"))
-      pilot.press("q")
+      pilot.pressKey("q")
       assert(pilot.awaitTermination())
     }
   }
+
+  test("runForOrigin renders BadOrigin without opening HttpSyncClient") {
+    val opened = new AtomicBoolean(false)
+    GlyphDash.runForOrigin(
+      "http://user:pass@127.0.0.1:8080",
+      () => {
+        opened.set(true)
+        throw IllegalStateException("client should not be opened")
+      }
+    ) { app =>
+      Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
+        pilot.await("bad origin is drawn")(
+          pilot.screenText.contains("The platform origin must be an http URL.")
+        )
+        assert(!opened.get())
+        pilot.pressKey("q")
+        assert(pilot.awaitTermination())
+      }
+    }
+  }
+
+  test("quitting during an in-flight load stops cleanly and closes the TaskScope") {
+    val started = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val finished = new CountDownLatch(1)
+    val app = GlyphDash(() =>
+      started.countDown()
+      try
+        val _ = release.await(5, TimeUnit.SECONDS)
+        GlyphDashTest.ready(1)
+      finally finished.countDown()
+    )
+    Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
+      assert(started.await(5, TimeUnit.SECONDS))
+      pilot.await("loading is drawn")(pilot.screenText.contains("reading hubs"))
+      pilot.pressKey("q")
+      assert(pilot.awaitTermination())
+    }
+    release.countDown()
+    assert(finished.await(5, TimeUnit.SECONDS))
+  }
+
+  extension (pilot: Pilot)
+    private def pressKey(key: String): Unit =
+      val _ = pilot.press(key)
+
+    private def awaitIdle(): Unit =
+      val _ = pilot.waitForIdle()
+
+    private def await(label: String)(condition: => Boolean): Unit =
+      val _ = pilot.waitUntil(label)(condition)
 
 object GlyphDashTest:
   def ready(generation: Int): DashView =

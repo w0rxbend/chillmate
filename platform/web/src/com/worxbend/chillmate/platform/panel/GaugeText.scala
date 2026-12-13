@@ -13,15 +13,18 @@ private[panel] object GaugeText:
 
   /** The value with the decimals its gauge shows. Negative zero shows as zero. */
   def value(gauge: Gauge, reading: Double): String =
-    val text = s"%.${gauge.scale.decimals}f".format(reading)
-    if isNegativeZeroText(text) then text.substring(1) else text
+    if !reading.isFinite then "–"
+    else
+      val text = s"%.${gauge.scale.decimals}f".format(reading)
+      if isNegativeZeroText(text) then text.substring(1) else text
 
   /** Whole minutes, hours, or days since a moment, for a person reading a dashboard. */
   def elapsed(seconds: Double): String =
-    if seconds < SecondsPerMinute then "just now"
+    if !seconds.isFinite then ""
+    else if seconds < SecondsPerMinute then "just now"
     else if seconds < SecondsPerHour then s"${(seconds / SecondsPerMinute).toInt} min ago"
     else if seconds < SecondsPerDay then s"${(seconds / SecondsPerHour).toInt} h ago"
-    else s"${(seconds / SecondsPerDay).toInt} d ago"
+    else s"${math.floor(seconds / SecondsPerDay).toLong} d ago"
 
   private def isNegativeZeroText(text: String): Boolean =
     if !text.startsWith("-0") then false
@@ -29,8 +32,4 @@ private[panel] object GaugeText:
     else text.length > 3 && text.charAt(2) == '.' && allZerosFrom(text, 3)
 
   private def allZerosFrom(text: String, start: Int): Boolean =
-    var idx = start
-    while idx < text.length do
-      if text.charAt(idx) != '0' then return false
-      idx += 1
-    true
+    (start until text.length).forall(text.charAt(_) == '0')

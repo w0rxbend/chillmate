@@ -4,6 +4,7 @@ import org.scalajs.dom
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.scalajs.js
+import scala.util.control.NonFatal
 
 /** The dialog and its two slots: live holds the header and rings, chart the controls and chart. */
 private[panel] final case class SheetSlots(dialog: dom.html.Dialog, live: dom.Element, chart: dom.Element)
@@ -12,27 +13,48 @@ private[panel] final case class SheetSlots(dialog: dom.html.Dialog, live: dom.El
   * The open room, gauge, and window live in the location hash, so a link reopens the same sheet.
   * The chart slot repaints only when its state changes, so a refresh keeps hover and the table open.
   */
-private[panel] final class DashPage(shell: PageShell, sheet: SheetSlots)(using ExecutionContext):
-  private val tracker = DashPage.SheetTracker(
+private[panel] final class DashPage(
+    shell: PageShell,
+    sheet: SheetSlots,
+    rooms: Option[() => Future[Either[LoadFailure, Vector[Room]]]] = None,
+    history: Option[(Room, Gauge, Window, Double) => Future[Either[LoadFailure, Vector[Point]]]] = None,
+)(using ExecutionContext):
+  private val tracker = SheetTracker(
     PanelHash.read(dom.window.location.hash),
     () => paint(),
+    history = history,
   )
-  private val paintedChart = Store(Option.empty[DashPage.ChartSnapshot])
+  private val paintedChart = Store(Option.empty[ChartSnapshot])
   private val started = Store(false)
-  private val feed = HomeFeed(onFeedChange)
-  private val actions = DetailActions(
+  private val closingProgrammatically = Store(false)
+  private val feed = HomeFeed(onFeedChange, FeedRuntime(rooms = rooms, history = history))
+  private val chartActions = ChartActions(
     gauge => choose(tracker.selection.copy(gauge = gauge)),
     window => choose(tracker.selection.copy(window = window)),
-    () => sheet.dialog.close(),
   )
+  private val onClose: js.Function1[dom.Event, Unit] = _ =>
+    if closingProgrammatically.state then closingProgrammatically.update(_ => false)
+    else if !sheet.dialog.open then choose(tracker.selection.copy(room = None))
+  private val onBackdropClick: js.Function1[dom.MouseEvent, Unit] = event => closeOnBackdrop(event)
+  private val onHash: js.Function1[dom.Event, Unit] = _ => onHashChange()
 
   def start(): Unit =
     if !started.state then
       started.update(_ => true)
-      sheet.dialog.addEventListener("close", (_: dom.Event) => choose(tracker.selection.copy(room = None)))
-      sheet.dialog.addEventListener("click", (event: dom.MouseEvent) => closeOnBackdrop(event))
-      dom.window.addEventListener("hashchange", (_: dom.Event) => onHashChange())
+      sheet.dialog.addEventListener("close", onClose)
+      sheet.dialog.addEventListener("click", onBackdropClick)
+      dom.window.addEventListener("hashchange", onHash)
       feed.start()
+
+  def stop(): Unit =
+    if started.state then
+      started.update(_ => false)
+      sheet.dialog.removeEventListener("close", onClose)
+      sheet.dialog.removeEventListener("click", onBackdropClick)
+      dom.window.removeEventListener("hashchange", onHash)
+      paintedChart.update(_ => None)
+      closingProgrammatically.update(_ => false)
+      feed.stop()
 
   /** A pointer click outside the dialog box landed on the backdrop; ignore dialog padding and keyboard clicks. */
   private def closeOnBackdrop(event: dom.MouseEvent): Unit =
@@ -63,53 +85,40 @@ private[panel] final class DashPage(shell: PageShell, sheet: SheetSlots)(using E
       case Some(room) => paintSheet(state, room)
       case None =>
         paintedChart.update(_ => None)
-        if sheet.dialog.open then sheet.dialog.close()
+        if sheet.dialog.open then closeDialogProgrammatically()
+
+  private def closeDialogProgrammatically(): Unit =
+    closingProgrammatically.update(_ => true)
+    try sheet.dialog.close()
+    catch
+      case NonFatal(error) =>
+        closingProgrammatically.update(_ => false)
+        throw error
 
   private def pick(id: RoomId): Unit = choose(tracker.selection.copy(room = Some(id)))
 
   private def paintSheet(state: FeedState, room: Room): Unit =
     val snapshot = tracker.snapshot
     val accent = state.accentOf(room.id)
-    val data = DetailData(room, snapshot.selection, snapshot.points, snapshot.status, state.nowMillis)
     sheet.dialog.setAttribute("style", s"--accent: $accent")
-    Html.replace(sheet.live, DetailView.live(data, actions)*)
+    Html.replace(sheet.live, DetailView.live(room, state.nowMillis, () => sheet.dialog.close())*)
     if !paintedChart.state.contains(snapshot) then
-      Html.replace(sheet.chart, DetailView.chart(data, actions)*)
+      Html.replace(sheet.chart, DetailView.chart(snapshot, state.nowMillis, chartActions)*)
       paintedChart.update(_ => Some(snapshot))
-    if !sheet.dialog.open then sheet.dialog.showModal()
+    if !sheet.dialog.open then
+      closingProgrammatically.update(_ => false)
+      sheet.dialog.showModal()
 
 private[panel] object DashPage:
-  private enum ChartLoad:
-    case Pending
-    case InFlight(requestId: Long)
-    case Ready(points: Vector[Point])
-    case Failed(failure: LoadFailure)
-
-  /** The open sheet's chart lifecycle state, private to DashPage. */
-  private final case class SheetState(selection: DashSelection, load: ChartLoad):
-    def snapshot: ChartSnapshot =
-      load match
-        case ChartLoad.Pending | ChartLoad.InFlight(_) => ChartSnapshot(selection, Vector.empty, LoadStatus.Loading)
-        case ChartLoad.Ready(points)                   => ChartSnapshot(selection, points, LoadStatus.Ready)
-        case ChartLoad.Failed(failure)                 => ChartSnapshot(selection, Vector.empty, LoadStatus.Failed(failure))
-
-    def needsLoad: Boolean =
-      load match
-        case ChartLoad.Pending => true
-        case _                 => false
-
-    def canRetry: Boolean =
-      load match
-        case ChartLoad.Failed(_) => true
-        case _                   => false
-
-  private[panel] final case class ChartSnapshot(
-      selection: DashSelection,
-      points: Vector[Point],
-      status: LoadStatus,
-  )
-
-  private[panel] final case class SelectOutcome(selectionChanged: Boolean, stateChanged: Boolean)
+  private[panel] type ChartSnapshot = com.worxbend.chillmate.platform.panel.ChartSnapshot
+  private[panel] val ChartSnapshot: com.worxbend.chillmate.platform.panel.ChartSnapshot.type =
+    com.worxbend.chillmate.platform.panel.ChartSnapshot
+  private[panel] type SelectOutcome = com.worxbend.chillmate.platform.panel.SelectOutcome
+  private[panel] val SelectOutcome: com.worxbend.chillmate.platform.panel.SelectOutcome.type =
+    com.worxbend.chillmate.platform.panel.SelectOutcome
+  private[panel] type SheetTracker = com.worxbend.chillmate.platform.panel.SheetTracker
+  private[panel] val SheetTracker: com.worxbend.chillmate.platform.panel.SheetTracker.type =
+    com.worxbend.chillmate.platform.panel.SheetTracker
 
   private[panel] final case class DialogBox(left: Double, right: Double, top: Double, bottom: Double):
     def contains(x: Double, y: Double): Boolean =
@@ -118,59 +127,3 @@ private[panel] object DashPage:
   /** True only for pointer clicks whose coordinates fall strictly outside the dialog border box. */
   private[panel] def isOutsideDialog(detail: Double, clientX: Double, clientY: Double, box: DialogBox): Boolean =
     detail != 0d && !box.contains(clientX, clientY)
-
-  /** Tracks sheet selection transitions, monotonic request IDs, and retry-on-refresh without DOM coupling. */
-  private[panel] final class SheetTracker(
-      initial: DashSelection,
-      onChange: () => Unit,
-      history: Option[(Room, Gauge, Window, Double) => Future[Either[LoadFailure, Vector[Point]]]] = None,
-      clock: () => Double = () => js.Date.now(),
-  )(using ExecutionContext):
-    private val fetchHistory =
-      history.getOrElse((room, gauge, window, now) => HomeLoad.history(room, gauge, window, now))
-    private val sheetStore = Store(SheetState(initial, ChartLoad.Pending))
-    private val sheetRequestId = Store(0L)
-    private val lastFeedLoadedAt = Store(Option.empty[Double])
-
-    def selection: DashSelection = sheetStore.state.selection
-
-    def snapshot: ChartSnapshot = sheetStore.state.snapshot
-
-    def openRoom(rooms: Vector[Room]): Option[Room] =
-      sheetStore.state.selection.room.flatMap(id => rooms.find(_.id == id))
-
-    def select(next: DashSelection, rooms: Vector[Room]): SelectOutcome =
-      val current = sheetStore.state
-      if next != current.selection then
-        sheetStore.update(_ => SheetState(next, ChartLoad.Pending))
-        openRoom(rooms).foreach(loadSheet)
-        SelectOutcome(selectionChanged = true, stateChanged = true)
-      else if next.room.isDefined && current.canRetry then
-        openRoom(rooms) match
-          case Some(room) =>
-            loadSheet(room)
-            SelectOutcome(selectionChanged = false, stateChanged = true)
-          case None => SelectOutcome(selectionChanged = false, stateChanged = false)
-      else SelectOutcome(selectionChanged = false, stateChanged = false)
-
-    def onFeed(state: FeedState): Unit =
-      val refreshed = state.loadedAtMillis.exists(at => !lastFeedLoadedAt.state.contains(at))
-      if refreshed then lastFeedLoadedAt.update(_ => state.loadedAtMillis)
-      openRoom(state.rooms).foreach { room =>
-        val current = sheetStore.state
-        if current.needsLoad || (refreshed && current.canRetry) then loadSheet(room)
-      }
-
-    /** Sends the chart request with a monotonic ID so stale and ABA replies are dropped. */
-    private def loadSheet(room: Room): Unit =
-      sheetRequestId.update(_ + 1L)
-      val requestId = sheetRequestId.state
-      val target = sheetStore.state.selection
-      sheetStore.update(_.copy(load = ChartLoad.InFlight(requestId)))
-      fetchHistory(room, target.gauge, target.window, clock()).foreach { result =>
-        val current = sheetStore.state
-        if current.selection == target && current.load == ChartLoad.InFlight(requestId) then
-          val nextLoad = result.fold(ChartLoad.Failed(_), ChartLoad.Ready(_))
-          sheetStore.update(_.copy(load = nextLoad))
-          onChange()
-      }

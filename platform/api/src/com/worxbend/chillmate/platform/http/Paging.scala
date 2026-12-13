@@ -10,6 +10,7 @@ import com.worxbend.chillmate.platform.domain.SampleQuery
 import com.worxbend.chillmate.platform.domain.SampleRecord
 import com.worxbend.chillmate.platform.domain.ScrapeKey
 import com.worxbend.chillmate.platform.domain.ScrapeRecord
+import com.worxbend.chillmate.platform.domain.SensorId
 import com.worxbend.chillmate.platform.store.ReadingStore
 
 import java.time.Clock
@@ -31,7 +32,7 @@ final class Paging(store: ReadingStore, ids: IdSource, clock: Clock):
           case None => Left(Problems.badPageToken(requestId))
           case Some(cursor) if cursor.listName != listing.name || cursor.fingerprint != listing.fingerprint =>
             val detail = "page_token does not match this list."
-            Left(Problems.invalid(requestId, detail, Problems.field(detail, "page_token")))
+            Left(Problems.invalid(requestId, detail, Problems.field(detail, WireParams.PageToken)))
           case Some(cursor) => Right(Some(cursor.sortKey))
 
   /** Slices one page from `rows` (one lookahead row signals another page), persists the next cursor if needed, and encodes the list response. */
@@ -47,6 +48,7 @@ final class Paging(store: ReadingStore, ids: IdSource, clock: Clock):
     Response.ok.withJsonContent(WireJson.list(listing.name, kept.map(encode), token))
 
   /** Backwards-compatible alias for [[issuePageResponse]]. */
+  @deprecated("Use issuePageResponse instead.", "0.1.0")
   def pageOf[A](rows: Vector[A], pageSize: Int, listing: Listing)(
       sortKey: A => String,
       encode: A => JSONValue,
@@ -62,7 +64,7 @@ end Paging
 object Paging:
   val DefaultPageSize: Int = 50
   val MaxPageSize: Int = 1000
-  val Params: Set[String] = Set("page_size", "page_token")
+  val Params: Set[String] = Set(WireParams.PageSize, WireParams.PageToken)
 
   /** Separates the parts of a fingerprint or a sort key. */
   private val Separator = "\u001f"
@@ -88,13 +90,19 @@ object Paging:
     Listing("samples", fingerprint)
 
   def pageRequest(query: Map[String, String], requestId: String): Either[Response, PageRequest] =
-    pageSize(query.get("page_size"), requestId).map(size => PageRequest(size, query.get("page_token")))
+    pageSize(query.get(WireParams.PageSize), requestId).map(size => PageRequest(size, query.get(WireParams.PageToken)))
 
   def sampleSortKey(row: SampleRecord): String =
     Vector(TimeText.write(row.observedAt), row.metric, row.sampleId.value).mkString(Separator)
 
   def scrapeSortKey(row: ScrapeRecord): String =
     Vector(TimeText.write(row.startedAt), row.scrapeId.value).mkString(Separator)
+
+  def hubKey(raw: Option[String], requestId: String): Either[Response, Option[HubId]] =
+    decodeKey(raw, requestId)(HubId.from)
+
+  def sensorKey(raw: Option[String], requestId: String): Either[Response, Option[SensorId]] =
+    decodeKey(raw, requestId)(SensorId.from)
 
   def sampleKey(raw: Option[String], requestId: String): Either[Response, Option[SampleKey]] =
     decodeSortKey(raw, requestId) {
@@ -119,10 +127,14 @@ object Paging:
   private def decodeSortKey[A](raw: Option[String], requestId: String)(
       parse: Array[String] => Option[A]
   ): Either[Response, Option[A]] =
+    decodeKey(raw, requestId)(encoded => parse(encoded.split(Separator, -1)))
+
+  private def decodeKey[A](raw: Option[String], requestId: String)(
+      parse: String => Option[A]
+  ): Either[Response, Option[A]] =
     raw match
-      case None => Right(None)
-      case Some(encoded) =>
-        parse(encoded.split(Separator, -1)).map(Some(_)).toRight(Problems.badPageToken(requestId))
+      case None          => Right(None)
+      case Some(encoded) => parse(encoded).map(Some(_)).toRight(Problems.badPageToken(requestId))
 
   /** Zero means the default. A size above the limit, even one too large for an Int, means the limit. */
   private def pageSize(raw: Option[String], requestId: String): Either[Response, Int] =
@@ -132,7 +144,8 @@ object Paging:
         val parsed = text.toIntOption.getOrElse(MaxPageSize)
         Right(if parsed == 0 then DefaultPageSize else math.min(parsed, MaxPageSize))
       case Some(_) =>
-        Left(Problems.invalid(requestId, Problems.PageSizeDetail, Problems.field(Problems.PageSizeDetail, "page_size")))
+        val error = Problems.field(Problems.PageSizeDetail, WireParams.PageSize)
+        Left(Problems.invalid(requestId, Problems.PageSizeDetail, error))
 
   private def optionalJsonString(value: Option[String]): JSONValue =
     value.fold[JSONValue](JSONNull())(JSONString(_))

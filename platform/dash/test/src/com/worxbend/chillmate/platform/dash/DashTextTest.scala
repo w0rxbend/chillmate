@@ -110,4 +110,41 @@ class DashTextTest extends UniTest:
     assert(GaugeLabel.of("bad metric") == "metric")
     assert(GaugeLabel.of("bad\u001bmetric") == "metric")
     assert(GaugeLabel.of("a.b") == "metric")
+    assert(GaugeLabel.of("caf\u00e9") == "metric")
+    assert(GaugeLabel.of("temp_\u0661") == "metric")
+    assert(GaugeLabel.of("\u6e29\u5ea6") == "metric")
+    assert(GaugeLabel.of("\u0442\u0435\u043c\u043f") == "metric")
+    assert(GaugeLabel.of("\u03b8\u03b5\u03c1\u03bc") == "metric")
+    assert(GaugeLabel.of("\uff41\uff42") == "metric")
+    assert(GaugeLabel.of(null) == "metric")
+  }
+
+  test("long custom gauge labels and non-ASCII metric names render safely within the 128-character limit") {
+    val exact128Metric = "m" * 128
+    val over128Metric = "m" * 129
+    val over200Metric = "m" * 200
+    assert(GaugeLabel.of(over128Metric) == over128Metric)
+
+    val sensor = SensorCard(
+      "caf\u00e9",
+      "A4:C1:38:02:83:F4",
+      Vector(
+        GaugeReading(exact128Metric, "10.0"),
+        GaugeReading(over200Metric, "12.5"),
+        GaugeReading("caf\u00e9", "21.0")
+      )
+    )
+    val hub = HubCard(DashJsonTest.hubName("hubs/hall"), "http://192.168.1.20/metrics", Vector(sensor))
+    val lines = DashText.lines(DashView.Ready(Vector(hub), false))
+    assert(
+      lines == Vector(
+        "chillmate",
+        "hubs/hall",
+        "  http://192.168.1.20/metrics",
+        "  caf\u00e9  A4:C1:38:02:83:F4",
+        s"    $exact128Metric 10.0",
+        s"    $exact128Metric 12.5",
+        "    metric           21.0"
+      )
+    )
   }

@@ -13,7 +13,7 @@ object ScrapePlan:
       case Right(gauges) =>
         SensorPlan.assign(commit.hubId, existing, gauges, ids) match
           case SensorPlan.Conflict =>
-            failedPlan(commit, ScrapeOutcome.Failed(ScrapeFailure.SensorConflict, Some(ScrapeOutcome.UpstreamOk)))
+            failedPlan(commit, ScrapeOutcome.sensorConflict)
           case SensorPlan.Ready(groups) => readyPlan(commit, groups, ids)
 
   private def failedPlan(commit: ScrapeCommit, failed: ScrapeOutcome.Failed): ScrapePlan =

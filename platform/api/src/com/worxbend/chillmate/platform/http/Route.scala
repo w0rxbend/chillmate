@@ -21,34 +21,40 @@ enum Route(val allowed: Vector[HttpMethod]):
   /** The Allow header text. */
   def allow: String = allowed.map(_.name).mkString(", ")
 
-  def isAllowed(method: HttpMethod): Boolean = allowed.exists(_.name == method.name)
+  def isAllowed(method: HttpMethod): Boolean = allowed.contains(method)
 
   /** Left names the first path id, from left to right, that does not match its pattern. */
   def target: Either[String, Target] =
     this match
-      case Route.Hubs                        => Right(Target.Hubs)
-      case Route.Hub(id)                     => Route.hubId(id).map(Target.Hub(_))
-      case Route.Scrape(id)                  => Route.hubId(id).map(Target.Scrape(_))
-      case Route.Sensors(hub)                => Route.hubId(hub).map(Target.Sensors(_))
-      case Route.Sensor(hub, sensor)         => Route.hubSensorIds(hub, sensor).map((h, s) => Target.Sensor(h, s))
-      case Route.Samples(hub, sensor)        => Route.hubSensorIds(hub, sensor).map((h, s) => Target.Samples(h, s))
-      case Route.Sample(hub, sensor, sample) => Route.hubSensorSampleIds(hub, sensor, sample).map((h, s, id) => Target.Sample(h, s, id))
-      case Route.Scrapes(hub)                => Route.hubId(hub).map(Target.Scrapes(_))
-      case Route.OneScrape(hub, scrape)      => Route.hubResourceIds(hub, scrape, "scrape").map((h, id) => Target.OneScrape(h, id))
+      case Route.Hubs                 => Right(Target.Hubs)
+      case Route.Hub(id)              => Route.hubId(id).map(Target.Hub(_))
+      case Route.Scrape(id)           => Route.hubId(id).map(Target.Scrape(_))
+      case Route.Sensors(hub)         => Route.hubId(hub).map(Target.Sensors(_))
+      case Route.Sensor(hub, sensor)  => Route.hubSensorIds(hub, sensor).map((h, s) => Target.Sensor(h, s))
+      case Route.Samples(hub, sensor) => Route.hubSensorIds(hub, sensor).map((h, s) => Target.Samples(h, s))
+      case Route.Sample(hub, sensor, sample) =>
+        Route.hubSensorSampleIds(hub, sensor, sample).map((h, s, id) => Target.Sample(h, s, id))
+      case Route.Scrapes(hub) => Route.hubId(hub).map(Target.Scrapes(_))
+      case Route.OneScrape(hub, scrape) =>
+        Route.hubResourceIds(hub, scrape, "scrape").map((h, id) => Target.OneScrape(h, id))
 
   /** Checks method allowance before validating path ids, returning a method-bound endpoint. */
   private[http] def resolve(method: HttpMethod): RouteResolution =
-    Route.endpointBuilder(this, method) match
-      case None => RouteResolution.MethodNotAllowed(allow)
-      case Some(build) =>
-        build() match
-          case Left(name)      => RouteResolution.InvalidPathId(name)
-          case Right(endpoint) => RouteResolution.Matched(endpoint)
+    if !isAllowed(method) then RouteResolution.MethodNotAllowed(allow)
+    else
+      target match
+        case Left(name) => RouteResolution.InvalidPathId(name)
+        case Right(resolved) =>
+          Route.endpointFor(resolved, method) match
+            case Some(endpoint) => RouteResolution.Matched(endpoint)
+            case None           => RouteResolution.MethodNotAllowed(allow)
 
 object Route:
   private val HubsPath = "/v1/hubs"
   private val HubPrefix = "/v1/hubs/"
   private val ScrapeSuffix = ":scrape"
+  private val HttpScheme = "http://"
+  private val HttpsScheme = "https://"
 
   /** The route for a request path, or None when the path is outside the API. */
   def of(uriPath: String): Option[Route] =
@@ -60,19 +66,25 @@ object Route:
   /** Drops a leading http(s) scheme and authority when present, and decodes an escaped colon so :scrape matches. */
   private def httpPath(uriPath: String): String =
     val stripped =
-      if uriPath.startsWith("http://") || uriPath.startsWith("https://") then
+      if hasHttpScheme(uriPath) then
         val rest = uriPath.drop(uriPath.indexOf("://") + 3)
         val slash = rest.indexOf('/')
         if slash < 0 then "/" else rest.substring(slash)
       else uriPath
     stripped.replace("%3A", ":").replace("%3a", ":")
 
+  private def hasHttpScheme(uriPath: String): Boolean =
+    uriPath.regionMatches(true, 0, HttpScheme, 0, HttpScheme.length) ||
+      uriPath.regionMatches(true, 0, HttpsScheme, 0, HttpsScheme.length)
+
   private def underHub(rest: String): Option[Route] =
-    val hub = rest.dropRight(ScrapeSuffix.length)
-    if rest.endsWith(ScrapeSuffix) && !hub.contains("/") && hub.nonEmpty then Some(Route.Scrape(hub))
+    if rest == ScrapeSuffix then None
     else
-      val segments = rest.split("/", -1).toSeq
-      if segments.exists(_.isEmpty) then None else bySegments(segments)
+      val hub = rest.dropRight(ScrapeSuffix.length)
+      if rest.endsWith(ScrapeSuffix) && !hub.contains("/") then Some(Route.Scrape(hub))
+      else
+        val segments = rest.split("/", -1).toSeq
+        if segments.exists(_.isEmpty) then None else bySegments(segments)
 
   private def bySegments(segments: Seq[String]): Option[Route] =
     segments match
@@ -85,23 +97,22 @@ object Route:
       case Seq(hub, "scrapes", scrape)                    => Some(Route.OneScrape(hub, scrape))
       case _                                              => None
 
-  private def endpointBuilder(route: Route, method: HttpMethod): Option[() => Either[String, Endpoint]] =
-    (route, method.name) match
-      case (Route.Hubs, "GET")                 => Some(() => Right(Endpoint.ListHubs))
-      case (Route.Hubs, "POST")                => Some(() => Right(Endpoint.CreateHub))
-      case (Route.Hub(id), "GET")              => Some(() => hubId(id).map(Endpoint.GetHub(_)))
-      case (Route.Hub(id), "PATCH")            => Some(() => hubId(id).map(Endpoint.PatchHub(_)))
-      case (Route.Hub(id), "DELETE")           => Some(() => hubId(id).map(Endpoint.DeleteHub(_)))
-      case (Route.Scrape(id), "POST")          => Some(() => hubId(id).map(Endpoint.ScrapeHub(_)))
-      case (Route.Sensors(hub), "GET")         => Some(() => hubId(hub).map(Endpoint.ListSensors(_)))
-      case (Route.Sensor(hub, sensor), "GET")  => Some(() => hubSensorIds(hub, sensor).map((h, s) => Endpoint.GetSensor(h, s)))
-      case (Route.Samples(hub, sensor), "GET") => Some(() => hubSensorIds(hub, sensor).map((h, s) => Endpoint.ListSamples(h, s)))
-      case (Route.Sample(hub, sensor, sample), "GET") =>
-        Some(() => hubSensorSampleIds(hub, sensor, sample).map((h, s, id) => Endpoint.GetSample(h, s, id)))
-      case (Route.Scrapes(hub), "GET") => Some(() => hubId(hub).map(Endpoint.ListScrapes(_)))
-      case (Route.OneScrape(hub, scrape), "GET") =>
-        Some(() => hubResourceIds(hub, scrape, "scrape").map((h, id) => Endpoint.GetScrape(h, id)))
-      case _ => None
+  private def endpointFor(target: Target, method: HttpMethod): Option[Endpoint] =
+    (target, method) match
+      case (Target.Hubs, HttpMethod.GET)                 => Some(Endpoint.ListHubs)
+      case (Target.Hubs, HttpMethod.POST)                => Some(Endpoint.CreateHub)
+      case (Target.Hub(id), HttpMethod.GET)              => Some(Endpoint.GetHub(id))
+      case (Target.Hub(id), HttpMethod.PATCH)            => Some(Endpoint.PatchHub(id))
+      case (Target.Hub(id), HttpMethod.DELETE)           => Some(Endpoint.DeleteHub(id))
+      case (Target.Scrape(id), HttpMethod.POST)          => Some(Endpoint.ScrapeHub(id))
+      case (Target.Sensors(hub), HttpMethod.GET)         => Some(Endpoint.ListSensors(hub))
+      case (Target.Sensor(hub, sensor), HttpMethod.GET)  => Some(Endpoint.GetSensor(hub, sensor))
+      case (Target.Samples(hub, sensor), HttpMethod.GET) => Some(Endpoint.ListSamples(hub, sensor))
+      case (Target.Sample(hub, sensor, sample), HttpMethod.GET) =>
+        Some(Endpoint.GetSample(hub, sensor, sample))
+      case (Target.Scrapes(hub), HttpMethod.GET)           => Some(Endpoint.ListScrapes(hub))
+      case (Target.OneScrape(hub, scrape), HttpMethod.GET) => Some(Endpoint.GetScrape(hub, scrape))
+      case _                                               => None
 
   private def hubId(raw: String): Either[String, HubId] = HubId.from(raw).toRight("hub")
 

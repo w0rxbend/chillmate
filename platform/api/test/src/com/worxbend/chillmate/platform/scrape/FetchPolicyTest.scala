@@ -3,7 +3,10 @@ package com.worxbend.chillmate.platform.scrape
 import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.Loopback
 
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicInteger
+import scala.util.Using
 import wvlet.uni.control.Control
 import wvlet.uni.http.ContentType
 import wvlet.uni.http.HttpStatus
@@ -92,6 +95,39 @@ class FetchPolicyTest extends UniTest:
           val rejected = ApiFixture.json(badScrape)
           assert(ApiFixture.stringField(rejected, "state") == "FAILED")
           assert(ApiFixture.stringField(rejected, "error_code") == "EXPOSITION_INVALID")
+        }
+      }
+    }
+  }
+
+  test("refusedConnectionIsUpstreamUnavailable") {
+    val closedPort = Using.resource(new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")))(_.getLocalPort)
+    val metrics = s"http://127.0.0.1:$closedPort/metrics"
+    Control.withResource(MetricsRead.sync()) { client =>
+      val gate = ApiFixture.openGate(new HubMetricsScraper(client).fetch)
+      assert(gate.fetch("hall", metrics) == HubFetch.Unavailable)
+    }
+    withHub(metrics) { loop =>
+      val response = loop.send(Request.post(loop.url("/v1/hubs/hall:scrape")))
+      assert(response.statusCode == 201)
+      val saved = ApiFixture.json(response)
+      assert(ApiFixture.stringField(saved, "state") == "FAILED")
+      assert(ApiFixture.stringField(saved, "error_code") == "UPSTREAM_UNAVAILABLE")
+      assert(saved.get("http_status").isEmpty)
+    }
+  }
+
+  test("upstreamErrorStatusesPreserveHttpStatus") {
+    Seq(HttpStatus.NotFound_404 -> 404L, HttpStatus.ServiceUnavailable_503 -> 503L).foreach { (status, expected) =>
+      Control.withResource(ApiFixture.listen(_ => Response(status))) { upstream =>
+        val metrics = s"http://127.0.0.1:${upstream.localPort}/metrics"
+        withHub(metrics) { loop =>
+          val response = loop.send(Request.post(loop.url("/v1/hubs/hall:scrape")))
+          assert(response.statusCode == 201)
+          val saved = ApiFixture.json(response)
+          assert(ApiFixture.stringField(saved, "state") == "FAILED")
+          assert(ApiFixture.stringField(saved, "error_code") == "UPSTREAM_STATUS")
+          assert(ApiFixture.longField(saved, "http_status") == expected)
         }
       }
     }

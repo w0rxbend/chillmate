@@ -129,23 +129,39 @@ final class MemoryReadingStore(ids: IdSource) extends ReadingStore:
 
   def commitScrape(commit: ScrapeCommit, record: Option[ScrapeRecord => IdempotencyWrite]): ScrapeRecord =
     gate.synchronized {
-      val current = state.get
-      val plan = ScrapePlan.of(commit, current.sensors.filter(_.hubId == commit.hubId), ids)
-      val seen = scala.collection.mutable.HashSet.from(current.sensors.map(sensor => (sensor.hubId, sensor.sensorId)))
-      plan.newSensors.foreach { sensor =>
-        if !seen.add((sensor.hubId, sensor.sensorId)) then
-          throw IllegalStateException(
-            s"Duplicate sensor primary key (${sensor.hubId.value}, ${sensor.sensorId.value})."
-          )
-      }
-      val stored = current.copy(
-        sensors = (current.sensors ++ plan.newSensors).sortBy(sensor => (sensor.hubId, sensor.sensorId)),
-        samples = current.samples ++ plan.samples,
-        scrapes = current.scrapes :+ plan.record,
-      )
-      state.set(record.fold(stored)(write => stored.withKey(write(plan.record))))
-      plan.record
+      writeScrapeLocked(state.get, commit, record)
     }
+
+  override def commitScrapeIfPresent(
+      commit: ScrapeCommit,
+      record: Option[ScrapeRecord => IdempotencyWrite],
+  ): Option[ScrapeRecord] =
+    gate.synchronized {
+      val current = state.get
+      if !current.hubs.exists(_.id == commit.hubId) then None
+      else Some(writeScrapeLocked(current, commit, record))
+    }
+
+  private def writeScrapeLocked(
+      current: MemoryReadingStore.State,
+      commit: ScrapeCommit,
+      record: Option[ScrapeRecord => IdempotencyWrite],
+  ): ScrapeRecord =
+    val plan = ScrapePlan.of(commit, current.sensors.filter(_.hubId == commit.hubId), ids)
+    val seen = scala.collection.mutable.HashSet.from(current.sensors.map(sensor => (sensor.hubId, sensor.sensorId)))
+    plan.newSensors.foreach { sensor =>
+      if !seen.add((sensor.hubId, sensor.sensorId)) then
+        throw IllegalStateException(
+          s"Duplicate sensor primary key (${sensor.hubId.value}, ${sensor.sensorId.value})."
+        )
+    }
+    val stored = current.copy(
+      sensors = (current.sensors ++ plan.newSensors).sortBy(sensor => (sensor.hubId, sensor.sensorId)),
+      samples = current.samples ++ plan.samples,
+      scrapes = current.scrapes :+ plan.record,
+    )
+    state.set(record.fold(stored)(write => stored.withKey(write(plan.record))))
+    plan.record
 
   def claimIdempotency(request: IdempotencyRequest): IdempotencyClaim =
     gate.synchronized {
@@ -158,7 +174,7 @@ final class MemoryReadingStore(ids: IdSource) extends ReadingStore:
         case None =>
           val entry = MemoryReadingStore.KeyEntry(
             request.key,
-            StoredKey(request.fingerprint, None, None, None),
+            StoredKey.inFlight(request.fingerprint),
             request.receivedAt,
           )
           state.set(current.copy(keys = live :+ entry))
@@ -168,7 +184,7 @@ final class MemoryReadingStore(ids: IdSource) extends ReadingStore:
   def abandonIdempotency(key: String): Unit =
     gate.synchronized {
       val current = state.get
-      state.set(current.copy(keys = current.keys.filterNot(row => row.key == key && row.stored.status.isEmpty)))
+      state.set(current.copy(keys = current.keys.filterNot(row => row.key == key && row.stored.isInFlight)))
     }
 
   def completeIdempotency(write: IdempotencyWrite): Unit =

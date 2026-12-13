@@ -43,7 +43,7 @@ object DashText:
     else Vector(head) ++ sensor.gauges.map(gaugeLine)
 
   private def gaugeLine(reading: GaugeReading): String =
-    val label = GaugeLabel.of(reading.metric).padTo(LabelWidth, ' ')
+    val label = visible(GaugeLabel.of(reading.metric)).padTo(LabelWidth, ' ')
     s"    $label ${visible(reading.value)}"
 
   private def visible(raw: String): String =

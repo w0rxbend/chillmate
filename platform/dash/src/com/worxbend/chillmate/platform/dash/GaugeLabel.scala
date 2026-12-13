@@ -13,4 +13,7 @@ object GaugeLabel:
       case _                           => "metric"
 
   private def safe(metric: String): Boolean =
-    metric.nonEmpty && metric.forall(ch => ch.isLetterOrDigit || ch == '_')
+    metric != null && metric.nonEmpty && metric.forall(isAsciiMetricChar)
+
+  private def isAsciiMetricChar(ch: Char): Boolean =
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'

@@ -8,5 +8,11 @@ enum ScrapeFailure(val code: String, val detail: String):
   case SensorConflict
       extends ScrapeFailure("SENSOR_CONFLICT", "A sensor id on this hub is already stored with a different MAC.")
 
+  def isValidStatus(status: Option[Int]): Boolean =
+    this match
+      case UpstreamUnavailable => status.isEmpty
+      case UpstreamStatus      => status.exists(c => c >= 100 && c <= 599 && c != ScrapeOutcome.UpstreamOk)
+      case ExpositionInvalid | SensorConflict => status.contains(ScrapeOutcome.UpstreamOk)
+
 object ScrapeFailure:
   def fromCode(code: String): Option[ScrapeFailure] = values.find(_.code == code)

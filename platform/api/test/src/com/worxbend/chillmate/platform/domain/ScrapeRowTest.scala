@@ -55,3 +55,68 @@ class ScrapeRowTest extends UniTest:
       assert(row.outcome.isEmpty)
     }
   }
+
+  test("ScrapeRow.outcome rejects non-zero counts on FailedState and out-of-range UpstreamStatus codes") {
+    val invalid = Vector(
+      ScrapeRow(ScrapeRow.FailedState, None, 1, 0, Some(ScrapeFailure.UpstreamUnavailable.code), None),
+      ScrapeRow(ScrapeRow.FailedState, None, 0, 1, Some(ScrapeFailure.UpstreamUnavailable.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(503), 1, 0, Some(ScrapeFailure.UpstreamStatus.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(503), 0, 1, Some(ScrapeFailure.UpstreamStatus.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(503), -1, 0, Some(ScrapeFailure.UpstreamStatus.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(503), 0, -1, Some(ScrapeFailure.UpstreamStatus.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(200), 1, 0, Some(ScrapeFailure.ExpositionInvalid.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(200), 0, 1, Some(ScrapeFailure.ExpositionInvalid.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(200), 1, 0, Some(ScrapeFailure.SensorConflict.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(200), 0, 1, Some(ScrapeFailure.SensorConflict.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(-1), 0, 0, Some(ScrapeFailure.UpstreamStatus.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(99), 0, 0, Some(ScrapeFailure.UpstreamStatus.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(600), 0, 0, Some(ScrapeFailure.UpstreamStatus.code), None),
+      ScrapeRow(ScrapeRow.FailedState, Some(0), 0, 0, Some(ScrapeFailure.UpstreamStatus.code), None),
+    )
+
+    invalid.foreach { row =>
+      assert(row.outcome.isEmpty)
+    }
+
+    assert(
+      ScrapeRow.of(ScrapeOutcome.upstreamUnavailable).errorDetail == Some("The hub could not be reached.")
+    )
+    assert(
+      ScrapeRow.of(ScrapeOutcome.upstreamStatus(503)).errorDetail ==
+        Some("The hub returned an HTTP status other than 200.")
+    )
+    assert(
+      ScrapeRow.of(ScrapeOutcome.expositionInvalid).errorDetail == Some("The metrics exposition was rejected.")
+    )
+    assert(
+      ScrapeRow.of(ScrapeOutcome.sensorConflict).errorDetail ==
+        Some("A sensor id on this hub is already stored with a different MAC.")
+    )
+  }
+
+  test("ScrapeFailure.isValidStatus, ScrapeOutcome guards, and smart constructors enforce invariants") {
+    assert(ScrapeFailure.UpstreamStatus.isValidStatus(Some(100)))
+    assert(ScrapeFailure.UpstreamStatus.isValidStatus(Some(199)))
+    assert(ScrapeFailure.UpstreamStatus.isValidStatus(Some(201)))
+    assert(ScrapeFailure.UpstreamStatus.isValidStatus(Some(599)))
+    assert(!ScrapeFailure.UpstreamStatus.isValidStatus(None))
+    assert(!ScrapeFailure.UpstreamStatus.isValidStatus(Some(99)))
+    assert(!ScrapeFailure.UpstreamStatus.isValidStatus(Some(200)))
+    assert(!ScrapeFailure.UpstreamStatus.isValidStatus(Some(600)))
+
+    assert(ScrapeOutcome.upstreamUnavailable == ScrapeOutcome.Failed(ScrapeFailure.UpstreamUnavailable, None))
+    assert(ScrapeOutcome.upstreamStatus(503) == ScrapeOutcome.Failed(ScrapeFailure.UpstreamStatus, Some(503)))
+    assert(ScrapeOutcome.expositionInvalid == ScrapeOutcome.Failed(ScrapeFailure.ExpositionInvalid, Some(200)))
+    assert(ScrapeOutcome.sensorConflict == ScrapeOutcome.Failed(ScrapeFailure.SensorConflict, Some(200)))
+
+    val _ = intercept[IllegalArgumentException](ScrapeOutcome.Succeeded(-1, 0))
+    val _ = intercept[IllegalArgumentException](ScrapeOutcome.Succeeded(0, -1))
+    val _ = intercept[IllegalArgumentException](ScrapeOutcome.Failed(ScrapeFailure.UpstreamUnavailable, Some(503)))
+    val _ = intercept[IllegalArgumentException](ScrapeOutcome.Failed(ScrapeFailure.UpstreamStatus, None))
+    val _ = intercept[IllegalArgumentException](ScrapeOutcome.upstreamStatus(200))
+    val _ = intercept[IllegalArgumentException](ScrapeOutcome.upstreamStatus(99))
+    val _ = intercept[IllegalArgumentException](ScrapeOutcome.upstreamStatus(600))
+    val _ = intercept[IllegalArgumentException](ScrapeOutcome.Failed(ScrapeFailure.ExpositionInvalid, None))
+    val _ = intercept[IllegalArgumentException](ScrapeOutcome.Failed(ScrapeFailure.ExpositionInvalid, Some(500)))
+    val _ = intercept[IllegalArgumentException](ScrapeOutcome.Failed(ScrapeFailure.SensorConflict, Some(409)))
+  }

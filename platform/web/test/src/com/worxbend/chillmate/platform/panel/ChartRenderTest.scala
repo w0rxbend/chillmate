@@ -10,11 +10,13 @@ object ChartRenderTest extends TestSuite:
     val classes = js.Array[String]()
 
     def add(name: String): Unit =
-      if !classes.contains(name) then classes.push(name)
+      if !classes.contains(name) then
+        val _ = classes.push(name)
 
     def remove(name: String): Unit =
       val idx = classes.indexOf(name)
-      if idx >= 0 then classes.splice(idx, 1)
+      if idx >= 0 then
+        val _ = classes.splice(idx, 1)
 
   private class FakeNode(val tag: String) extends js.Object:
     val attrs = js.Dictionary.empty[String]
@@ -27,12 +29,12 @@ object ChartRenderTest extends TestSuite:
       attrs(name) = value
 
     def appendChild(child: FakeNode): FakeNode =
-      children.push(child)
+      val _ = children.push(child)
       child
 
     def addEventListener(eventType: String, listener: js.Function1[js.Any, Unit]): Unit =
       val bucket = listeners.getOrElseUpdate(eventType, js.Array())
-      bucket.push(listener)
+      val _ = bucket.push(listener)
 
     def getBoundingClientRect(): js.Dynamic =
       js.Dynamic.literal(left = 0d, width = 600d)
@@ -79,6 +81,28 @@ object ChartRenderTest extends TestSuite:
 
         plot.foreach(_.dispatch("pointercancel", js.Dynamic.literal()))
         assert(tip.exists(node => !node.classList.classes.contains("shown")))
+      }
+    }
+
+    test("Visuals.trend keeps empty SVG for no points, renders markers for isolated points, and handles future skew") {
+      withFakeDom {
+        val empty = Visuals.trend(Vector.empty, Now, Window.Day.spanMillis).asInstanceOf[FakeNode]
+        assert(empty.tag == "svg")
+        assert(empty.children.isEmpty)
+
+        val single = Visuals.trend(Vector(Point(Now + 120000d, 21d)), Now, Window.Day.spanMillis).asInstanceOf[FakeNode]
+        val singlePaths = single.findAll(_.tag == "path")
+        val singleCircles = single.findAll(_.tag == "circle")
+        assert(singlePaths.length == 2)
+        assert(singleCircles.length == 1)
+        assert(singleCircles.headOption.flatMap(_.attrs.get("class")) == Some("trend-point"))
+        assert(singleCircles.headOption.flatMap(_.attrs.get("cx")) == Some("300"))
+
+        val connected = Visuals
+          .trend(Vector(Point(Now - 60000d, 20d), Point(Now, 21d)), Now, Window.Day.spanMillis)
+          .asInstanceOf[FakeNode]
+        assert(connected.findAll(_.tag == "path").length == 2)
+        assert(connected.findAll(_.tag == "circle").isEmpty)
       }
     }
   }

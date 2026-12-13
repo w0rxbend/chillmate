@@ -10,6 +10,7 @@ import wvlet.uni.http.HttpMaxRetryException
 
 import java.io.IOException
 import java.util.concurrent.TimeoutException
+import scala.annotation.tailrec
 
 /** Runs one hub fetch through that hub's limiter, breaker, and retry policy. */
 final class HubFetchGate(
@@ -27,7 +28,7 @@ final class HubFetchGate(
     catch
       case _: CircuitBreakerOpenException       => HubFetch.Open
       case expired: Retry.MaxRetryException     => failureOutcome(expired.getCause)
-      case http: HttpMaxRetryException          => HubFetch.Status(http.statusCode)
+      case http: HttpMaxRetryException          => maxRetryOutcome(http)
       case http: HttpException                  => statusOrUnavailable(http)
       case _: IOException | _: TimeoutException => HubFetch.Unavailable
 
@@ -42,12 +43,28 @@ final class HubFetchGate(
 
   private def failureOutcome(cause: Throwable): HubFetch =
     cause match
-      case http: HttpMaxRetryException => HubFetch.Status(http.statusCode)
+      case http: HttpMaxRetryException => maxRetryOutcome(http)
       case http: HttpException         => statusOrUnavailable(http)
       case _                           => HubFetch.Unavailable
 
+  // HttpMaxRetryException.fromCause synthesizes an HTTP 500 response for transport failures,
+  // so the cause must be inspected before trusting the attached response status.
+  @tailrec
+  private def maxRetryOutcome(http: HttpMaxRetryException): HubFetch =
+    http.getCause match
+      case _: IOException | _: TimeoutException => HubFetch.Unavailable
+      case interrupted: InterruptedException =>
+        Thread.currentThread().interrupt()
+        throw interrupted
+      case inner: HttpException                       => statusOrUnavailable(inner)
+      case inner: HttpMaxRetryException if inner ne http => maxRetryOutcome(inner)
+      case _ =>
+        Option(http.response).map(_.statusCode).filter(_ > 0) match
+          case Some(code) => HubFetch.Status(code)
+          case None       => HubFetch.Unavailable
+
   private def statusOrUnavailable(http: HttpException): HubFetch =
-    http.statusCode match
+    http.statusCode.filter(_ > 0) match
       case Some(code) => HubFetch.Status(code)
       case None       => HubFetch.Unavailable
 

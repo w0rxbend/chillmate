@@ -14,10 +14,10 @@ final case class ScrapeRow(
     state match
       case ScrapeRow.SucceededState if isValidSuccess =>
         Some(ScrapeOutcome.Succeeded(sensorCount, sampleCount))
-      case ScrapeRow.FailedState =>
+      case ScrapeRow.FailedState if sensorCount == 0 && sampleCount == 0 =>
         errorCode
           .flatMap(ScrapeFailure.fromCode)
-          .filter(validFailureStatus)
+          .filter(_.isValidStatus(httpStatus))
           .map(failure => ScrapeOutcome.Failed(failure, httpStatus))
       case _ => None
 
@@ -27,13 +27,6 @@ final case class ScrapeRow(
       sampleCount >= 0 &&
       errorCode.isEmpty &&
       errorDetail.isEmpty
-
-  private def validFailureStatus(failure: ScrapeFailure): Boolean =
-    failure match
-      case ScrapeFailure.UpstreamUnavailable => httpStatus.isEmpty
-      case ScrapeFailure.UpstreamStatus      => httpStatus.exists(_ != ScrapeOutcome.UpstreamOk)
-      case ScrapeFailure.ExpositionInvalid | ScrapeFailure.SensorConflict =>
-        httpStatus.contains(ScrapeOutcome.UpstreamOk)
 
 object ScrapeRow:
   val SucceededState: String = "SUCCEEDED"

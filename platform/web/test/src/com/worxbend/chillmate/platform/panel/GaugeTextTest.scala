@@ -53,4 +53,14 @@ object GaugeTextTest extends TestSuite:
       val shown = Vector(30d, 125d, 7300d, 200000d).map(GaugeText.elapsed)
       assert(shown == Vector("just now", "2 min ago", "2 h ago", "2 d ago"))
     }
+    test("non-finite readings and elapsed durations are guarded and large day counts do not overflow Int") {
+      assert(GaugeText.value(Gauge.Temperature, Double.NaN) == "–")
+      assert(GaugeText.value(Gauge.Temperature, Double.PositiveInfinity) == "–")
+      assert(GaugeText.value(Gauge.Humidity, Double.NegativeInfinity) == "–")
+      assert(GaugeText.elapsed(Double.NaN) == "")
+      assert(GaugeText.elapsed(Double.PositiveInfinity) == "")
+      assert(GaugeText.elapsed(Double.NegativeInfinity) == "")
+      val threeBillionDays = 3_000_000_000d * 86400d
+      assert(GaugeText.elapsed(threeBillionDays) == "3000000000 d ago")
+    }
   }

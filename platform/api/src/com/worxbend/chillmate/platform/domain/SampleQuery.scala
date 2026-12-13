@@ -6,4 +6,5 @@ final case class SampleQuery(
     window: SampleWindow,
     after: Option[SampleKey],
     limit: Int,
-)
+):
+  require(limit > 0, s"SampleQuery limit must be positive, got $limit.")

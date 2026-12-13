@@ -9,6 +9,7 @@ import wvlet.uni.http.HttpMaxRetryException
 import java.io.EOFException
 import java.io.IOException
 import java.util.concurrent.TimeoutException
+import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 /** 410 is not retried. EOF, timeout, and other non-status failures follow HttpExceptionClassifier.
@@ -20,13 +21,22 @@ object RetriableHubError:
 
   def isRetriable(error: Throwable): Boolean =
     error match
-      case eof: EOFException   => classified(eof)
-      case _: IOException      => true
-      case timeout: TimeoutException => classified(timeout)
-      case http: HttpException => statusRetry(http)
-      case http: HttpMaxRetryException =>
-        isRetriableStatus(http.statusCode) || Option(http.getCause).exists(isRetriable)
-      case other => classified(other)
+      case _: InterruptedException     => false
+      case eof: EOFException           => classified(eof)
+      case _: IOException              => true
+      case timeout: TimeoutException   => classified(timeout)
+      case http: HttpException         => statusRetry(http)
+      case http: HttpMaxRetryException => maxRetryRetriable(http)
+      case other                       => classified(other)
+
+  @tailrec
+  private def maxRetryRetriable(http: HttpMaxRetryException): Boolean =
+    http.getCause match
+      case _: InterruptedException                       => false
+      case inner: HttpMaxRetryException if inner ne http => maxRetryRetriable(inner)
+      case cause =>
+        Option(http.response).exists(r => isRetriableStatus(r.statusCode)) ||
+          Option(cause).exists(isRetriable)
 
   private def statusRetry(http: HttpException): Boolean =
     http.statusCode match

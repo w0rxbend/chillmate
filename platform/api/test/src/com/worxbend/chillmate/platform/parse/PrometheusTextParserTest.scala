@@ -120,6 +120,10 @@ class PrometheusTextParserTest extends UniTest:
       "mijia_temperature_celsius{name=\"living\\nroom\",mac=\"A4:C1:38:02:83:F4\"} 23.4\n",
       "mijia_temperature_celsius{name=\"li\\\"ving\",mac=\"A4:C1:38:02:83:F4\"} 23.4\n",
       "other_metric{a=\"a\\\\b\"} 1\n",
+      "mijia_temperature_celsius{name=\"living\rroom\",mac=\"A4:C1:38:02:83:F4\"} 23.4\n",
+      "mijia_temperature_celsius{name=\"living-room\",mac=\"A4:C1:38\r:02:83:F4\"} 23.4\r\n",
+      "mijia_temperature_celsius{name=\"\r\",mac=\"A4:C1:38:02:83:F4\"} 23.4",
+      "other_metric{a=\"a\rb\"} 1\r\n",
     )
     invalidLines.foreach { body =>
       assert(parser.parse(body) == ParseOutcome.Rejected)
@@ -192,6 +196,22 @@ class PrometheusTextParserTest extends UniTest:
     // Unknown metrics skip required-label and bound checks as long as Prometheus syntax is valid.
     val unknownWithLongLabel = s"""other_metric{name="$tooLongName",mac="$tooLongMac"} 1\n"""
     assert(parser.parse(unknownWithLongLabel) == ParseOutcome.Accepted(Vector.empty))
+  }
+
+  test("rejectsMalformedLabelDelimitersAndTruncatedLabelSyntax") {
+    val invalidLines = Vector(
+      "other_metric{",
+      "other_metric{name",
+      "other_metric{name=",
+      "other_metric{name=\"a\"",
+      "other_metric{name=\"a\",",
+      "other_metric{name \"a\"} 1\n",
+      "other_metric{name=a} 1\n",
+      "mijia_temperature_celsius{} 21.5\n",
+    )
+    invalidLines.foreach { body =>
+      assert(parser.parse(body) == ParseOutcome.Rejected)
+    }
   }
 
   private def acceptedSamples(body: String): Vector[GaugeSample] =

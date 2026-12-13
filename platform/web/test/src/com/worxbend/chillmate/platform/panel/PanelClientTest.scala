@@ -1,8 +1,10 @@
 package com.worxbend.chillmate.platform.panel
 
+import java.io.IOException
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.scalajs.concurrent.JSExecutionContext
+import scala.scalajs.js
 import utest.*
 import wvlet.uni.control.Retry
 import wvlet.uni.http.HttpException
@@ -185,5 +187,47 @@ object PanelClientTest extends TestSuite:
         assert(r1 == Left(LoadFailure(Some(502))))
         assert(r2 == Left(LoadFailure(None)))
         assert(r3 == Left(LoadFailure(None)))
+    }
+
+    test("getWith unwraps HttpMaxRetryException causes and filters non-positive statuses") {
+      val ctx = Retry.withBackOff(maxRetry = 0)
+      val jsFetchFailure = HttpMaxRetryException.fromCause(ctx, js.JavaScriptException("TypeError: Failed to fetch"))
+      val ioFailure = HttpMaxRetryException.fromCause(ctx, new IOException("socket reset"))
+      val wrappedHttp503 =
+        HttpMaxRetryException.fromCause(ctx, HttpException.serverError("upstream", HttpStatus.ServiceUnavailable_503))
+      val wrappedConnFailure =
+        HttpMaxRetryException.fromCause(ctx, HttpException.connectionFailed("refused", new IOException("ECONNREFUSED")))
+      val nestedJsFailure = new HttpMaxRetryException(Response.internalServerError, ctx, jsFetchFailure)
+      val nestedHttp502 = new HttpMaxRetryException(
+        Response.internalServerError,
+        ctx,
+        new HttpMaxRetryException(Response.badGateway, ctx, new RuntimeException("gateway")),
+      )
+      val zeroStatusHttp = HttpException("zero", HttpStatus.ofCode(0))
+      val zeroStatusRetry = new HttpMaxRetryException(Response(HttpStatus.ofCode(0)), ctx, new RuntimeException("zero"))
+
+      for
+        rJs <- PanelClient.getWith[HubPage](_ => Rx.exception(jsFetchFailure), "/v1/hubs")
+        rIo <- PanelClient.getWith[HubPage](_ => Rx.exception(ioFailure), "/v1/hubs")
+        rHttp503 <- PanelClient.getWith[HubPage](_ => Rx.exception(wrappedHttp503), "/v1/hubs")
+        rConn <- PanelClient.getWith[HubPage](_ => Rx.exception(wrappedConnFailure), "/v1/hubs")
+        rNestedJs <- PanelClient.getWith[HubPage](_ => Rx.exception(nestedJsFailure), "/v1/hubs")
+        rNested502 <- PanelClient.getWith[HubPage](_ => Rx.exception(nestedHttp502), "/v1/hubs")
+        rZeroHttp <- PanelClient.getWith[HubPage](_ => Rx.exception(zeroStatusHttp), "/v1/hubs")
+        rZeroRetry <- PanelClient.getWith[HubPage](_ => Rx.exception(zeroStatusRetry), "/v1/hubs")
+      yield
+        assert(rJs == Left(LoadFailure(None)))
+        assert(rIo == Left(LoadFailure(None)))
+        assert(rHttp503 == Left(LoadFailure(Some(503))))
+        assert(rConn == Left(LoadFailure(None)))
+        assert(rNestedJs == Left(LoadFailure(None)))
+        assert(rNested502 == Left(LoadFailure(Some(502))))
+        assert(rZeroHttp == Left(LoadFailure(None)))
+        assert(rZeroRetry == Left(LoadFailure(None)))
+    }
+
+    test("WirePage is covariant in its row type") {
+      val page: WirePage[AnyVal] = StubPage(Vector(1, 2), None)
+      assert(page.rowsOnPage == Vector(1, 2))
     }
   }

@@ -6,3 +6,4 @@ enum ScrapeAttempt:
   case Stored(record: ScrapeRecord)
   case Shed
   case Open
+  case MissingHub

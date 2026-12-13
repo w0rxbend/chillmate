@@ -2,6 +2,7 @@ package com.worxbend.chillmate.platform.http
 
 import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.Loopback
+import com.worxbend.chillmate.platform.MutableClock
 import com.worxbend.chillmate.platform.ProblemShape
 import com.worxbend.chillmate.platform.QuietFetcher
 import com.worxbend.chillmate.platform.Reply
@@ -13,11 +14,6 @@ import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.parse.PrometheusTextParser
 import com.worxbend.chillmate.platform.store.MemoryReadingStore
 
-import java.time.Clock
-import java.time.Instant
-import java.time.ZoneId
-import java.time.ZoneOffset
-import java.util.concurrent.atomic.AtomicReference
 import wvlet.uni.control.Control
 import wvlet.uni.http.HttpMethod
 import wvlet.uni.http.Request
@@ -31,7 +27,7 @@ class RouteTest extends UniTest:
   test("methodNotAllowed") {
     Control.withResource(Loopback.open(new QuietFetcher())) { loop =>
       val response = loop.send(Request.post(loop.url("/v1/hubs/hall")))
-      ApiFixture.expectProblem(
+      ApiFixture.assertProblem(
         response,
         ProblemShape(
           405,
@@ -71,14 +67,96 @@ class RouteTest extends UniTest:
   test("scheme stripping applies only to leading http or https URIs and embedded :// returns 404") {
     assert(Route.of("http://127.0.0.1/v1/hubs") == Some(Route.Hubs))
     assert(Route.of("https://127.0.0.1/v1/hubs") == Some(Route.Hubs))
+    assert(Route.of("HTTP://127.0.0.1/v1/hubs") == Some(Route.Hubs))
+    assert(Route.of("HtTpS://127.0.0.1/v1/hubs/hall:scrape") == Some(Route.Scrape("hall")))
     assert(Route.of("/prefix/http://example.com/v1/hubs").isEmpty)
     assert(Route.of("/v1/hubs/a://b/v1/hubs").isEmpty)
     assert(Route.of("ftp://127.0.0.1/v1/hubs").isEmpty)
+    assert(Route.of("/v1/hubs/:scrape").isEmpty)
+    assert(Route.of("/v1/hubs/%3Ascrape").isEmpty)
+    assert(Route.of("/v1/hubs/%3ascrape").isEmpty)
 
     val ids = new SequenceIds
     val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
-    ApiFixture.expectProblem(server.route(Request.get("/prefix/http://example.com/v1/hubs")), NotFound)
-    ApiFixture.expectProblem(server.route(Request.get("/v1/hubs/a://b/v1/hubs")), NotFound)
+    ApiFixture.assertProblem(server.route(Request.get("/prefix/http://example.com/v1/hubs")), NotFound)
+    ApiFixture.assertProblem(server.route(Request.get("/v1/hubs/a://b/v1/hubs")), NotFound)
+    ApiFixture.assertProblem(server.route(Request.post("/v1/hubs/:scrape")), NotFound)
+    ApiFixture.assertProblem(server.route(Request.get("/v1/hubs/:scrape")), NotFound)
+    ApiFixture.assertProblem(server.route(Request.post("/v1/hubs/%3Ascrape")), NotFound)
+    assert(server.route(Request.get("HTTP://127.0.0.1/v1/hubs")).statusCode == 200)
+  }
+
+  test("PlatformServer.route returns 400 INVALID_ARGUMENT for invalid path ids and 405 before path-id checks") {
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
+    val validResource = "a1b2c3d4e5f678901234"
+
+    val badCases = Vector(
+      (Request.get("http://127.0.0.1/v1/hubs/BAD!"), "hub"),
+      (Request.post("http://127.0.0.1/v1/hubs/BAD!:scrape"), "hub"),
+      (Request.get("http://127.0.0.1/v1/hubs/hall/sensors/BAD!"), "sensor"),
+      (Request.get("http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples/BAD!"), "sample"),
+      (Request.get("http://127.0.0.1/v1/hubs/hall/scrapes/BAD!"), "scrape"),
+      (Request.get(s"http://127.0.0.1/v1/hubs/BAD!/sensors/BAD!/samples/$validResource"), "hub"),
+    )
+    badCases.foreach { (request, field) =>
+      val detail = s"$field must match the $field id pattern."
+      val body = ApiFixture.expectProblem(
+        server.route(request),
+        ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", detail),
+      )
+      assert(ApiFixture.stringField(ApiFixture.firstFieldError(body), "parameter") == field)
+    }
+
+    val badMethodAndId = server.route(Request.post("http://127.0.0.1/v1/hubs/BAD!"))
+    ApiFixture.assertProblem(
+      badMethodAndId,
+      ProblemShape(
+        405,
+        "METHOD_NOT_ALLOWED",
+        "method-not-allowed",
+        "Method not allowed",
+        "This method is not allowed on this path.",
+      ),
+    )
+    assert(badMethodAndId.header("Allow") == Some("GET, PATCH, DELETE"))
+  }
+
+  test("missing parent hubs and sensors return 404 across nested read routes") {
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
+    val validResource = "a1b2c3d4e5f678901234"
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+
+    val missingPaths = Vector(
+      "/v1/hubs/missing",
+      "/v1/hubs/missing/sensors",
+      "/v1/hubs/missing/sensors/living-room",
+      "/v1/hubs/hall/sensors/missing",
+      "/v1/hubs/missing/sensors/living-room/samples",
+      "/v1/hubs/hall/sensors/missing/samples",
+      s"/v1/hubs/missing/sensors/living-room/samples/$validResource",
+      s"/v1/hubs/hall/sensors/missing/samples/$validResource",
+      "/v1/hubs/missing/scrapes",
+      s"/v1/hubs/missing/scrapes/$validResource",
+    )
+    missingPaths.foreach { path =>
+      ApiFixture.assertProblem(server.route(Request.get(s"http://127.0.0.1$path")), NotFound)
+    }
+  }
+
+  test("PlatformServer ignores duplicate X-Request-Id headers and generates a fresh request id") {
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
+    val duplicateRequest = Request
+      .get("http://127.0.0.1/v1/hubs")
+      .addHeader("X-Request-Id", "req-first-0001")
+      .addHeader("X-Request-Id", "req-second-0002")
+    val response = server.route(duplicateRequest)
+    assert(response.statusCode == 200)
+    val emitted = response.header("X-Request-Id").getOrElse(fail("Missing X-Request-Id header."))
+    assert(emitted != "req-first-0001")
+    assert(emitted != "req-second-0002")
   }
 
   test("Route.resolve checks allowed methods before validating path ids and matches Route.isAllowed") {
@@ -130,30 +208,11 @@ class RouteTest extends UniTest:
   }
 
   test("hub CRUD, read routes, sample window filtering, and Cache-Control immutable contract") {
-    val now = new AtomicReference[Instant](ApiFixture.When)
-    val mutableClock = new Clock:
-      override def getZone: ZoneId = ZoneOffset.UTC
-      override def withZone(zone: ZoneId): Clock = this
-      override def instant(): Instant = now.get()
-
+    val clock = new MutableClock(ApiFixture.When)
     val ids = new SequenceIds
     val store = new MemoryReadingStore(ids)
     val fetcher = new ScriptedFetcher(Reply.text(ApiFixture.LivingRoom), Reply.text(ApiFixture.TemperatureLine))
-    val scrapes = new com.worxbend.chillmate.platform.scrape.ScrapeService(
-      ApiFixture.openGate(fetcher.fetch),
-      com.worxbend.chillmate.platform.scrape.LatestExposition.open,
-      new PrometheusTextParser(),
-      store,
-      mutableClock,
-      ids,
-    )
-    val server = new PlatformServer(
-      com.worxbend.chillmate.platform.config.ServerConfig(0),
-      mutableClock,
-      ids,
-      store,
-      scrapes,
-    )
+    val server = ApiFixture.platform(store, ids, new PrometheusTextParser(), fetcher, clock)
 
     // Create hub with valid X-Request-Id echo.
     val createResp = server.route(
@@ -176,7 +235,7 @@ class RouteTest extends UniTest:
     assert(ApiFixture.stringField(hubBody, "update_time") == "2026-12-02T15:00:00Z")
 
     // PATCH with update_mask=* advances update_time; empty mask is a no-op; bad mask is 400; missing hub is 404.
-    now.set(ApiFixture.When.plusSeconds(30))
+    clock.set(ApiFixture.When.plusSeconds(30))
     val patchedStar = server.route(
       Request
         .patch("http://127.0.0.1/v1/hubs/hall?update_mask=*")
@@ -197,6 +256,25 @@ class RouteTest extends UniTest:
     assert(emptyMaskPatch.statusCode == 200)
     assert(ApiFixture.stringField(ApiFixture.json(emptyMaskPatch), "metrics_url") == "http://127.0.0.2/metrics")
 
+    val invalidEmptyMaskPatch = server.route(
+      Request
+        .patch("http://127.0.0.1/v1/hubs/hall?update_mask=")
+        .withJsonContent("""{"metrics_url":"https://127.0.0.3/other"}""")
+    )
+    val invalidEmptyMaskErr = ApiFixture.firstFieldError(
+      ApiFixture.expectProblem(
+        invalidEmptyMaskPatch,
+        ProblemShape(
+          400,
+          "INVALID_ARGUMENT",
+          "invalid-argument",
+          "Invalid argument",
+          "metrics_url must be an http URL with path /metrics and no userinfo.",
+        ),
+      )
+    )
+    assert(ApiFixture.stringField(invalidEmptyMaskErr, "pointer") == "#/metrics_url")
+
     val badMaskPatch = server.route(
       Request
         .patch("http://127.0.0.1/v1/hubs/hall?update_mask=other")
@@ -216,19 +294,19 @@ class RouteTest extends UniTest:
     )
     assert(ApiFixture.stringField(badMaskErr, "parameter") == "update_mask")
 
-    ApiFixture.expectProblem(
+    ApiFixture.assertProblem(
       server.route(Request.patch("http://127.0.0.1/v1/hubs/missing").withJsonContent("""{}""")),
       NotFound,
     )
 
     // Scrape twice at distinct timestamps so window filtering can distinguish inclusive start / exclusive end.
-    now.set(ApiFixture.When.plusSeconds(60))
+    clock.set(ApiFixture.When.plusSeconds(60))
     val firstScrape = server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape"))
     assert(firstScrape.statusCode == 201)
     assert(firstScrape.header("Cache-Control") == Some("no-store"))
     val firstScrapeLocation = firstScrape.header("Location").getOrElse(fail("Missing scrape Location."))
 
-    now.set(ApiFixture.When.plusSeconds(120))
+    clock.set(ApiFixture.When.plusSeconds(120))
     val secondScrape = server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape"))
     assert(secondScrape.statusCode == 201)
 
@@ -241,7 +319,7 @@ class RouteTest extends UniTest:
     assert(ApiFixture.longField(scrapeJson, "http_status") == 200L)
     assert(ApiFixture.longField(scrapeJson, "sensor_count") == 1L)
     assert(ApiFixture.longField(scrapeJson, "sample_count") == 6L)
-    ApiFixture.expectProblem(
+    ApiFixture.assertProblem(
       server.route(Request.get("http://127.0.0.1/v1/hubs/hall/scrapes/99999999999999999999")),
       NotFound,
     )
@@ -300,11 +378,11 @@ class RouteTest extends UniTest:
     // Missing sample returns 404 with Cache-Control: no-store (never immutable).
     val missingSample =
       server.route(Request.get("http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples/99999999999999999999"))
-    ApiFixture.expectProblem(missingSample, NotFound)
+    ApiFixture.assertProblem(missingSample, NotFound)
 
     // DELETE hub: force=false blocked, force=maybe invalid, force=true cascades with 204, repeated delete is 404.
     val blockedDelete = server.route(Request.delete("http://127.0.0.1/v1/hubs/hall?force=false"))
-    ApiFixture.expectProblem(
+    ApiFixture.assertProblem(
       blockedDelete,
       ProblemShape(
         400,
@@ -327,7 +405,7 @@ class RouteTest extends UniTest:
     val cascadeDelete = server.route(Request.delete("http://127.0.0.1/v1/hubs/hall?force=true"))
     assert(cascadeDelete.statusCode == 204)
     assert(cascadeDelete.header("Cache-Control") == Some("no-store"))
-    ApiFixture.expectProblem(server.route(Request.delete("http://127.0.0.1/v1/hubs/hall")), NotFound)
+    ApiFixture.assertProblem(server.route(Request.delete("http://127.0.0.1/v1/hubs/hall")), NotFound)
 
     // Empty hub deletes cleanly without force=true.
     assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "empty")).statusCode == 201)

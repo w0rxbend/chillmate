@@ -14,18 +14,13 @@ import wvlet.uni.control.Fiber
 /** JDBC connection, transaction, statement lifecycle, and Fiber cancellation boundary. */
 private[store] final class JdbcSession(dataSource: DataSource):
   def transaction[A](body: JdbcSession.Tx => A): A =
-    withConnection { tx =>
-      tx.connection.setAutoCommit(false)
-      try
-        val saved = body(tx)
-        Fiber.checkCancelled()
-        tx.connection.commit()
-        saved
-      catch
-        case NonFatal(error) =>
-          rollback(tx.connection, error)
-          throw error
-    }
+    withConnection(tx => runTransaction(tx, body))
+
+  /** Runs a short JDBC-timeout-bounded cleanup transaction even on a cancelled Fiber or interrupted thread. */
+  private[store] def uncancelableTransaction[A](body: JdbcSession.Tx => A): A =
+    val wasInterrupted = Thread.interrupted()
+    try withUncancelableConnection(tx => runTransaction(tx, body))
+    finally if wasInterrupted then Thread.currentThread().interrupt()
 
   /** Runs a single-statement or read-only sequence without opening a write transaction. */
   def readOnly[A](body: JdbcSession.Tx => A): A =
@@ -62,9 +57,25 @@ private[store] final class JdbcSession(dataSource: DataSource):
       statement.executeUpdate()
     }
 
+  def execute(tx: JdbcSession.Tx, sql: String)(bind: PreparedStatement => Unit): Unit =
+    val _ = update(tx, sql)(bind)
+
   def withTextArray[A](tx: JdbcSession.Tx, values: Vector[String])(use: SqlArray => A): A =
     val array = tx.connection.createArrayOf("text", values.toArray[AnyRef])
     Using.resource(array)(use)(using JdbcSession.SqlArrayReleasable)
+
+  private def runTransaction[A](tx: JdbcSession.Tx, body: JdbcSession.Tx => A): A =
+    tx.connection.setAutoCommit(false)
+    try
+      val saved = body(tx)
+      if tx.cancelable then Fiber.checkCancelled()
+      tx.connection.commit()
+      saved
+    catch
+      case error: Throwable =>
+        if error.isInstanceOf[InterruptedException] then Thread.currentThread().interrupt()
+        rollback(tx.connection, error)
+        throw error
 
   private def withConnection[A](body: JdbcSession.Tx => A): A =
     Fiber.checkCancelled()
@@ -77,15 +88,21 @@ private[store] final class JdbcSession(dataSource: DataSource):
       finally activeStatement.set(None)
     }
 
+  private def withUncancelableConnection[A](body: JdbcSession.Tx => A): A =
+    Using.resource(dataSource.getConnection()) { connection =>
+      val activeStatement = new AtomicReference[Option[PreparedStatement]](None)
+      body(JdbcSession.Tx(connection, activeStatement, cancelable = false))
+    }
+
   private def withStatement[A](tx: JdbcSession.Tx, sql: String)(use: PreparedStatement => A): A =
-    Fiber.checkCancelled()
+    if tx.cancelable then Fiber.checkCancelled()
     Using.resource(tx.connection.prepareStatement(sql)) { statement =>
-      tx.activeStatement.set(Some(statement))
+      if tx.cancelable then tx.activeStatement.set(Some(statement))
       try
         // Re-check after publishing so a cancel that ran before set() still aborts this statement.
-        Fiber.checkCancelled()
+        if tx.cancelable then Fiber.checkCancelled()
         use(statement)
-      finally tx.activeStatement.set(None)
+      finally if tx.cancelable then tx.activeStatement.set(None)
     }
 
   private def rollback(connection: Connection, error: Throwable): Unit =
@@ -94,7 +111,11 @@ private[store] final class JdbcSession(dataSource: DataSource):
 end JdbcSession
 
 private[store] object JdbcSession:
-  final case class Tx(connection: Connection, activeStatement: AtomicReference[Option[PreparedStatement]])
+  final case class Tx(
+      connection: Connection,
+      activeStatement: AtomicReference[Option[PreparedStatement]],
+      cancelable: Boolean = true,
+  )
 
   private val SqlArrayReleasable: Using.Releasable[SqlArray] =
     (array: SqlArray) => array.free()

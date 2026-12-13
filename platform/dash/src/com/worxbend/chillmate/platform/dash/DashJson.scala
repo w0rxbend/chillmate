@@ -4,6 +4,8 @@ import wvlet.uni.json.JSON
 import wvlet.uni.json.JSONParseException
 import JSON.*
 
+import scala.annotation.tailrec
+
 object DashJson:
   private val MaxDetailChars: Int = 256
 
@@ -32,9 +34,19 @@ object DashJson:
   private def rows[A](items: IndexedSeq[JSONValue])(
       decode: JSONObject => Either[DashFailure, A]
   ): Either[DashFailure, Vector[A]] =
-    items.foldLeft[Either[DashFailure, Vector[A]]](Right(Vector.empty)) { (acc, item) =>
-      acc.flatMap(done => objectOf(item).flatMap(decode).map(done :+ _))
-    }
+    val out = Vector.newBuilder[A]
+
+    @tailrec
+    def loop(index: Int): Either[DashFailure, Vector[A]] =
+      if index >= items.length then Right(out.result())
+      else
+        objectOf(items(index)).flatMap(decode) match
+          case Left(failure) => Left(failure)
+          case Right(value) =>
+            out += value
+            loop(index + 1)
+
+    loop(0)
 
   private def objectOf(item: JSONValue): Either[DashFailure, JSONObject] =
     item match
@@ -53,7 +65,7 @@ object DashJson:
       case _ => Left(DashFailure.Rejected)
 
   private def gauges(items: IndexedSeq[JSONValue]): Vector[GaugeReading] =
-    items.flatMap(gauge).toVector
+    items.iterator.flatMap(gauge).toVector
 
   private def gauge(item: JSONValue): Option[GaugeReading] =
     item match

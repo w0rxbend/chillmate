@@ -12,7 +12,9 @@ object GaugeValue:
   private def trimFraction(text: String): String =
     if !text.contains('.') then text
     else
-      var end = text.length
-      while end > 0 && text.charAt(end - 1) == '0' do end -= 1
-      if end > 0 && text.charAt(end - 1) == '.' then end -= 1
+      val lastNonZero = text.lastIndexWhere(_ != '0')
+      val end =
+        if lastNonZero < 0 then 0
+        else if text.charAt(lastNonZero) == '.' then lastNonZero
+        else lastNonZero + 1
       text.substring(0, end)

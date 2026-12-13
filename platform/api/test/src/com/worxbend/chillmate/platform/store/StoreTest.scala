@@ -2,6 +2,7 @@ package com.worxbend.chillmate.platform.store
 
 import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.Loopback
+import com.worxbend.chillmate.platform.ProblemShape
 import com.worxbend.chillmate.platform.Reply
 import com.worxbend.chillmate.platform.ScriptedFetcher
 import com.worxbend.chillmate.platform.domain.DeletePolicy
@@ -25,7 +26,10 @@ import com.worxbend.chillmate.platform.domain.ScrapeTimes
 import com.worxbend.chillmate.platform.domain.SensorId
 import com.worxbend.chillmate.platform.domain.SensorRecord
 import com.worxbend.chillmate.platform.domain.SequenceIds
+import com.worxbend.chillmate.platform.http.Paging
 import com.worxbend.chillmate.platform.parse.PrometheusTextParser
+import com.worxbend.chillmate.platform.scrape.LatestExposition
+import com.worxbend.chillmate.platform.scrape.ScrapeService
 
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
@@ -160,7 +164,7 @@ class StoreTest extends UniTest:
         )
       ),
     )
-    intercept[IllegalStateException](store.commitScrape(intraScrapeCollision, None))
+    val _ = intercept[IllegalStateException](store.commitScrape(intraScrapeCollision, None))
     assert(store.listSensors(hall, None, 10).isEmpty)
     assert(store.listScrapes(hall, None, 10).isEmpty)
 
@@ -172,7 +176,7 @@ class StoreTest extends UniTest:
       ApiFixture.MetricsUrl,
       Right(Vector(GaugeSample("mijia_temperature_celsius", "Room A", "A4:C1:38:00:00:01", 21.0))),
     )
-    store.commitScrape(firstCommit, None)
+    assert(store.commitScrape(firstCommit, None).scrapeId == firstCommit.scrapeId)
     assert(store.listSensors(hall, None, 10).size == 1)
 
     val crossScrapeCollision = ScrapeCommit(
@@ -182,7 +186,7 @@ class StoreTest extends UniTest:
       ApiFixture.MetricsUrl,
       Right(Vector(GaugeSample("mijia_temperature_celsius", "Room B", "A4:C1:38:00:00:02", 22.0))),
     )
-    intercept[IllegalStateException](store.commitScrape(crossScrapeCollision, None))
+    val _ = intercept[IllegalStateException](store.commitScrape(crossScrapeCollision, None))
     assert(store.listSensors(hall, None, 10).size == 1)
     assert(store.listScrapes(hall, None, 10).size == 1)
 
@@ -194,8 +198,104 @@ class StoreTest extends UniTest:
       ApiFixture.MetricsUrl,
       Right(Vector(GaugeSample("mijia_temperature_celsius", "Room B", "A4:C1:38:00:00:02", 22.0))),
     )
-    store.commitScrape(otherHubCommit, None)
+    assert(store.commitScrape(otherHubCommit, None).scrapeId == otherHubCommit.scrapeId)
     assert(store.listSensors(attic, None, 10).map(_.sensorId) == Vector(SensorId.fromToken(fixedToken)))
+  }
+
+  test("MemoryReadingStore commitScrapeIfPresent returns None for missing hub without inserting orphaned rows") {
+    val ids = new SequenceIds
+    val store = new MemoryReadingStore(ids)
+    val missing = HubId.trusted("ghost")
+    val commit = ScrapeCommit(
+      missing,
+      ids.resourceId(),
+      ScrapeTimes(ApiFixture.When, ApiFixture.When, ApiFixture.When),
+      ApiFixture.MetricsUrl,
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", 21.0))),
+    )
+    var writerInvoked = false
+    val writer = Some((_: ScrapeRecord) => {
+      writerInvoked = true
+      IdempotencyWrite(ApiFixture.IdempotencyKey, 201, Some("application/json"), Array.emptyByteArray)
+    })
+
+    assert(store.commitScrapeIfPresent(commit, writer).isEmpty)
+    assert(!writerInvoked)
+    assert(store.listSensors(missing, None, 10).isEmpty)
+    assert(store.listScrapes(missing, None, 10).isEmpty)
+    assert(store.latestSamples(missing, SensorId.trusted("living-room")).isEmpty)
+  }
+
+  test("ReadingStore default commitScrapeIfPresent delegates to commitScrape") {
+    val ids = new SequenceIds
+    val backing = new MemoryReadingStore(ids)
+    val hall = HubId.trusted("hall")
+    assert(backing.insertHub(ApiFixture.hub("hall"), None).isRight)
+    val defaultOnly = new DefaultBatchDelegate(backing)
+    val commit = ScrapeCommit(
+      hall,
+      ids.resourceId(),
+      ScrapeTimes(ApiFixture.When, ApiFixture.When, ApiFixture.When),
+      ApiFixture.MetricsUrl,
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", 21.0))),
+    )
+
+    val saved = defaultOnly.commitScrapeIfPresent(commit, None)
+    assert(saved.map(_.scrapeId) == Some(commit.scrapeId))
+    assert(backing.findScrape(hall, commit.scrapeId) == saved)
+  }
+
+  test("ScrapeService only caches LatestExposition after commitScrapeIfPresent succeeds") {
+    val ids = new SequenceIds
+    val backing = new MemoryReadingStore(ids)
+    val hub = ApiFixture.hub("hall")
+    assert(backing.insertHub(hub, None).isRight)
+    val failingStore = new ForwardingReadingStore(backing):
+      override def commitScrapeIfPresent(
+          commit: ScrapeCommit,
+          record: Option[ScrapeRecord => IdempotencyWrite],
+      ): Option[ScrapeRecord] =
+        throw new IllegalStateException("db write failed")
+    val fetcher = new ScriptedFetcher(Reply.text(ApiFixture.LivingRoom))
+    val service = new ScrapeService(
+      ApiFixture.openGate(fetcher.fetch),
+      LatestExposition.open,
+      new PrometheusTextParser(),
+      failingStore,
+      ApiFixture.clock,
+      ids,
+    )
+
+    val _ = intercept[IllegalStateException](service.scrape(hub, None))
+    assert(service.lastExposition(hub.id).isEmpty)
+  }
+
+  test("stored cursors with invalid hub or sensor sort keys are rejected as 400 INVALID_ARGUMENT") {
+    val ids = new SequenceIds
+    val store = new MemoryReadingStore(ids)
+    val server = ApiFixture.platform(store, ids, new PrometheusTextParser(), new ScriptedFetcher())
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+
+    val badHubToken = ids.pageToken()
+    store.putCursor(badHubToken, PageCursor("hubs", Paging.hubs.fingerprint, "NOT_A_HUB!"), ApiFixture.When)
+    val badSensorToken = ids.pageToken()
+    val sensorListing = Paging.sensors(HubId.trusted("hall"))
+    store.putCursor(badSensorToken, PageCursor("sensors", sensorListing.fingerprint, "NOT_A_SENSOR!"), ApiFixture.When)
+
+    val badTokenShape = ProblemShape(
+      400,
+      "INVALID_ARGUMENT",
+      "invalid-argument",
+      "Invalid argument",
+      "page_token must be an opaque token.",
+    )
+    val hubResp = server.route(Request.get(s"http://127.0.0.1/v1/hubs?page_token=$badHubToken"))
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(ApiFixture.expectProblem(hubResp, badTokenShape)), "parameter") == "page_token")
+    val sensorResp = server.route(Request.get(s"http://127.0.0.1/v1/hubs/hall/sensors?page_token=$badSensorToken"))
+    assert(
+      ApiFixture.stringField(ApiFixture.firstFieldError(ApiFixture.expectProblem(sensorResp, badTokenShape)), "parameter") ==
+        "page_token"
+    )
   }
 
   private def withHall(fetcher: ScriptedFetcher)(check: Loopback => Unit): Unit =

@@ -1,8 +1,11 @@
 package com.worxbend.chillmate.platform.panel
 
+import java.io.IOException
+import scala.annotation.tailrec
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
+import scala.scalajs.js
 import scala.util.control.NonFatal
 import wvlet.uni.http.Http
 import wvlet.uni.http.HttpException
@@ -36,35 +39,26 @@ private[panel] object PanelClient:
       Weaver[A]
   ): Future[Either[LoadFailure, A]] =
     val outcome = Promise[Either[LoadFailure, A]]()
+    def completeFailure(error: Throwable): Unit = complete(outcome, Left(LoadFailure(statusOf(error))))
     try
       val stream = send(Request.get(url).withAccept("application/json"))
-        .map { response =>
-          outcome.trySuccess(decodeResponse[A](response))
-          ()
-        }
-        .recover { case NonFatal(error) =>
-          outcome.trySuccess(Left(LoadFailure(statusOf(error))))
-          ()
-        }
+        .map(response => complete(outcome, decodeResponse[A](response)))
+        .recover { case NonFatal(error) => completeFailure(error) }
       RxRunner.runOnce(stream) {
-        case OnCompletion =>
-          outcome.trySuccess(Left(LoadFailure(None)))
-          ()
-        case OnFailure(NonFatal(error)) =>
-          outcome.trySuccess(Left(LoadFailure(statusOf(error))))
-          ()
-        case OnFailure(fatal) =>
-          outcome.tryFailure(fatal)
-          ()
-        case OnNext(_) =>
-          ()
+        case OnCompletion               => complete(outcome, Left(LoadFailure(None)))
+        case OnFailure(NonFatal(error)) => completeFailure(error)
+        case OnFailure(fatal)           => val _ = outcome.tryFailure(fatal)
+        case OnNext(_)                  => ()
       }
-    catch
-      case NonFatal(error) =>
-        outcome.trySuccess(Left(LoadFailure(statusOf(error))))
+    catch case NonFatal(error) => completeFailure(error)
     outcome.future
 
-  /** Follows next_page_token until the list ends, MaxRows rows arrive, or MaxPages pages are read. */
+  private def complete[A](promise: Promise[A], value: A): Unit =
+    val _ = promise.trySuccess(value)
+
+  /** Follows distinct non-empty next_page_token values until the list ends, a page is empty,
+    * a token repeats, MaxRows rows arrive, or MaxPages pages are read.
+    */
   def all[A, P <: WirePage[A]: Weaver](url: Option[String] => String)(using
       ExecutionContext
   ): Future[Either[LoadFailure, Vector[A]]] =
@@ -75,6 +69,12 @@ private[panel] object PanelClient:
       maxRows: Int = MaxRows,
       maxPages: Int = MaxPages,
   )(using ExecutionContext): Future[Either[LoadFailure, Vector[A]]] =
+    def shouldContinue(page: P, seen: Set[String], totalRows: Int, pagesRead: Int): Boolean =
+      page.next_page_token.exists { pageToken =>
+        pageToken.nonEmpty && page.rowsOnPage.nonEmpty && !seen.contains(pageToken) &&
+          totalRows < maxRows && pagesRead < maxPages
+      }
+
     def from(
         token: Option[String],
         rows: Vector[A],
@@ -86,12 +86,10 @@ private[panel] object PanelClient:
         case Right(page) =>
           val next = rows ++ page.rowsOnPage
           val nextPages = pages + 1
-          page.next_page_token match
-            case Some(pageToken)
-                if pageToken.nonEmpty && page.rowsOnPage.nonEmpty && !seen.contains(pageToken) &&
-                  next.length < maxRows && nextPages < maxPages =>
-              from(Some(pageToken), next, seen + pageToken, nextPages)
-            case _ => Future.successful(Right(next))
+          if shouldContinue(page, seen, next.length, nextPages) then
+            val nextToken = page.next_page_token
+            from(nextToken, next, seen ++ nextToken, nextPages)
+          else Future.successful(Right(next))
       }
     from(None, Vector.empty, Set.empty, 0)
 
@@ -103,8 +101,14 @@ private[panel] object PanelClient:
     try Some(Weaver.fromJson[A](text))
     catch case NonFatal(_) => None
 
+  @tailrec
   private def statusOf(error: Throwable): Option[Int] =
     error match
-      case http: HttpException         => http.statusCode
-      case http: HttpMaxRetryException => Option(http.response).map(_.statusCode)
-      case _                           => None
+      case http: HttpException => http.statusCode.filter(_ > 0)
+      case http: HttpMaxRetryException =>
+        http.getCause match
+          case _: js.JavaScriptException | _: IOException    => None
+          case inner: HttpException                          => statusOf(inner)
+          case inner: HttpMaxRetryException if inner ne http => statusOf(inner)
+          case _                                             => Option(http.response).map(_.statusCode).filter(_ > 0)
+      case _ => None

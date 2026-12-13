@@ -34,7 +34,18 @@ private[panel] object DisplayText:
     val words = raw.replace('-', ' ').replace('_', ' ').trim
     words.headOption.fold(raw)(first => s"${first.toUpper}${words.drop(1)}")
 
-  def clock(date: js.Date): String = f"${date.getHours().toInt}%02d:${date.getMinutes().toInt}%02d"
+  def clock(date: js.Date): String =
+    if date.getTime().isNaN then ""
+    else f"${date.getHours().toInt}%02d:${date.getMinutes().toInt}%02d"
+
+  /** A clock time for a short window, a day and a time for a week. */
+  def moment(atMillis: Double, window: Window): String =
+    val date = new js.Date(atMillis)
+    val time = clock(date)
+    window match
+      case Window.Week => s"${shortWeekday(date)} $time".trim
+      case Window.Hour => time
+      case Window.Day  => time
 
   def shortWeekday(date: js.Date): String = weekdayName(date).take(3)
 

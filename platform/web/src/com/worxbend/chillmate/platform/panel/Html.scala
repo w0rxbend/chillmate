@@ -17,8 +17,13 @@ private[panel] object Html:
     node.textContent = value
     node
 
+  def add(parent: dom.Element, children: dom.Node*): Unit =
+    children.foreach { child =>
+      val _ = parent.appendChild(child)
+    }
+
   def append(parent: dom.Element, children: dom.Node*): dom.Element =
-    children.foreach(parent.appendChild)
+    add(parent, children*)
     parent
 
   def button(css: String, key: String, onPress: () => Unit): dom.Element =
@@ -69,7 +74,7 @@ private[panel] object Svg:
       "stroke-linejoin" -> "round",
       "aria-hidden" -> "true",
     )
-    paths.foreach(d => root.appendChild(el("path", "d" -> d)))
+    paths.foreach(d => Html.add(root, el("path", "d" -> d)))
     root
 
 private[panel] object Icons:

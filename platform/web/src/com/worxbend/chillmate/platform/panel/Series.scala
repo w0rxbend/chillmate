@@ -9,7 +9,24 @@ private[panel] final case class Point(atMillis: Double, value: Double)
 private[panel] final case class SeriesStats(low: Double, high: Double, mean: Double)
 
 private[panel] object Series:
-  /** Samples with an unreadable time are dropped. The result is in time order. */
+  private final case class BucketAcc(timeSum: Double, valueSum: Double, count: Int):
+    def combine(other: BucketAcc): BucketAcc =
+      BucketAcc(timeSum + other.timeSum, valueSum + other.valueSum, count + other.count)
+
+    def toPoint: Point = Point(timeSum / count, valueSum / count)
+
+  private final case class StatsAcc(low: Double, high: Double, sum: Double, count: Int):
+    def add(value: Double): StatsAcc =
+      StatsAcc(
+        if value < low then value else low,
+        if value > high then value else high,
+        sum + value,
+        count + 1,
+      )
+
+    def toStats: SeriesStats = SeriesStats(low, high, sum / count)
+
+  /** Samples with an unreadable time or a non-finite value are dropped. The result is in time order. */
   def of(rows: Vector[SampleRow]): Vector[Point] =
     rows
       .flatMap { row =>
@@ -25,26 +42,15 @@ private[panel] object Series:
     if points.length <= buckets || buckets <= 0 then points
     else
       (points.headOption, points.lastOption) match
-        case (Some(first), Some(last)) => bucketAverage(points, buckets, first.atMillis, math.max(1d, last.atMillis - first.atMillis))
-        case _                         => points
+        case (Some(first), Some(last)) =>
+          bucketAverage(points, buckets, first.atMillis, math.max(1d, last.atMillis - first.atMillis))
+        case _ => points
 
   private def bucketAverage(points: Vector[Point], buckets: Int, start: Double, span: Double): Vector[Point] =
-    val timeSums = new Array[Double](buckets)
-    val valueSums = new Array[Double](buckets)
-    val counts = new Array[Int](buckets)
-    points.foreach { point =>
-      val index = bucketIndex(point.atMillis, start, span, buckets)
-      timeSums(index) += point.atMillis
-      valueSums(index) += point.value
-      counts(index) += 1
-    }
-    val averaged = Vector.newBuilder[Point]
-    var idx = 0
-    while idx < buckets do
-      val count = counts(idx)
-      if count > 0 then averaged += Point(timeSums(idx) / count, valueSums(idx) / count)
-      idx += 1
-    averaged.result()
+    val grouped = points.groupMapReduce(point => bucketIndex(point.atMillis, start, span, buckets))(point =>
+      BucketAcc(point.atMillis, point.value, 1)
+    )(_.combine(_))
+    (0 until buckets).iterator.flatMap(index => grouped.get(index).map(_.toPoint)).toVector
 
   private def bucketIndex(atMillis: Double, start: Double, span: Double, buckets: Int): Int =
     val scaled = (atMillis - start) / span * buckets
@@ -54,14 +60,8 @@ private[panel] object Series:
 
   def stats(points: Vector[Point]): Option[SeriesStats] =
     points.headOption.map { first =>
-      var low = first.value
-      var high = first.value
-      var sum = 0d
-      points.foreach { point =>
-        val value = point.value
-        if value < low then low = value
-        if value > high then high = value
-        sum += value
-      }
-      SeriesStats(low, high, sum / points.length)
+      points.iterator
+        .drop(1)
+        .foldLeft(StatsAcc(first.value, first.value, first.value, 1))((acc, point) => acc.add(point.value))
+        .toStats
     }

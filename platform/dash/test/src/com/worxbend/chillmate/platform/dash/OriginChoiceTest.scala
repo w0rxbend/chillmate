@@ -80,9 +80,58 @@ class OriginChoiceTest extends UniTest:
       "http://:pass@127.0.0.1:8080",
       "http://127.0.0.1 :8080",
       "http://127.0.0.1:8080\n",
-      "http://127.0.0.1:8080\u0000"
+      "http://127.0.0.1:8080\u0000",
+      "http://bad_host:8080",
+      "http://-bad.example.com",
+      "http://bad-.example.com",
+      "http://a.-bad.example.com",
+      "http://a.bad-.example.com",
+      "http://a..b.example.com",
+      "http://example.com.",
+      "http://m\u00fcnchen.de",
+      "http://host\u0661.example.com",
+      "http://" + ("a" * 64) + ".com",
+      "http://" + ("a" * 63 + ".") * 3 + ("a" * 62),
+      "http://" + ("a" * 60 + ".") * 5 + "com",
+      "http://01.2.3.4:8080",
+      "http://127.0.0.01:8080",
+      "http://127.00.0.1:8080",
+      "http://256.0.0.1:8080",
+      "http://127.0.0.256:8080",
+      "http://127.1:8080",
+      "http://127.0.1:8080",
+      "http://1.2.3.4.5:8080",
+      "http://127.0.0.1.:8080",
+      "http://127..0.1:8080",
+      "http://\u0661\u0662\u0667.0.0.1:8080",
+      "http://[fe80::1%25eth0]:8080",
+      "http://[fe80::1%eth0]:8080",
+      "http://[fe80::1%251]:8080",
+      "http://[2001:db8::\u0661]:8080",
+      "http://127.0.0.1:\u0668\u0660",
+      "http://127.0.0.1:+80",
+      "http://example.com" + ("/" * (Origin.MaxLength - "http://example.com".length + 1)),
+      " " + "http://example.com" + ("/" * (Origin.MaxLength - "http://example.com".length))
     )
     bad.foreach { raw =>
       assert(OriginChoice.parse(raw) == Left(DashFailure.BadOrigin))
     }
+  }
+
+  test("accepts valid IPv4, IPv6, DNS, and boundary-length origins") {
+    assert(OriginChoice.parse("http://localhost:8080").map(_.value) == Right("http://localhost:8080"))
+    assert(OriginChoice.parse("http://a").map(_.value) == Right("http://a"))
+    assert(OriginChoice.parse("http://0.0.0.0:8080").map(_.value) == Right("http://0.0.0.0:8080"))
+    assert(OriginChoice.parse("http://255.255.255.255:8080").map(_.value) == Right("http://255.255.255.255:8080"))
+    val label63 = "a" * 63
+    assert(OriginChoice.parse(s"http://$label63.com").map(_.value) == Right(s"http://$label63.com"))
+    val dns253 = (label63 + ".") * 3 + ("a" * 61)
+    assert(dns253.length == 253)
+    assert(OriginChoice.parse(s"http://$dns253").map(_.value) == Right(s"http://$dns253"))
+    assert(OriginChoice.parse("http://[::1]").map(_.value) == Right("http://[::1]"))
+    assert(OriginChoice.parse("https://[2001:db8::1]:8443/").map(_.value) == Right("https://[2001:db8::1]:8443"))
+    assert(OriginChoice.parse("http://[::ffff:192.0.2.1]:8080/").map(_.value) == Right("http://[::ffff:192.0.2.1]:8080"))
+    val exactMax = "http://example.com" + ("/" * (Origin.MaxLength - "http://example.com".length))
+    assert(exactMax.length == Origin.MaxLength)
+    assert(OriginChoice.parse(exactMax).map(_.value) == Right("http://example.com"))
   }

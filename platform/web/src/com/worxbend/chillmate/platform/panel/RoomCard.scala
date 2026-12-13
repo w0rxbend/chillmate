@@ -70,6 +70,6 @@ private[panel] object RoomCard:
     }
     Html.append(
       Html.el("span", "card-trend"),
-      Visuals.trend(points, data.nowMillis - Window.Day.spanMillis, data.nowMillis),
+      Visuals.trend(points, data.nowMillis, Window.Day.spanMillis),
       Html.text("span", "trend-range", range),
     )

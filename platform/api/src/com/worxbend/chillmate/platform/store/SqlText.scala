@@ -1,6 +1,6 @@
 package com.worxbend.chillmate.platform.store
 
-object SqlText:
+private[store] object SqlText:
   val findHub: String = "SELECT hub_id, metrics_url, create_time, update_time FROM hub WHERE hub_id = ?"
 
   val lockHub: String = "SELECT hub_id, metrics_url, create_time, update_time FROM hub WHERE hub_id = ? FOR UPDATE"

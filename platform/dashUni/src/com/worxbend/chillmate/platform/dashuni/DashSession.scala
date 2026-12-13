@@ -51,31 +51,36 @@ object DashSession:
 
     def loop(): Unit =
       io.enterRawMode()
-      var primary: Option[Throwable] = None
-      try
-        io.write(HideCursor)
-        paint(safeLoad(load))
-        io.readInput(onKey).run()
-      catch
-        case error: Throwable =>
-          primary = Some(error)
-          throw error
-      finally restoreTerminal(primary)
+      val primary =
+        try
+          io.write(HideCursor)
+          paint(safeLoad(load))
+          val _ = io.readInput(onKey).run()
+          None
+        catch case error: Throwable => Some(error)
+      restoreTerminal(primary)
+      primary.foreach(throw _)
 
     private def restoreTerminal(primary: Option[Throwable]): Unit =
-      var failure = primary
-      def runStep(step: () => Unit): Unit =
-        try step()
-        catch
-          case NonFatal(cleanupError) =>
-            failure match
-              case Some(first) => first.addSuppressed(cleanupError)
-              case None        => failure = Some(cleanupError)
-
-      runStep(() => io.write(ShowCursor))
-      runStep(() => io.exitRawMode())
-      runStep(() => io.flush())
+      val steps: Vector[() => Unit] = Vector(
+        () => io.write(ShowCursor),
+        () => io.exitRawMode(),
+        () => io.flush()
+      )
+      val failure = steps.foldLeft(primary)(runCleanupStep)
       if primary.isEmpty then failure.foreach(throw _)
+
+    private def runCleanupStep(failure: Option[Throwable], step: () => Unit): Option[Throwable] =
+      try
+        step()
+        failure
+      catch
+        case NonFatal(cleanupError) =>
+          failure match
+            case Some(first) =>
+              first.addSuppressed(cleanupError)
+              failure
+            case None => Some(cleanupError)
 
     private def onKey(bytes: Array[Byte]): Boolean =
       if bytes.isEmpty then false

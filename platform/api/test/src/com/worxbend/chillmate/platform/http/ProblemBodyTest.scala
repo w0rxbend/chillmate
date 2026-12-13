@@ -15,7 +15,6 @@ import com.worxbend.chillmate.platform.domain.IdempotencyClaim
 import com.worxbend.chillmate.platform.domain.IdempotencyRequest
 import com.worxbend.chillmate.platform.domain.IdempotencyWrite
 import com.worxbend.chillmate.platform.domain.PageCursor
-import com.worxbend.chillmate.platform.domain.RequestFingerprint
 import com.worxbend.chillmate.platform.domain.ResourceId
 import com.worxbend.chillmate.platform.domain.SampleQuery
 import com.worxbend.chillmate.platform.domain.SampleRecord
@@ -29,7 +28,6 @@ import com.worxbend.chillmate.platform.parse.PrometheusTextParser
 import com.worxbend.chillmate.platform.store.MemoryReadingStore
 import com.worxbend.chillmate.platform.store.ReadingStore
 
-import java.security.MessageDigest
 import java.time.Instant
 import wvlet.uni.control.Control
 import wvlet.uni.http.ContentType
@@ -122,11 +120,13 @@ class ProblemBodyTest extends UniTest:
   test("idempotency key still running") {
     val live = open()
     val request = create("hall").setHeader("Idempotency-Key", ApiFixture.IdempotencyKey)
-    val digest = MessageDigest.getInstance("SHA-256").digest(request.content.toContentBytes)
-    val fingerprint = RequestFingerprint(request.method.name, request.path, request.query.getOrElse(""), digest)
-    live.store.claimIdempotency(IdempotencyRequest(ApiFixture.IdempotencyKey, fingerprint, ApiFixture.clock.instant()))
+    val fingerprint = ApiFixture.requestFingerprint(request)
+    assert(
+      live.store.claimIdempotency(IdempotencyRequest(ApiFixture.IdempotencyKey, fingerprint, ApiFixture.clock.instant())) ==
+        IdempotencyClaim.Proceed
+    )
     val response = live.server.route(request)
-    ApiFixture.expectProblem(
+    ApiFixture.assertProblem(
       response,
       ProblemShape(
         409,
@@ -208,6 +208,18 @@ class ProblemBodyTest extends UniTest:
         "The service failed. Retry if the method is safe to retry.",
       ),
     )
+  }
+
+  test("FieldError enforces non-empty detail/code and exactly one of pointer or parameter") {
+    val byPointer = FieldError.forPointer("bad url", "#/metrics_url", ProblemKind.InvalidArgument)
+    assert(byPointer == FieldError("bad url", Some("#/metrics_url"), None, "INVALID_ARGUMENT"))
+    val byParam = FieldError.forParameter("bad id", "hub_id", ProblemKind.AlreadyExists)
+    assert(byParam == FieldError("bad id", None, Some("hub_id"), "ALREADY_EXISTS"))
+
+    val _ = intercept[IllegalArgumentException](FieldError("", Some("#/a"), None, "INVALID_ARGUMENT"))
+    val _ = intercept[IllegalArgumentException](FieldError("detail", Some("#/a"), None, ""))
+    val _ = intercept[IllegalArgumentException](FieldError("detail", None, None, "INVALID_ARGUMENT"))
+    val _ = intercept[IllegalArgumentException](FieldError("detail", Some("#/a"), Some("param"), "INVALID_ARGUMENT"))
   }
 
   private def server(): PlatformServer = open().server

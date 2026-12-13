@@ -3,18 +3,25 @@ package com.worxbend.chillmate.platform.domain
 import java.net.URI
 import java.net.URISyntaxException
 
+/** A validated HTTP metrics URL with path /metrics and no userinfo, query, or fragment. */
+opaque type MetricsUrl <: String = String
+
 object MetricsUrl:
   val MaxLength: Int = 2048
   private val fast = "^http://[^/?#@\\s]+/metrics$".r
   private val dnsLabel = "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$".r
 
-  def accept(raw: String): Option[String] =
+  def accept(raw: String): Option[MetricsUrl] =
     if raw.length > MaxLength || !fast.matches(raw) then None
     else
       try
         val uri = new URI(raw)
         if isValidUri(uri) then Some(raw) else None
       catch case _: URISyntaxException => None
+
+  /** For a URL this service validated before, such as a stored hub row. */
+  def trusted(raw: String): MetricsUrl =
+    accept(raw).getOrElse(throw IllegalArgumentException(s"Invalid MetricsUrl: $raw"))
 
   private def isValidUri(uri: URI): Boolean =
     isHttpScheme(uri) &&

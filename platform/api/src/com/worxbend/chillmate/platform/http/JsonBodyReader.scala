@@ -3,7 +3,6 @@ package com.worxbend.chillmate.platform.http
 import com.worxbend.chillmate.platform.text.StrictUtf8
 
 import java.util.Locale
-import wvlet.uni.http.ContentType
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 import wvlet.uni.json.JSON
@@ -54,16 +53,21 @@ object JsonBodyReader:
   private def parseObject(text: String, requestId: String): Either[Response, Seq[(String, JSONValue)]] =
     try
       JSON.parse(text) match
-        case JSONObject(fields) =>
-          firstDuplicateKey(fields) match
-            case Some(name) =>
-              val detail = "Duplicate field."
-              Left(Problems.invalid(requestId, detail, Problems.pointer(detail, jsonPointer(name))))
-            case None if fields.exists { case (_, value) => hasDuplicateKeys(value) } =>
-              Left(invalidBody(requestId, "The request body must not contain duplicate keys."))
-            case None => Right(fields)
-        case _ => Left(invalidBody(requestId, "The request body must be a JSON object."))
+        case JSONObject(fields) => validateObjectFields(fields, requestId)
+        case _                  => Left(invalidBody(requestId, "The request body must be a JSON object."))
     catch case _: JSONParseException => Left(invalidBody(requestId, "The request body is not valid JSON."))
+
+  private def validateObjectFields(
+      fields: Seq[(String, JSONValue)],
+      requestId: String,
+  ): Either[Response, Seq[(String, JSONValue)]] =
+    firstDuplicateKey(fields) match
+      case Some(name) =>
+        val detail = "Duplicate field."
+        Left(Problems.invalid(requestId, detail, Problems.pointer(detail, jsonPointer(name))))
+      case None if fields.exists { case (_, value) => hasDuplicateKeys(value) } =>
+        Left(invalidBody(requestId, "The request body must not contain duplicate keys."))
+      case None => Right(fields)
 
   private def firstDuplicateKey(fields: Seq[(String, JSONValue)]): Option[String] =
     val seen = scala.collection.mutable.HashSet.empty[String]
@@ -85,10 +89,9 @@ object JsonBodyReader:
     Problems.invalid(requestId, detail, Vector.empty)
 
   private def isJsonContent(request: Request): Boolean =
-    request.header("Content-Type").orElse(request.contentType.map(ContentType.value)) match
-      case None => false
-      case Some(header) =>
-        header.split(";", -1).toSeq.map(_.trim.toLowerCase(Locale.ROOT)) match
-          case Seq("application/json")                    => true
-          case Seq("application/json", "charset=utf-8") => true
-          case _                                        => false
+    ContentTypes.of(request).exists { value =>
+      value.split(";", -1).toSeq.map(_.trim.toLowerCase(Locale.ROOT)) match
+        case Seq("application/json")                    => true
+        case Seq("application/json", "charset=utf-8") => true
+        case _                                        => false
+    }

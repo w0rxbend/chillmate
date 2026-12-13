@@ -21,30 +21,29 @@ private[http] final class TelemetryHandlers(
     idempotency: Idempotency,
 ):
   def scrapeHub(id: HubId, request: Request, requestId: String): Response =
-    store.findHub(id) match
-      case None => Problems.notFound(requestId)
-      case Some(hub) =>
-        idempotency.withKey(request, requestId) { key =>
-          val validated = for
-            _ <- QueryParams.read(request, Set.empty, requestId)
-            _ <- RequestArguments.emptyScrapeBody(request, requestId)
-          yield ()
-          validated match
-            case Left(problem) =>
-              idempotency.complete(key, problem)
-              problem
-            case Right(()) => storeScrape(hub, key, requestId)
-        }
+    idempotency.withKey(request, requestId) { key =>
+      val validated = for
+        _ <- QueryParams.read(request, Set.empty, requestId)
+        _ <- RequestArguments.emptyScrapeBody(request, requestId)
+        hub <- store.findHub(id).toRight(Problems.notFound(requestId))
+      yield hub
+      validated match
+        case Left(problem) =>
+          idempotency.complete(key, problem)
+          problem
+        case Right(hub) => storeScrape(hub, key, requestId)
+    }
 
   def listSensors(hub: HubId, request: Request, requestId: String): Response =
     val listing = Paging.sensors(hub)
     val listed = for
-      _ <- requireHub(hub, requestId)
       query <- QueryParams.read(request, Paging.Params, requestId)
       page <- Paging.pageRequest(query, requestId)
-      after <- paging.resolveCursor(page.token, listing, requestId)
+      _ <- requireHub(hub, requestId)
+      rawKey <- paging.resolveCursor(page.token, listing, requestId)
+      after <- Paging.sensorKey(rawKey, requestId)
     yield
-      val rows = store.listSensors(hub, after.map(SensorId.trusted), page.size + 1)
+      val rows = store.listSensors(hub, after, page.size + 1)
       val pageSensors = rows.take(page.size)
       val latestBySensor = store.latestSamplesForHub(hub, pageSensors.map(_.sensorId))
       paging.issuePageResponse(rows, page.size, listing)(
@@ -63,10 +62,10 @@ private[http] final class TelemetryHandlers(
 
   def listSamples(hub: HubId, sensor: SensorId, request: Request, requestId: String): Response =
     val listed = for
-      _ <- requireSensor(hub, sensor, requestId)
       query <- QueryParams.read(request, RequestArguments.SampleParams, requestId)
       page <- Paging.pageRequest(query, requestId)
       window <- RequestArguments.sampleWindow(query, requestId)
+      _ <- requireSensor(hub, sensor, requestId)
       response <- samplePage(SampleQuery(hub, sensor, window, None, page.size + 1), page, requestId)
     yield response
     listed.merge
@@ -82,9 +81,9 @@ private[http] final class TelemetryHandlers(
   def listScrapes(hub: HubId, request: Request, requestId: String): Response =
     val listing = Paging.scrapes(hub)
     val listed = for
-      _ <- requireHub(hub, requestId)
       query <- QueryParams.read(request, Paging.Params, requestId)
       page <- Paging.pageRequest(query, requestId)
+      _ <- requireHub(hub, requestId)
       rawKey <- paging.resolveCursor(page.token, listing, requestId)
       after <- Paging.scrapeKey(rawKey, requestId)
     yield
@@ -100,11 +99,17 @@ private[http] final class TelemetryHandlers(
     yield Response.ok.withJsonContent(WireJson.scrape(record))
     found.merge
 
-  /** A stored scrape completes the key in the same transaction; transient rejections release it for retry. */
+  /** A stored scrape completes the key in the same transaction; missing hubs cache 404;
+    * transient rejections release it for retry.
+    */
   private def storeScrape(hub: HubRecord, key: Option[String], requestId: String): Response =
     val writer = key.map(value => (saved: ScrapeRecord) => Idempotency.snapshot(value, createdScrape(hub.id, saved)))
     scrapes.scrape(hub, writer) match
       case ScrapeAttempt.Stored(saved) => createdScrape(hub.id, saved)
+      case ScrapeAttempt.MissingHub =>
+        val problem = Problems.notFound(requestId)
+        idempotency.complete(key, problem)
+        problem
       case ScrapeAttempt.Shed =>
         idempotency.abandonKey(key)
         Problems.shed(requestId)

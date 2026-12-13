@@ -4,6 +4,7 @@ import com.worxbend.chillmate.platform.config.ServerConfig
 import com.worxbend.chillmate.platform.domain.HubId
 import com.worxbend.chillmate.platform.domain.HubRecord
 import com.worxbend.chillmate.platform.domain.IdSource
+import com.worxbend.chillmate.platform.domain.RequestFingerprint
 import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.http.PlatformServer
 import com.worxbend.chillmate.platform.parse.ExpositionParser
@@ -20,12 +21,16 @@ import com.worxbend.chillmate.platform.store.ReadingStore
 
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Clock
+import java.time.Duration
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import scala.util.control.NonFatal
 import wvlet.uni.control.RateLimiter
 import wvlet.uni.http.Http
@@ -99,8 +104,21 @@ object ApiFixture:
     HubFetchGate(HubFetchGate.newGates(), unlimited, retry, read)
 
   def platform(store: ReadingStore, ids: IdSource, parser: ExpositionParser, fetcher: MetricsFetcher): PlatformServer =
-    val scrapes = new ScrapeService(openGate(fetcher.fetch), LatestExposition.open, parser, store, clock, ids)
-    new PlatformServer(ServerConfig(0), clock, ids, store, scrapes)
+    platform(store, ids, parser, fetcher, clock)
+
+  def platform(
+      store: ReadingStore,
+      ids: IdSource,
+      parser: ExpositionParser,
+      fetcher: MetricsFetcher,
+      activeClock: Clock,
+  ): PlatformServer =
+    val scrapes = new ScrapeService(openGate(fetcher.fetch), LatestExposition.open, parser, store, activeClock, ids)
+    new PlatformServer(ServerConfig(0), activeClock, ids, store, scrapes)
+
+  def requestFingerprint(request: Request): RequestFingerprint =
+    val digest = MessageDigest.getInstance("SHA-256").digest(request.content.toContentBytes)
+    RequestFingerprint(request.method.name, request.path, request.query.getOrElse(""), digest)
 
   def call(client: HttpSyncClient, request: Request): Response =
     try client.send(request)
@@ -115,13 +133,14 @@ object ApiFixture:
     val server = Http.server.withPort(0).withRxHandler(request => Rx.single(handler(request))).start()
     val latch = new CountDownLatch(1)
     var bound = false
+    val ready = server.whenReady.run(_ => latch.countDown())
     try
-      server.whenReady.run(_ => latch.countDown())
       if !latch.await(BindTimeoutSeconds, TimeUnit.SECONDS) then
         throw IllegalStateException("The upstream server did not bind.")
       bound = true
       server
     finally
+      ready.cancel
       if !bound then server.stop()
 
   def bytes(text: String): Array[Byte] = text.getBytes(StandardCharsets.UTF_8)
@@ -197,6 +216,13 @@ object ApiFixture:
     assert(stringField(body, "instance").startsWith("urn:chillmate:request:"))
     body
 
+  def assertProblem(
+      response: Response,
+      expected: ProblemShape,
+      requireNoStore: Boolean = true,
+  ): Unit =
+    val _ = expectProblem(response, expected, requireNoStore)
+
 /** Scripted hub answers. Left is a transport failure, which the gate retries. */
 object Reply:
   def text(body: String): Either[IOException, ReadBody] = Right(ReadBody.Text(body))
@@ -255,3 +281,18 @@ final class ScriptedFetcher(steps: Either[IOException, ReadBody]*) extends Metri
 
 final class QuietFetcher extends MetricsFetcher:
   def fetch(url: String): ReadBody = throw new IOException("The hub could not be reached.")
+
+/** Deterministic UTC clock whose instant can be stepped forward by tests. */
+final class MutableClock(initial: Instant = ApiFixture.When) extends Clock:
+  private val current = new AtomicReference[Instant](initial)
+
+  override def getZone: ZoneId = ZoneOffset.UTC
+
+  override def withZone(zone: ZoneId): Clock = this
+
+  override def instant(): Instant = current.get()
+
+  def set(instant: Instant): Unit = current.set(instant)
+
+  def advance(duration: Duration): Unit =
+    val _ = current.updateAndGet(_.plus(duration))

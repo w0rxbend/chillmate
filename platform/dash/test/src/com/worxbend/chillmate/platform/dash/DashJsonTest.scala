@@ -88,6 +88,42 @@ class DashJsonTest extends UniTest:
     )
   }
 
+  test("Page is covariant in its row type") {
+    val hubPage: Page[HubRef] = Page(Vector(HubRef(DashJsonTest.hubName("hubs/hall"), "http://192.168.1.20/metrics")), true)
+    val widened: Page[Any] = hubPage
+    assert(widened.rows.size == 1)
+    assert(widened.hasMore)
+  }
+
+  test("HubName.from enforces length, character, and prefix boundaries") {
+    val min4 = "hubs/abcd"
+    val minWithHyphens = "hubs/a--0"
+    val max63 = "hubs/" + ("a" * 63)
+    assert(HubName.from(min4).map(_.value) == Some(min4))
+    assert(HubName.from(minWithHyphens).map(_.value) == Some(minWithHyphens))
+    assert(HubName.from(max63).map(_.value) == Some(max63))
+
+    val invalid = Vector(
+      "",
+      "hall",
+      "hubs/",
+      "hubs/abc",
+      "hubs/" + ("a" * 64),
+      "hubs/1abc",
+      "hubs/-abc",
+      "hubs/abc-",
+      "hubs/Hall",
+      "hubs/hall_1",
+      "hubs/h\u00e4ll",
+      "hubs/hall/sub",
+      "hubs/../hall",
+      "hubs/hall\n"
+    )
+    invalid.foreach { raw =>
+      assert(HubName.from(raw).isEmpty)
+    }
+  }
+
 object DashJsonTest:
   val LivingRoom: SensorCard = SensorCard(
     "living-room",

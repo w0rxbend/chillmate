@@ -22,6 +22,13 @@ private[panel] object Plot:
   private val MinGapMillis: Double = 600000d
   private val SpanSlices: Double = 40d
 
+  private final case class PlotViewport(domain: PlotDomain, width: Double, height: Double):
+    def x(atMillis: Double): String = round(domain.x(atMillis, width))
+
+    def y(value: Double): String = round(domain.y(value, height))
+
+    def bottom: String = round(height)
+
   /** The value range of the points, padded so a flat line sits mid-box. minSpan keeps small
     * wobbles from filling the whole height.
     */
@@ -32,62 +39,65 @@ private[panel] object Plot:
         val pad = math.max(0d, minSpan - (stats.high - stats.low)) / 2
         PlotDomain(startMillis, endMillis, stats.low - pad, stats.high + pad)
 
+  /** Keeps samples past the client clock inside the window instead of skewing off the right edge. */
+  def windowDomain(points: Vector[Point], nowMillis: Double, spanMillis: Double, minSpan: Double): PlotDomain =
+    val endMillis = points.foldLeft(nowMillis) { (latest, point) =>
+      if !point.atMillis.isFinite then latest
+      else if !latest.isFinite then point.atMillis
+      else math.max(latest, point.atMillis)
+    }
+    domain(points, endMillis - spanMillis, endMillis, minSpan)
+
   /** Line, area, and isolated single-point runs computed from one pass over the series. */
   def paths(points: Vector[Point], domain: PlotDomain, width: Double, height: Double): PlotPaths =
+    val viewport = PlotViewport(domain, width, height)
     val segments = runs(points, domain)
-    PlotPaths(
-      lineFromRuns(segments, domain, width, height),
-      areaFromRuns(segments, domain, width, height),
-      segments.collect { case Vector(single) => single },
-    )
+    val segmentLines = segments.map(run => (run, runLine(run, viewport)))
+    val linePath = segmentLines.iterator.map(_._2).mkString(" ")
+    val areaPath = segmentLines.iterator.flatMap((run, line) => runArea(run, line, viewport)).mkString(" ")
+    PlotPaths(linePath, areaPath, segments.collect { case Vector(single) => single })
 
   /** The line, broken wherever samples are missing, so a gap is never drawn as data. */
   def line(points: Vector[Point], domain: PlotDomain, width: Double, height: Double): String =
-    lineFromRuns(runs(points, domain), domain, width, height)
+    val viewport = PlotViewport(domain, width, height)
+    runs(points, domain).iterator.map(runLine(_, viewport)).mkString(" ")
 
   /** Each run of the line closed down to the bottom edge, for a soft fill under it. */
   def area(points: Vector[Point], domain: PlotDomain, width: Double, height: Double): String =
-    areaFromRuns(runs(points, domain), domain, width, height)
+    val viewport = PlotViewport(domain, width, height)
+    runs(points, domain).iterator
+      .flatMap(run => runArea(run, runLine(run, viewport), viewport))
+      .mkString(" ")
 
   /** Splits the points where two neighbours are further apart than a gap. A gap is at least
     * MinGapMillis, and wider on long windows, so it stays wider than a downsampling slice.
     */
   def runs(points: Vector[Point], domain: PlotDomain): Vector[Vector[Point]] =
-    val gap = math.max(MinGapMillis, (domain.endMillis - domain.startMillis) / SpanSlices)
-    val finished = Vector.newBuilder[Vector[Point]]
-    var current = Vector.newBuilder[Point]
-    var previous = Option.empty[Point]
-    points.foreach { point =>
-      if previous.exists(last => !(point.atMillis - last.atMillis <= gap)) then
-        finished += current.result()
-        current = Vector.newBuilder[Point]
-      current += point
-      previous = Some(point)
+    val rawGap = (domain.endMillis - domain.startMillis) / SpanSlices
+    val gap = if rawGap.isFinite then math.max(MinGapMillis, rawGap) else MinGapMillis
+    val (completed, current) = points.foldLeft((List.empty[Vector[Point]], List.empty[Point])) {
+      case ((done, Nil), point) => (done, point :: Nil)
+      case ((done, prev :: rest), point) =>
+        if !(point.atMillis - prev.atMillis <= gap) then ((prev :: rest).reverse.toVector :: done, point :: Nil)
+        else (done, point :: prev :: rest)
     }
-    if previous.isDefined then finished += current.result()
-    finished.result()
+    val all = if current.isEmpty then completed else current.reverse.toVector :: completed
+    all.reverse.toVector
 
-  private def lineFromRuns(segments: Vector[Vector[Point]], domain: PlotDomain, width: Double, height: Double): String =
-    segments.map(run => runLine(run, domain, width, height)).mkString(" ")
+  private def runArea(run: Vector[Point], linePath: String, viewport: PlotViewport): Option[String] =
+    for
+      first <- run.headOption
+      last <- run.lastOption
+    yield
+      val lastX = viewport.x(last.atMillis)
+      val firstX = viewport.x(first.atMillis)
+      s"$linePath L$lastX ${viewport.bottom} L$firstX ${viewport.bottom} Z"
 
-  private def areaFromRuns(segments: Vector[Vector[Point]], domain: PlotDomain, width: Double, height: Double): String =
-    segments
-      .flatMap { run =>
-        for
-          first <- run.headOption
-          last <- run.lastOption
-        yield
-          val firstX = round(domain.x(first.atMillis, width))
-          val lastX = round(domain.x(last.atMillis, width))
-          s"${runLine(run, domain, width, height)} L$lastX ${round(height)} L$firstX ${round(height)} Z"
-      }
-      .mkString(" ")
-
-  private def runLine(run: Vector[Point], domain: PlotDomain, width: Double, height: Double): String =
-    run.zipWithIndex
+  private def runLine(run: Vector[Point], viewport: PlotViewport): String =
+    run.iterator.zipWithIndex
       .map { (point, index) =>
         val command = if index == 0 then "M" else "L"
-        s"$command${round(domain.x(point.atMillis, width))} ${round(domain.y(point.value, height))}"
+        s"$command${viewport.x(point.atMillis)} ${viewport.y(point.value)}"
       }
       .mkString(" ")
 
@@ -101,22 +111,3 @@ private[panel] object Plot:
   def round(value: Double): String =
     val tenths = math.rint(value * 10) / 10
     GaugeText.number(tenths)
-
-/** A watch-style ring: an open arc of SweepDegrees with its gap at the bottom. */
-private[panel] object Arc:
-  val SweepDegrees: Double = 270d
-  private val StartDegrees: Double = 135d
-
-  /** The arc from the start of the ring to fraction of the way round. */
-  def path(centre: Double, radius: Double, fraction: Double): String =
-    val clamped = Plot.clamp(fraction, 0d, 1d)
-    val endDegrees = StartDegrees + SweepDegrees * clamped
-    val (startX, startY) = pointAt(centre, radius, StartDegrees)
-    val (endX, endY) = pointAt(centre, radius, endDegrees)
-    val largeArc = if SweepDegrees * clamped > 180 then 1 else 0
-    s"M${Plot.round(startX)} ${Plot.round(startY)} A${Plot.round(radius)} ${Plot.round(radius)} 0 $largeArc 1 " +
-      s"${Plot.round(endX)} ${Plot.round(endY)}"
-
-  private def pointAt(centre: Double, radius: Double, degrees: Double): (Double, Double) =
-    val radians = math.toRadians(degrees)
-    (centre + radius * math.cos(radians), centre + radius * math.sin(radians))

@@ -2,6 +2,7 @@ package com.worxbend.chillmate.platform.scrape
 
 import wvlet.uni.control.BackgroundTask
 import wvlet.uni.control.Fiber
+import wvlet.uni.control.FiberCancelledException
 import wvlet.uni.control.TaskContext
 import wvlet.uni.log.LogSupport
 
@@ -34,23 +35,27 @@ final class HubScrapeLoop(
     else ()
 
   private def runPass(ctx: TaskContext[Int], hubs: () => Seq[HubTarget]): Boolean =
-    loadTargets(hubs) match
-      case None => !ctx.isCancelled
-      case Some(targets) =>
-        try
+    try
+      loadTargets(hubs) match
+        case None => !ctx.isCancelled
+        case Some(targets) =>
           val outcomes = Fiber.parMap(targets, maxConcurrency)(one(ctx))
           if !ctx.isCancelled then
             ctx.reportProgress(outcomes.size)
             true
           else false
-        catch
-          case _: InterruptedException =>
-            if !ctx.isCancelled then Thread.currentThread().interrupt()
-            false
+    catch
+      case _: InterruptedException | _: FiberCancelledException =>
+        if !ctx.isCancelled then Thread.currentThread().interrupt()
+        false
 
   private def loadTargets(hubs: () => Seq[HubTarget]): Option[List[HubTarget]] =
     try Some(hubs().toList)
     catch
+      case interrupted: InterruptedException =>
+        throw interrupted
+      case cancelled: FiberCancelledException =>
+        throw cancelled
       case NonFatal(failure) =>
         warn("Failed to list hubs for scrape pass.", failure)
         None
@@ -60,6 +65,10 @@ final class HubScrapeLoop(
     else
       try scrape(target)
       catch
+        case interrupted: InterruptedException =>
+          throw interrupted
+        case cancelled: FiberCancelledException =>
+          throw cancelled
         case NonFatal(failure) =>
           warn(s"Scrape failed for hub ${target.hubId}.", failure)
 
@@ -69,15 +78,15 @@ final class HubScrapeLoop(
     else if left <= 0 then true
     else
       val slice = math.min(left, sliceMillis)
-      slept(slice) && !ctx.isCancelled && waitPeriod(ctx, left - slice)
+      slept(ctx, slice) && !ctx.isCancelled && waitPeriod(ctx, left - slice)
 
-  private def slept(slice: Long): Boolean =
+  private def slept(ctx: TaskContext[Int], slice: Long): Boolean =
     try
       Thread.sleep(slice)
       true
     catch
       case _: InterruptedException =>
-        Thread.currentThread().interrupt()
+        if !ctx.isCancelled then Thread.currentThread().interrupt()
         false
 
 object HubScrapeLoop:

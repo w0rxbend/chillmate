@@ -2,17 +2,8 @@ package com.worxbend.chillmate.platform.panel
 
 import org.scalajs.dom
 
-/** What the sheet shows: one room, the chart choice, and the chart's points. */
-private[panel] final case class DetailData(
-    room: Room,
-    selection: DashSelection,
-    points: Vector[Point],
-    status: LoadStatus,
-    nowMillis: Double,
-)
-
-/** What a person can do in the sheet. */
-private[panel] final case class DetailActions(pickGauge: Gauge => Unit, pickWindow: Window => Unit, close: () => Unit)
+/** What a person can choose on the detail chart. */
+private[panel] final case class ChartActions(pickGauge: Gauge => Unit, pickWindow: Window => Unit)
 
 /** The content of the room sheet: rings for every gauge, then one gauge over a window. */
 private[panel] object DetailView:
@@ -23,18 +14,19 @@ private[panel] object DetailView:
   val TitleId: String = "sheet-title"
 
   /** The header and rings, which change with every refresh. */
-  def live(data: DetailData, actions: DetailActions): Vector[dom.Node] = Vector(header(data, actions), rings(data.room))
+  def live(room: Room, nowMillis: Double, onClose: () => Unit): Vector[dom.Node] =
+    Vector(header(room, nowMillis, onClose), rings(room))
 
   /** The controls and chart, which change only when the chart choice or its points do. */
-  def chart(data: DetailData, actions: DetailActions): Vector[dom.Node] =
-    Vector(controls(data.selection, actions), body(data))
+  def chart(snapshot: ChartSnapshot, nowMillis: Double, actions: ChartActions): Vector[dom.Node] =
+    Vector(controls(snapshot.selection, actions), body(snapshot, nowMillis))
 
-  private def header(data: DetailData, actions: DetailActions): dom.Element =
-    val silent = data.room.silentSeconds(data.nowMillis)
-    val close = Html.button("icon-button", "close", actions.close)
+  private def header(room: Room, nowMillis: Double, onClose: () => Unit): dom.Element =
+    val silent = room.silentSeconds(nowMillis)
+    val close = Html.button("icon-button", "close", onClose)
     close.setAttribute("aria-label", "Close")
-    close.appendChild(Svg.icon("icon", Icons.Close*))
-    val title = Html.text("h2", "sheet-title", DisplayText.roomName(data.room.title))
+    Html.add(close, Svg.icon("icon", Icons.Close*))
+    val title = Html.text("h2", "sheet-title", DisplayText.roomName(room.title))
     title.id = DetailView.TitleId
     val words = Html.append(
       Html.el("div", "sheet-words"),
@@ -42,7 +34,7 @@ private[panel] object DetailView:
       Html.append(
         Html.el("p", s"fresh ${Freshness.of(silent).css}"),
         Html.el("span", "fresh-dot"),
-        dom.document.createTextNode(s"${Freshness.text(silent)}, sensor ${data.room.mac}"),
+        dom.document.createTextNode(s"${Freshness.text(silent)}, sensor ${room.mac}"),
       ),
     )
     val badge = Html.append(Html.el("span", "badge"), Svg.icon("badge-icon", Icons.Thermometer*))
@@ -50,10 +42,10 @@ private[panel] object DetailView:
 
   private def rings(room: Room): dom.Element =
     val row = Html.el("div", "sheet-rings")
-    RingGauges.foreach(gauge => row.appendChild(Visuals.ring("ring-large", gauge, room.value(gauge))))
+    RingGauges.foreach(gauge => Html.add(row, Visuals.ring("ring-large", gauge, room.value(gauge))))
     row
 
-  private def controls(selection: DashSelection, actions: DetailActions): dom.Element =
+  private def controls(selection: DashSelection, actions: ChartActions): dom.Element =
     val gauges = Gauge.Charted.map { gauge =>
       Segment(gauge.label, s"gauge:${gauge.key}", gauge == selection.gauge, () => actions.pickGauge(gauge))
     }
@@ -73,30 +65,32 @@ private[panel] object DetailView:
       val option = Html.button("segment", segment.key, segment.onPress)
       option.textContent = segment.label
       option.setAttribute("aria-pressed", segment.isChosen.toString)
-      group.appendChild(option)
+      Html.add(group, option)
     }
     group
 
-  private def body(data: DetailData): dom.Element =
+  private def body(snapshot: ChartSnapshot, nowMillis: Double): dom.Element =
     val card = Html.el("section", "chart-card")
-    card.setAttribute("aria-busy", (data.status == LoadStatus.Loading).toString)
+    card.setAttribute("aria-busy", (snapshot.status == LoadStatus.Loading).toString)
     def note(words: String): dom.Element = Html.append(card, Html.text("p", "chart-note", words))
-    data.status match
+    snapshot.status match
       case LoadStatus.Failed(failure) =>
         note(s"The history did not load${PageText.httpSuffix(failure)}.")
-      case LoadStatus.Loading if data.points.isEmpty => note("Loading the history.")
-      case _ if data.points.isEmpty                  => note("No samples in this window yet.")
+      case LoadStatus.Loading if snapshot.points.isEmpty => note("Loading the history.")
+      case _ if snapshot.points.isEmpty                  => note("No samples in this window yet.")
       case _ =>
-        val chart = ChartData(data.points, data.selection.gauge, data.selection.window, data.nowMillis)
-        Html.append(card, stats(data), Chart.render(chart), table(chart))
+        val chart = ChartData(snapshot.points, snapshot.selection.gauge, snapshot.selection.window, nowMillis)
+        Html.append(card, stats(snapshot.points, snapshot.selection.gauge), Chart.render(chart), table(chart))
 
-  private def stats(data: DetailData): dom.Element =
-    val gauge = data.selection.gauge
+  private def stats(points: Vector[Point], gauge: Gauge): dom.Element =
     val row = Html.el("dl", "stats")
-    Series.stats(data.points).foreach { found =>
-      row.appendChild(statItem("Low", found.low, gauge))
-      row.appendChild(statItem("Average", found.mean, gauge))
-      row.appendChild(statItem("High", found.high, gauge))
+    Series.stats(points).foreach { found =>
+      Html.add(
+        row,
+        statItem("Low", found.low, gauge),
+        statItem("Average", found.mean, gauge),
+        statItem("High", found.high, gauge),
+      )
     }
     row
 
@@ -111,9 +105,12 @@ private[panel] object DetailView:
   private def table(chart: ChartData): dom.Element =
     val rows = Series.downsample(chart.points, TableRows).reverse
     val grid = Html.el("table", "data-table")
-    grid.appendChild(Html.text("caption", "", s"${chart.gauge.label}, newest first, averaged into ${rows.length} rows"))
-    grid.appendChild(tableHeader(chart.gauge))
-    rows.foreach(point => grid.appendChild(tableRow(point, chart)))
+    Html.add(
+      grid,
+      Html.text("caption", "", s"${chart.gauge.label}, newest first, averaged into ${rows.length} rows"),
+      tableHeader(chart.gauge),
+    )
+    rows.foreach(point => Html.add(grid, tableRow(point, chart)))
     Html.append(Html.el("details", "table-toggle"), Html.text("summary", "", "Show as a table"), grid)
 
   private def tableHeader(gauge: Gauge): dom.Element =
@@ -121,13 +118,13 @@ private[panel] object DetailView:
     Vector("Time", s"${gauge.label} (${gauge.unit})").foreach { title =>
       val cell = Html.text("th", "", title)
       cell.setAttribute("scope", "col")
-      head.appendChild(cell)
+      Html.add(head, cell)
     }
     head
 
   private def tableRow(point: Point, chart: ChartData): dom.Element =
     Html.append(
       Html.el("tr", ""),
-      Html.text("td", "", Chart.moment(point.atMillis, chart.window)),
+      Html.text("td", "", DisplayText.moment(point.atMillis, chart.window)),
       Html.text("td", "", GaugeText.value(chart.gauge, point.value)),
     )

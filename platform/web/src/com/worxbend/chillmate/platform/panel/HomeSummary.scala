@@ -15,37 +15,42 @@ private[panel] final case class HomeSummary(
 
 private[panel] object HomeSummary:
   def of(rooms: Vector[Room], nowMillis: Double): HomeSummary =
-    val acc = SummaryAcc()
-    rooms.foreach(acc.add(_, nowMillis))
-    acc.build(rooms.length)
+    rooms
+      .foldLeft(SummaryAcc.Empty)((acc, room) => acc.add(room, nowMillis))
+      .build(rooms.length)
 
-  private final class SummaryAcc:
-    private var tempSum = 0d
-    private var tempCount = 0
-    private var humiditySum = 0d
-    private var humidityCount = 0
-    private var warmest = Option.empty[RoomValue]
-    private var coolest = Option.empty[RoomValue]
-    private var live = 0
-
-    def add(room: Room, nowMillis: Double): Unit =
+  private final case class SummaryAcc(
+      tempSum: Double,
+      tempCount: Int,
+      humiditySum: Double,
+      humidityCount: Int,
+      warmest: Option[RoomValue],
+      coolest: Option[RoomValue],
+      live: Int,
+  ):
+    def add(room: Room, nowMillis: Double): SummaryAcc =
       val freshness = room.freshness(nowMillis)
-      if freshness.isLive then live += 1
-      if freshness != Freshness.Silent then
-        room.value(Gauge.Temperature).foreach(recordTemperature(room, _))
-        room.value(Gauge.Humidity).foreach(recordHumidity)
+      val withLive = if freshness.isLive then copy(live = live + 1) else this
+      if freshness == Freshness.Silent then withLive
+      else
+        val withTemp = room.value(Gauge.Temperature).fold(withLive)(withLive.recordTemperature(room, _))
+        room.value(Gauge.Humidity).fold(withTemp)(withTemp.recordHumidity)
 
     def build(total: Int): HomeSummary =
       HomeSummary(mean(tempSum, tempCount), mean(humiditySum, humidityCount), warmest, coolest, live, total)
 
-    private def recordTemperature(room: Room, temperature: Double): Unit =
-      tempSum += temperature
-      tempCount += 1
-      if warmest.forall(temperature > _.value) then warmest = Some(RoomValue(room, temperature))
-      if coolest.forall(temperature < _.value) then coolest = Some(RoomValue(room, temperature))
+    private def recordTemperature(room: Room, temperature: Double): SummaryAcc =
+      copy(
+        tempSum = tempSum + temperature,
+        tempCount = tempCount + 1,
+        warmest = if warmest.forall(temperature > _.value) then Some(RoomValue(room, temperature)) else warmest,
+        coolest = if coolest.forall(temperature < _.value) then Some(RoomValue(room, temperature)) else coolest,
+      )
 
-    private def recordHumidity(humidity: Double): Unit =
-      humiditySum += humidity
-      humidityCount += 1
+    private def recordHumidity(humidity: Double): SummaryAcc =
+      copy(humiditySum = humiditySum + humidity, humidityCount = humidityCount + 1)
 
     private def mean(sum: Double, count: Int): Option[Double] = Option.when(count > 0)(sum / count)
+
+  private object SummaryAcc:
+    val Empty: SummaryAcc = SummaryAcc(0d, 0, 0d, 0, None, None, 0)

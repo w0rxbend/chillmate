@@ -42,23 +42,12 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
     session.queryOne(SqlText.findHub, _.setString(1, id.value), StoreCodecs.readHub)
 
   def listHubs(after: Option[HubId], limit: Int): Vector[HubRecord] =
-    session.queryAll(
-      SqlText.listHubs,
-      statement =>
-        StoreCodecs.setFlag(statement, 1, after)
-        StoreCodecs.setOptionalString(statement, 2, after.map(_.value))
-        statement.setInt(3, limit)
-      ,
-      StoreCodecs.readHub,
-    )
+    session.queryAll(SqlText.listHubs, StoreCodecs.bindListHubs(after, limit), StoreCodecs.readHub)
 
   def updateMetricsUrl(id: HubId, metricsUrl: String, updateTime: Instant): Option[HubRecord] =
     session.transaction { tx =>
-      val changed = session.update(tx, SqlText.updateMetricsUrl) { statement =>
-        statement.setString(1, metricsUrl)
-        StoreCodecs.setInstant(statement, 2, updateTime)
-        statement.setString(3, id.value)
-      }
+      val bind = StoreCodecs.bindUpdateMetricsUrl(id, metricsUrl, updateTime)
+      val changed = session.update(tx, SqlText.updateMetricsUrl)(bind)
       if changed == 0 then None else findHubOn(tx, id)
     }
 
@@ -67,7 +56,7 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
       if lockHubOn(tx, id).isEmpty then DeleteResult.Missing
       else if policy == DeletePolicy.KeepChildren && hasChildren(tx, id) then DeleteResult.Blocked
       else
-        session.update(tx, SqlText.deleteHub)(_.setString(1, id.value))
+        session.execute(tx, SqlText.deleteHub)(_.setString(1, id.value))
         DeleteResult.Deleted
     }
 
@@ -75,16 +64,7 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
     session.queryOne(SqlText.findSensor, StoreCodecs.bindSensor(hubId, sensorId), StoreCodecs.readSensor)
 
   def listSensors(hubId: HubId, after: Option[SensorId], limit: Int): Vector[SensorRecord] =
-    session.queryAll(
-      SqlText.listSensors,
-      statement =>
-        statement.setString(1, hubId.value)
-        StoreCodecs.setFlag(statement, 2, after)
-        StoreCodecs.setOptionalString(statement, 3, after.map(_.value))
-        statement.setInt(4, limit)
-      ,
-      StoreCodecs.readSensor,
-    )
+    session.queryAll(SqlText.listSensors, StoreCodecs.bindListSensors(hubId, after, limit), StoreCodecs.readSensor)
 
   def latestSamples(hubId: HubId, sensorId: SensorId): Vector[SampleRecord] =
     val rows = session.queryAll(
@@ -98,20 +78,7 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
     val distinctIds = sensorIds.distinct
     if distinctIds.isEmpty then Map.empty
     else
-      val rows = session.readOnly { tx =>
-        session.withTextArray(tx, distinctIds.map(_.value)) { sensorArray =>
-          session.selectAll(
-            tx,
-            SqlText.latestSamplesForHub,
-            statement =>
-              statement.setString(1, hubId.value)
-              statement.setArray(2, sensorArray)
-            ,
-            StoreCodecs.readSampleForHub(hubId),
-          )
-        }
-      }
-      val grouped = rows.groupBy(_.sensorId)
+      val grouped = queryLatestSamplesForHub(hubId, distinctIds).groupBy(_.sensorId)
       distinctIds.iterator
         .map(id => id -> grouped.getOrElse(id, Vector.empty).sortBy(sample => Families.rank(sample.metric)))
         .toMap
@@ -119,10 +86,7 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
   def findSample(hubId: HubId, sensorId: SensorId, sampleId: ResourceId): Option[SampleRecord] =
     session.queryOne(
       SqlText.findSample,
-      statement =>
-        StoreCodecs.bindSensor(hubId, sensorId)(statement)
-        statement.setString(3, sampleId.value)
-      ,
+      StoreCodecs.bindFindSample(hubId, sensorId, sampleId),
       StoreCodecs.readSample(hubId, sensorId),
     )
 
@@ -134,14 +98,7 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
     )
 
   def findScrape(hubId: HubId, scrapeId: ResourceId): Option[ScrapeRecord] =
-    session.queryOne(
-      SqlText.findScrape,
-      statement =>
-        statement.setString(1, hubId.value)
-        statement.setString(2, scrapeId.value)
-      ,
-      StoreCodecs.readScrape,
-    )
+    session.queryOne(SqlText.findScrape, StoreCodecs.bindFindScrape(hubId, scrapeId), StoreCodecs.readScrape)
 
   def listScrapes(hubId: HubId, after: Option[ScrapeKey], limit: Int): Vector[ScrapeRecord] =
     session.queryAll(
@@ -154,19 +111,23 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
     session.transaction { tx =>
       // Lock the parent hub row to serialize against deleteHub KeepChildren checks and concurrent sensor inserts.
       val _ = lockHubOn(tx, commit.hubId)
-      val plan = ScrapePlan.of(commit, sensorsOn(tx, commit.hubId), ids)
-      plan.newSensors.foreach(sensor => session.update(tx, SqlText.insertSensor)(StoreCodecs.bindInsertSensor(sensor)))
-      plan.samples.foreach(sample => session.update(tx, SqlText.insertSample)(StoreCodecs.bindInsertSample(sample)))
-      session.update(tx, SqlText.insertScrape)(StoreCodecs.bindInsertScrape(plan.record))
-      record.foreach(write => saveKey(tx, write(plan.record)))
-      plan.record
+      writeScrapeOn(tx, commit, record)
+    }
+
+  override def commitScrapeIfPresent(
+      commit: ScrapeCommit,
+      record: Option[ScrapeRecord => IdempotencyWrite],
+  ): Option[ScrapeRecord] =
+    session.transaction { tx =>
+      // Lock the parent hub row to serialize against deleteHub and skip writes if the hub was deleted mid-scrape.
+      if lockHubOn(tx, commit.hubId).isEmpty then None
+      else Some(writeScrapeOn(tx, commit, record))
     }
 
   def claimIdempotency(request: IdempotencyRequest): IdempotencyClaim =
     session.transaction { tx =>
-      session.update(tx, SqlText.purgeKeys) { statement =>
-        StoreCodecs.setInstant(statement, 1, request.receivedAt.minus(IdempotencyRequest.Retention))
-      }
+      val cutoff = request.receivedAt.minus(IdempotencyRequest.Retention)
+      session.execute(tx, SqlText.purgeKeys)(StoreCodecs.bindPurgeKeys(cutoff))
       claimKey(tx, request, retriesRemaining = 1)
     }
 
@@ -174,10 +135,12 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
     session.transaction(tx => saveKey(tx, write))
 
   def abandonIdempotency(key: String): Unit =
-    session.transaction(tx => session.update(tx, SqlText.abandonKey)(_.setString(1, key)))
+    session.uncancelableTransaction(tx => session.execute(tx, SqlText.abandonKey)(_.setString(1, key)))
 
   def putCursor(token: String, cursor: PageCursor, createdAt: Instant): Unit =
-    session.transaction(tx => session.update(tx, SqlText.insertCursor)(StoreCodecs.bindInsertCursor(token, cursor, createdAt)))
+    session.transaction { tx =>
+      session.execute(tx, SqlText.insertCursor)(StoreCodecs.bindInsertCursor(token, cursor, createdAt))
+    }
 
   def findCursor(token: String): Option[PageCursor] =
     session.queryOne(SqlText.findCursor, _.setString(1, token), StoreCodecs.readCursor)
@@ -188,23 +151,38 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
   private def lockHubOn(tx: JdbcSession.Tx, id: HubId): Option[HubRecord] =
     session.selectAll(tx, SqlText.lockHub, _.setString(1, id.value), StoreCodecs.readHub).headOption
 
+  private def queryLatestSamplesForHub(hubId: HubId, sensorIds: Vector[SensorId]): Vector[SampleRecord] =
+    session.readOnly { tx =>
+      session.withTextArray(tx, sensorIds.map(_.value)) { sensorArray =>
+        session.selectAll(
+          tx,
+          SqlText.latestSamplesForHub,
+          StoreCodecs.bindLatestSamplesForHub(hubId, sensorArray),
+          StoreCodecs.readSampleForHub(hubId),
+        )
+      }
+    }
+
   private def hasChildren(tx: JdbcSession.Tx, id: HubId): Boolean =
     session
-      .selectAll(
-        tx,
-        SqlText.hasChildren,
-        statement =>
-          statement.setString(1, id.value)
-          statement.setString(2, id.value)
-          statement.setString(3, id.value)
-        ,
-        _.getBoolean(1),
-      )
+      .selectAll(tx, SqlText.hasChildren, StoreCodecs.bindHasChildren(id), _.getBoolean(1))
       .headOption
       .contains(true)
 
   private def sensorsOn(tx: JdbcSession.Tx, hubId: HubId): Vector[SensorRecord] =
     session.selectAll(tx, SqlText.sensorsOfHub, _.setString(1, hubId.value), StoreCodecs.readSensor)
+
+  private def writeScrapeOn(
+      tx: JdbcSession.Tx,
+      commit: ScrapeCommit,
+      record: Option[ScrapeRecord => IdempotencyWrite],
+  ): ScrapeRecord =
+    val plan = ScrapePlan.of(commit, sensorsOn(tx, commit.hubId), ids)
+    plan.newSensors.foreach(sensor => session.execute(tx, SqlText.insertSensor)(StoreCodecs.bindInsertSensor(sensor)))
+    plan.samples.foreach(sample => session.execute(tx, SqlText.insertSample)(StoreCodecs.bindInsertSample(sample)))
+    session.execute(tx, SqlText.insertScrape)(StoreCodecs.bindInsertScrape(plan.record))
+    record.foreach(write => saveKey(tx, write(plan.record)))
+    plan.record
 
   @tailrec
   private def claimKey(
@@ -220,7 +198,7 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
         case None                         => IdempotencyClaim.InFlight
 
   private def saveKey(tx: JdbcSession.Tx, write: IdempotencyWrite): Unit =
-    val _ = session.update(tx, SqlText.completeKey)(StoreCodecs.bindCompleteKey(write))
+    session.execute(tx, SqlText.completeKey)(StoreCodecs.bindCompleteKey(write))
 
   private def loadKey(tx: JdbcSession.Tx, key: String): Option[StoredKey] =
     session.selectAll(tx, SqlText.findKey, _.setString(1, key), StoreCodecs.readKey).headOption
@@ -228,4 +206,5 @@ end TimescaleReadingStore
 
 object TimescaleReadingStore:
   /** PostgreSQL SQLSTATE for a unique key violation. */
+  @deprecated("Store inserts handle conflicts with SQL ON CONFLICT DO NOTHING.", "0.1.0")
   val UniqueViolation: String = "23505"

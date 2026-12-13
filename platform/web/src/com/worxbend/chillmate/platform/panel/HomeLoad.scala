@@ -18,7 +18,7 @@ private[panel] object HomeLoad:
   def history(room: Room, gauge: Gauge, window: Window, nowMillis: Double)(using
       ExecutionContext
   ): Future[Either[LoadFailure, Vector[Point]]] =
-    val query = SampleQuery(room.hub, room.id.value, gauge.metric, PanelClock.bounds(window, nowMillis))
+    val query = SampleQuery(room.hub, room.id, gauge, PanelClock.bounds(window, nowMillis))
     PanelClient.all[SampleRow, SamplePage](PanelPaths.samples(query, _)).map(_.map(Series.of))
 
   private def roomsOf(hub: String)(using ExecutionContext): Future[Either[LoadFailure, Vector[Room]]] =

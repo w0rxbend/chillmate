@@ -36,6 +36,11 @@ trait ReadingStore:
   def findScrape(hubId: HubId, scrapeId: ResourceId): Option[ScrapeRecord]
   def listScrapes(hubId: HubId, after: Option[ScrapeKey], limit: Int): Vector[ScrapeRecord]
   def commitScrape(commit: ScrapeCommit, record: Option[ScrapeRecord => IdempotencyWrite]): ScrapeRecord
+  def commitScrapeIfPresent(
+      commit: ScrapeCommit,
+      record: Option[ScrapeRecord => IdempotencyWrite],
+  ): Option[ScrapeRecord] =
+    Some(commitScrape(commit, record))
   def claimIdempotency(request: IdempotencyRequest): IdempotencyClaim
   def abandonIdempotency(key: String): Unit
   def completeIdempotency(write: IdempotencyWrite): Unit

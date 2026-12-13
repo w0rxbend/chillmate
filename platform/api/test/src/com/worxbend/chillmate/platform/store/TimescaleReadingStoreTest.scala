@@ -19,6 +19,7 @@ import com.worxbend.chillmate.platform.domain.ScrapeCommit
 import com.worxbend.chillmate.platform.domain.ScrapeFailure
 import com.worxbend.chillmate.platform.domain.ScrapeKey
 import com.worxbend.chillmate.platform.domain.ScrapeOutcome
+import com.worxbend.chillmate.platform.domain.ScrapeRecord
 import com.worxbend.chillmate.platform.domain.ScrapeTimes
 import com.worxbend.chillmate.platform.domain.SensorId
 import com.worxbend.chillmate.platform.domain.SequenceIds
@@ -32,6 +33,7 @@ import java.sql.Connection
 import java.sql.PreparedStatement
 import java.sql.ResultSet
 import java.sql.SQLException
+import java.sql.Types
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
@@ -93,6 +95,26 @@ class TimescaleReadingStoreTest extends UniTest:
         case (actual, target) =>
           assert(actual == target)
       assert(driver.executedSql == Vector(SqlText.purgeKeys, SqlText.insertKey, SqlText.findKey))
+    }
+  }
+
+  test("claimIdempotency fails fast with IllegalStateException on corrupt half-populated idempotency rows") {
+    val body = """{"ok":true}""".getBytes(StandardCharsets.UTF_8)
+    val corruptRows = Vector(
+      storedKeyRow(Fingerprint, Some(201), Some("application/json"), None),
+      storedKeyRow(Fingerprint, Some(201), None, None),
+      storedKeyRow(Fingerprint, None, None, Some(body)),
+      storedKeyRow(Fingerprint, None, Some("application/json"), Some(body)),
+      storedKeyRow(Fingerprint, None, Some("application/json"), None),
+    )
+    corruptRows.foreach { row =>
+      val driver = new ScriptedJdbc
+      driver.onUpdate(SqlText.purgeKeys, () => 0)
+      driver.onUpdate(SqlText.insertKey, () => 0)
+      driver.onQuery(SqlText.findKey, () => Vector(row))
+      val store = new TimescaleReadingStore(driver.dataSource, new SequenceIds)
+      val err = intercept[IllegalStateException](store.claimIdempotency(Request))
+      assert(err.getMessage == "Stored idempotency key has an inconsistent response state.")
     }
   }
 
@@ -179,6 +201,15 @@ class TimescaleReadingStoreTest extends UniTest:
 
     assert(deletedStore.deleteHub(Hall, DeletePolicy.KeepChildren) == DeleteResult.Deleted)
     assert(deleted.executedSql == Vector(SqlText.lockHub, SqlText.hasChildren, SqlText.deleteHub))
+
+    val cascaded = new ScriptedJdbc
+    cascaded.onQuery(SqlText.lockHub, () => Vector(hubRow(Hall)))
+    cascaded.onUpdate(SqlText.deleteHub, () => 1)
+    val cascadedStore = new TimescaleReadingStore(cascaded.dataSource, new SequenceIds)
+
+    assert(cascadedStore.deleteHub(Hall, DeletePolicy.Cascade) == DeleteResult.Deleted)
+    assert(cascaded.executedSql == Vector(SqlText.lockHub, SqlText.deleteHub))
+    assert(cascaded.bindingsFor(SqlText.deleteHub) == Vector(Map(1 -> BoundParam.Value(Hall.value))))
   }
 
   test("commitScrape locks the parent hub row before reading sensors and writing rows") {
@@ -195,13 +226,23 @@ class TimescaleReadingStoreTest extends UniTest:
       ResourceId.trusted("00000000000000000001"),
       ScrapeTimes(Now, Now, Now),
       "http://127.0.0.1/metrics",
-      Right(Vector(GaugeSample("living-room", "A4:C1:38:00:00:01", "temperature", 21.5))),
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", 21.5))),
     )
-    val writer = Some((_: com.worxbend.chillmate.platform.domain.ScrapeRecord) =>
+    val writer = Some((_: ScrapeRecord) =>
       IdempotencyWrite(Key, 201, Some("application/json"), Array.emptyByteArray)
     )
 
-    store.commitScrape(commit, writer)
+    val saved = store.commitScrape(commit, writer)
+    assert(
+      saved == ScrapeRecord(
+        Hall,
+        commit.scrapeId,
+        Now,
+        Now,
+        "http://127.0.0.1/metrics",
+        ScrapeOutcome.Succeeded(1, 1),
+      )
+    )
     assert(
       driver.executedSql == Vector(
         SqlText.lockHub,
@@ -212,6 +253,175 @@ class TimescaleReadingStoreTest extends UniTest:
         SqlText.completeKey,
       )
     )
+    val ts = OffsetDateTime.ofInstant(Now, ZoneOffset.UTC)
+    assert(
+      driver.bindingsFor(SqlText.insertSensor) == Vector(
+        Map(
+          1 -> BoundParam.Value(Hall.value),
+          2 -> BoundParam.Value("living-room"),
+          3 -> BoundParam.Value("living-room"),
+          4 -> BoundParam.Value("A4:C1:38:00:00:01"),
+        )
+      )
+    )
+    assert(
+      driver.bindingsFor(SqlText.insertSample) == Vector(
+        Map(
+          1 -> BoundParam.Value(ts),
+          2 -> BoundParam.Value(Hall.value),
+          3 -> BoundParam.Value("living-room"),
+          4 -> BoundParam.Value("00000000000000000001"),
+          5 -> BoundParam.Value("mijia_temperature_celsius"),
+          6 -> BoundParam.Value(Double.box(21.5)),
+          7 -> BoundParam.Value(commit.scrapeId.value),
+        )
+      )
+    )
+    assert(
+      driver.bindingsFor(SqlText.insertScrape) == Vector(
+        Map(
+          1 -> BoundParam.Value(ts),
+          2 -> BoundParam.Value(Hall.value),
+          3 -> BoundParam.Value(commit.scrapeId.value),
+          4 -> BoundParam.Value("SUCCEEDED"),
+          5 -> BoundParam.Value(ts),
+          6 -> BoundParam.Value("http://127.0.0.1/metrics"),
+          7 -> BoundParam.Value(Int.box(200)),
+          8 -> BoundParam.Value(Int.box(1)),
+          9 -> BoundParam.Value(Int.box(1)),
+          10 -> BoundParam.Null(Types.VARCHAR),
+          11 -> BoundParam.Null(Types.VARCHAR),
+        )
+      )
+    )
+  }
+
+  test("commitScrape records SensorConflict without inserting sensors or samples") {
+    val driver = new ScriptedJdbc
+    val living = SensorId.trusted("living-room")
+    driver.onQuery(SqlText.lockHub, () => Vector(hubRow(Hall)))
+    driver.onQuery(SqlText.sensorsOfHub, () => Vector(sensorRow(Hall, living)))
+    driver.onUpdate(SqlText.insertScrape, () => 1)
+    driver.onUpdate(SqlText.completeKey, () => 1)
+    val store = new TimescaleReadingStore(driver.dataSource, new SequenceIds)
+    val commit = ScrapeCommit(
+      Hall,
+      ResourceId.trusted("00000000000000000001"),
+      ScrapeTimes(Now, Now, Now),
+      "http://127.0.0.1/metrics",
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:02", 21.5))),
+    )
+    val writer = Some((_: ScrapeRecord) =>
+      IdempotencyWrite(Key, 201, Some("application/json"), Array.emptyByteArray)
+    )
+
+    val saved = store.commitScrape(commit, writer)
+    assert(
+      saved == ScrapeRecord(
+        Hall,
+        commit.scrapeId,
+        Now,
+        Now,
+        "http://127.0.0.1/metrics",
+        ScrapeOutcome.sensorConflict,
+      )
+    )
+    assert(
+      driver.executedSql == Vector(
+        SqlText.lockHub,
+        SqlText.sensorsOfHub,
+        SqlText.insertScrape,
+        SqlText.completeKey,
+      )
+    )
+    val ts = OffsetDateTime.ofInstant(Now, ZoneOffset.UTC)
+    assert(
+      driver.bindingsFor(SqlText.insertScrape) == Vector(
+        Map(
+          1 -> BoundParam.Value(ts),
+          2 -> BoundParam.Value(Hall.value),
+          3 -> BoundParam.Value(commit.scrapeId.value),
+          4 -> BoundParam.Value("FAILED"),
+          5 -> BoundParam.Value(ts),
+          6 -> BoundParam.Value("http://127.0.0.1/metrics"),
+          7 -> BoundParam.Value(Int.box(200)),
+          8 -> BoundParam.Value(Int.box(0)),
+          9 -> BoundParam.Value(Int.box(0)),
+          10 -> BoundParam.Value("SENSOR_CONFLICT"),
+          11 -> BoundParam.Value("A sensor id on this hub is already stored with a different MAC."),
+        )
+      )
+    )
+  }
+
+  test("commitScrapeIfPresent returns None without writes when parent hub row is missing") {
+    val driver = new ScriptedJdbc
+    driver.onQuery(SqlText.lockHub, () => Vector.empty)
+    val store = new TimescaleReadingStore(driver.dataSource, new SequenceIds)
+    val commit = ScrapeCommit(
+      Hall,
+      ResourceId.trusted("00000000000000000001"),
+      ScrapeTimes(Now, Now, Now),
+      "http://127.0.0.1/metrics",
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", 21.5))),
+    )
+    val writerCalled = new AtomicBoolean(false)
+    val writer = Some((_: ScrapeRecord) => {
+      writerCalled.set(true)
+      IdempotencyWrite(Key, 201, Some("application/json"), Array.emptyByteArray)
+    })
+
+    assert(store.commitScrapeIfPresent(commit, writer).isEmpty)
+    assert(!writerCalled.get())
+    assert(driver.executedSql == Vector(SqlText.lockHub))
+    assert(driver.commits.get == 1)
+    assert(driver.rollbacks.get == 0)
+  }
+
+  test("commitScrapeIfPresent writes rows and completes key when parent hub row is present") {
+    val driver = new ScriptedJdbc
+    driver.onQuery(SqlText.lockHub, () => Vector(hubRow(Hall)))
+    driver.onQuery(SqlText.sensorsOfHub, () => Vector.empty)
+    driver.onUpdate(SqlText.insertSensor, () => 1)
+    driver.onUpdate(SqlText.insertSample, () => 1)
+    driver.onUpdate(SqlText.insertScrape, () => 1)
+    driver.onUpdate(SqlText.completeKey, () => 1)
+    val store = new TimescaleReadingStore(driver.dataSource, new SequenceIds)
+    val commit = ScrapeCommit(
+      Hall,
+      ResourceId.trusted("00000000000000000001"),
+      ScrapeTimes(Now, Now, Now),
+      "http://127.0.0.1/metrics",
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", 21.5))),
+    )
+    val writer = Some((_: ScrapeRecord) =>
+      IdempotencyWrite(Key, 201, Some("application/json"), Array.emptyByteArray)
+    )
+
+    val saved = store.commitScrapeIfPresent(commit, writer)
+    assert(
+      saved == Some(
+        ScrapeRecord(
+          Hall,
+          commit.scrapeId,
+          Now,
+          Now,
+          "http://127.0.0.1/metrics",
+          ScrapeOutcome.Succeeded(1, 1),
+        )
+      )
+    )
+    assert(
+      driver.executedSql == Vector(
+        SqlText.lockHub,
+        SqlText.sensorsOfHub,
+        SqlText.insertSensor,
+        SqlText.insertSample,
+        SqlText.insertScrape,
+        SqlText.completeKey,
+      )
+    )
+    assert(driver.commits.get == 1)
   }
 
   test("a pre-cancelled Fiber fails before acquiring a JDBC connection") {
@@ -273,6 +483,80 @@ class TimescaleReadingStoreTest extends UniTest:
     assert(driver.statementCancels.get == 1)
     assert(driver.connectionsClosed.get == 1)
     assert(closeThread.get eq workerThread.get)
+  }
+
+  test("cancelling a Fiber tolerates SQLException thrown by statement.cancel()") {
+    val driver = new ScriptedJdbc
+    val inQuery = new CountDownLatch(1)
+    val cancelled = new CountDownLatch(1)
+    val done = new CountDownLatch(1)
+    val workerThread = new AtomicReference[Thread]()
+    val closeThread = new AtomicReference[Thread]()
+    val caught = new AtomicReference[Option[Throwable]](None)
+    driver.failStatementCancel = Some(SQLException("cancel not supported"))
+    driver.onConnectionClose = () => closeThread.set(Thread.currentThread())
+    driver.onStatementCancel = () => cancelled.countDown()
+    driver.onQuery(
+      SqlText.findHub,
+      () =>
+        inQuery.countDown()
+        awaitUninterruptibly(cancelled)
+        Vector(hubRow(Hall))
+      ,
+    )
+    val store = new TimescaleReadingStore(driver.dataSource, new SequenceIds)
+
+    val fiber = Fiber {
+      try
+        workerThread.set(Thread.currentThread())
+        try
+          val _ = store.findHub(Hall)
+        catch case err: Throwable => caught.set(Some(err))
+      finally done.countDown()
+    }
+    assert(inQuery.await(WaitSeconds, TimeUnit.SECONDS))
+    fiber.cancel()
+    assert(done.await(WaitSeconds, TimeUnit.SECONDS))
+
+    assert(driver.statementCancels.get == 1)
+    assert(caught.get.exists(_.isInstanceOf[FiberCancelledException]))
+    assert(driver.connectionsClosed.get == 1)
+    assert(closeThread.get eq workerThread.get)
+  }
+
+  test("cancelling a Fiber before commit rolls back insertHub without committing") {
+    val driver = new ScriptedJdbc
+    val inUpdate = new CountDownLatch(1)
+    val cancelled = new CountDownLatch(1)
+    val done = new CountDownLatch(1)
+    val thrown = new AtomicReference[Option[Throwable]](None)
+    driver.onStatementCancel = () => cancelled.countDown()
+    driver.onUpdate(
+      SqlText.insertHub,
+      () =>
+        inUpdate.countDown()
+        awaitUninterruptibly(cancelled)
+        1
+      ,
+    )
+    val store = new TimescaleReadingStore(driver.dataSource, new SequenceIds)
+    val hub = HubRecord(Hall, "http://127.0.0.1/metrics", Now, Now)
+
+    val fiber = Fiber {
+      try
+        try
+          val _ = store.insertHub(hub, None)
+        catch case err: Throwable => thrown.set(Some(err))
+      finally done.countDown()
+    }
+    assert(inUpdate.await(WaitSeconds, TimeUnit.SECONDS))
+    fiber.cancel()
+    assert(done.await(WaitSeconds, TimeUnit.SECONDS))
+
+    assert(thrown.get.exists(_.isInstanceOf[FiberCancelledException]))
+    assert(driver.commits.get == 0)
+    assert(driver.rollbacks.get == 1)
+    assert(driver.connectionsClosed.get == 1)
   }
 
   test("cancelling a Fiber after a transaction completes does not cancel statements or re-close connections") {
@@ -393,6 +677,62 @@ class TimescaleReadingStoreTest extends UniTest:
     assert(batched(cellar).isEmpty)
   }
 
+  test("latestSamples sorts returned rows by Families.order") {
+    val living = SensorId.trusted("living-room")
+    val ts = OffsetDateTime.ofInstant(Now, ZoneOffset.UTC)
+    val driver = new ScriptedJdbc
+    driver.onQuery(
+      SqlText.latestSamples,
+      () =>
+        Vector(
+          Map(1 -> ts, 2 -> "00000000000000000003", 3 -> "mijia_rssi_dbm", 4 -> Double.box(-65.0), 5 -> "00000000000000000010"),
+          Map(1 -> ts, 2 -> "00000000000000000002", 3 -> "mijia_humidity_percent", 4 -> Double.box(48.0), 5 -> "00000000000000000010"),
+          Map(1 -> ts, 2 -> "00000000000000000001", 3 -> "mijia_temperature_celsius", 4 -> Double.box(22.1), 5 -> "00000000000000000010"),
+        ),
+    )
+    val store = new TimescaleReadingStore(driver.dataSource, new SequenceIds)
+
+    val latest = store.latestSamples(Hall, living)
+    assert(
+      latest.map(_.metric) ==
+        Vector("mijia_temperature_celsius", "mijia_humidity_percent", "mijia_rssi_dbm")
+    )
+    assert(
+      driver.bindingsFor(SqlText.latestSamples) ==
+        Vector(Map(1 -> BoundParam.Value(Hall.value), 2 -> BoundParam.Value(living.value)))
+    )
+  }
+
+  test("latestSamplesForHub propagates SqlArray.free errors and attaches them as suppressed on query failure") {
+    val living = SensorId.trusted("living-room")
+
+    val freeOnlyErr = SQLException("array free failed")
+    val okDriver = new ScriptedJdbc
+    okDriver.onQuery(SqlText.latestSamplesForHub, () => Vector.empty)
+    okDriver.failArrayFree = Some(freeOnlyErr)
+    val okStore = new TimescaleReadingStore(okDriver.dataSource, new SequenceIds)
+    val caughtFree = intercept[SQLException](okStore.latestSamplesForHub(Hall, Vector(living)))
+    assert(caughtFree eq freeOnlyErr)
+    assert(okDriver.arraysFreed.get == 1)
+    assert(okDriver.connectionsClosed.get == 1)
+
+    val primary = SQLException("query failed")
+    val stmtClose = SQLException("statement close failed")
+    val arrayFree = SQLException("array free also failed")
+    val connClose = SQLException("connection close failed")
+    val failDriver = new ScriptedJdbc
+    failDriver.onQuery(SqlText.latestSamplesForHub, () => throw primary)
+    failDriver.failStatementClose = Some(stmtClose)
+    failDriver.failArrayFree = Some(arrayFree)
+    failDriver.failConnectionClose = Some(connClose)
+    val failStore = new TimescaleReadingStore(failDriver.dataSource, new SequenceIds)
+    val caughtPrimary = intercept[SQLException](failStore.latestSamplesForHub(Hall, Vector(living)))
+    assert(caughtPrimary eq primary)
+    assert(caughtPrimary.getSuppressed.toVector == Vector(stmtClose, arrayFree, connClose))
+    assert(failDriver.arraysFreed.get == 1)
+    assert(failDriver.connectionsClosed.get == 1)
+  }
+
   test("update preserves primary SQLException and attaches close and rollback failures as suppressed") {
     val primary = SQLException("update failed")
     val stmtClose = SQLException("statement close failed")
@@ -423,10 +763,168 @@ class TimescaleReadingStoreTest extends UniTest:
     driver.failConnectionClose = Some(connClose)
     val store = new TimescaleReadingStore(driver.dataSource, new SequenceIds)
 
-    val caught = intercept[SQLException](store.putCursor("tok", PageCursor("hubs", "hubs", "hall"), Now))
+    val cursor = PageCursor("hubs", "hubs", "hall")
+    val caught = intercept[SQLException](store.putCursor("tok", cursor, Now))
     assert(caught eq primary)
     assert(driver.rollbacks.get == 1)
     assert(caught.getSuppressed.toVector == Vector(rollbackErr, connClose))
+  }
+
+  test("JdbcSession.transaction rolls back on InterruptedException, restores interrupt flag, and preserves suppressed errors") {
+    val primary = new InterruptedException("interrupted inside tx")
+    val rollbackErr = SQLException("rollback failed")
+    val connClose = SQLException("connection close failed")
+
+    val driver = new ScriptedJdbc
+    driver.failRollback = Some(rollbackErr)
+    driver.failConnectionClose = Some(connClose)
+    val session = new JdbcSession(driver.dataSource)
+
+    val caught = new AtomicReference[Throwable]()
+    val interruptedAfter = new AtomicBoolean(false)
+    val worker = new Thread(() => {
+      try session.transaction(_ => throw primary)
+      catch
+        case err: Throwable =>
+          interruptedAfter.set(Thread.currentThread().isInterrupted)
+          caught.set(err)
+    })
+    worker.start()
+    worker.join(TimeUnit.SECONDS.toMillis(WaitSeconds))
+    assert(!worker.isAlive)
+    assert(caught.get() eq primary)
+    assert(interruptedAfter.get())
+    assert(driver.autoCommitChanges.get == 1)
+    assert(driver.commits.get == 0)
+    assert(driver.rollbacks.get == 1)
+    assert(driver.connectionsClosed.get == 1)
+    assert(caught.get().getSuppressed.toVector == Vector(rollbackErr, connClose))
+  }
+
+  test("JdbcSession.transaction rolls back on FiberCancelledException and fatal Error") {
+    val cancelDriver = new ScriptedJdbc
+    val session = new JdbcSession(cancelDriver.dataSource)
+    val entered = new CountDownLatch(1)
+    val proceed = new CountDownLatch(1)
+    val done = new CountDownLatch(1)
+    val thrown = new AtomicReference[Option[Throwable]](None)
+
+    val fiber = Fiber {
+      try
+        try
+          session.transaction { _ =>
+            entered.countDown()
+            try proceed.await(WaitSeconds, TimeUnit.SECONDS)
+            catch case _: InterruptedException => ()
+            "not-committed"
+          }
+        catch case err: Throwable => thrown.set(Some(err))
+      finally done.countDown()
+    }
+    assert(entered.await(WaitSeconds, TimeUnit.SECONDS))
+    fiber.cancel()
+    proceed.countDown()
+    assert(done.await(WaitSeconds, TimeUnit.SECONDS))
+
+    assert(thrown.get.exists(_.isInstanceOf[FiberCancelledException]))
+    assert(cancelDriver.autoCommitChanges.get == 1)
+    assert(cancelDriver.commits.get == 0)
+    assert(cancelDriver.rollbacks.get == 1)
+    assert(cancelDriver.connectionsClosed.get == 1)
+
+    val errorDriver = new ScriptedJdbc
+    val errorSession = new JdbcSession(errorDriver.dataSource)
+    val fatal = new AssertionError("boom")
+    val caughtFatal = intercept[AssertionError](errorSession.transaction(_ => throw fatal))
+    assert(caughtFatal eq fatal)
+    assert(errorDriver.autoCommitChanges.get == 1)
+    assert(errorDriver.commits.get == 0)
+    assert(errorDriver.rollbacks.get == 1)
+    assert(errorDriver.connectionsClosed.get == 1)
+  }
+
+  test("abandonIdempotency succeeds on a cancelled Fiber and clears/restores thread interrupt status") {
+    val fiberDriver = new ScriptedJdbc
+    fiberDriver.onUpdate(SqlText.abandonKey, () => 1)
+    val fiberStore = new TimescaleReadingStore(fiberDriver.dataSource, new SequenceIds)
+    val entered = new CountDownLatch(1)
+    val proceed = new CountDownLatch(1)
+    val done = new CountDownLatch(1)
+    val fiberError = new AtomicReference[Option[Throwable]](None)
+
+    val fiber = Fiber {
+      try
+        entered.countDown()
+        try proceed.await(WaitSeconds, TimeUnit.SECONDS)
+        catch case _: InterruptedException => ()
+        try fiberStore.abandonIdempotency(Key)
+        catch case err: Throwable => fiberError.set(Some(err))
+      finally done.countDown()
+    }
+    assert(entered.await(WaitSeconds, TimeUnit.SECONDS))
+    fiber.cancel()
+    proceed.countDown()
+    assert(done.await(WaitSeconds, TimeUnit.SECONDS))
+
+    assert(fiberError.get.isEmpty)
+    assert(fiberDriver.executedSql == Vector(SqlText.abandonKey))
+    assert(fiberDriver.commits.get == 1)
+    assert(fiberDriver.rollbacks.get == 0)
+    assert(fiberDriver.connectionsClosed.get == 1)
+
+    // Pre-interrupted thread: interrupt flag is cleared during connection/SQL execution and restored on exit.
+    val intDriver = new ScriptedJdbc
+    val interruptedOnConnect = new AtomicBoolean(true)
+    val interruptedOnUpdate = new AtomicBoolean(true)
+    intDriver.onGetConnection = () => interruptedOnConnect.set(Thread.currentThread().isInterrupted)
+    intDriver.onUpdate(
+      SqlText.abandonKey,
+      () =>
+        interruptedOnUpdate.set(Thread.currentThread().isInterrupted)
+        1,
+    )
+    val intStore = new TimescaleReadingStore(intDriver.dataSource, new SequenceIds)
+    val interruptedAfterSuccess = new AtomicBoolean(false)
+    val workerError = new AtomicReference[Throwable]()
+    val worker = new Thread(() => {
+      Thread.currentThread().interrupt()
+      try
+        intStore.abandonIdempotency(Key)
+        interruptedAfterSuccess.set(Thread.currentThread().isInterrupted)
+      catch case err: Throwable => workerError.set(err)
+    })
+    worker.start()
+    worker.join(TimeUnit.SECONDS.toMillis(WaitSeconds))
+    assert(!worker.isAlive)
+    assert(workerError.get() == null)
+    assert(!interruptedOnConnect.get())
+    assert(!interruptedOnUpdate.get())
+    assert(interruptedAfterSuccess.get())
+    assert(intDriver.commits.get == 1)
+    assert(intDriver.autoCommitChanges.get == 1)
+
+    // Even when abandonIdempotency fails with SQLException on an interrupted thread, interrupt flag is restored.
+    val failDriver = new ScriptedJdbc
+    val sqlError = SQLException("abandon db down")
+    failDriver.onUpdate(SqlText.abandonKey, () => throw sqlError)
+    val failStore = new TimescaleReadingStore(failDriver.dataSource, new SequenceIds)
+    val caughtOnInterrupted = new AtomicReference[Throwable]()
+    val interruptedAfterFailure = new AtomicBoolean(false)
+    val failWorker = new Thread(() => {
+      Thread.currentThread().interrupt()
+      try failStore.abandonIdempotency(Key)
+      catch
+        case err: Throwable =>
+          interruptedAfterFailure.set(Thread.currentThread().isInterrupted)
+          caughtOnInterrupted.set(err)
+    })
+    failWorker.start()
+    failWorker.join(TimeUnit.SECONDS.toMillis(WaitSeconds))
+    assert(!failWorker.isAlive)
+    assert(caughtOnInterrupted.get() eq sqlError)
+    assert(interruptedAfterFailure.get())
+    assert(failDriver.rollbacks.get == 1)
+    assert(failDriver.connectionsClosed.get == 1)
   }
 
   test("readScrape decodes nullable columns via wasNull and rejects unknown or inconsistent states") {
@@ -563,6 +1061,134 @@ class TimescaleReadingStoreTest extends UniTest:
     store.abandonIdempotency(Key)
     store.putCursor("tok", PageCursor("hubs", "hubs", "hall"), Now)
     assert(store.findCursor("tok") == Some(PageCursor("hubs", "hubs", "hall")))
+
+    assert(
+      driver.bindingsFor(SqlText.listHubs) == Vector(
+        Map(1 -> BoundParam.Null(Types.VARCHAR), 2 -> BoundParam.Null(Types.VARCHAR), 3 -> BoundParam.Value(Int.box(10))),
+        Map(1 -> BoundParam.Value("1"), 2 -> BoundParam.Value(Hall.value), 3 -> BoundParam.Value(Int.box(10))),
+      )
+    )
+    assert(
+      driver.bindingsFor(SqlText.listSensors) == Vector(
+        Map(
+          1 -> BoundParam.Value(Hall.value),
+          2 -> BoundParam.Null(Types.VARCHAR),
+          3 -> BoundParam.Null(Types.VARCHAR),
+          4 -> BoundParam.Value(Int.box(10)),
+        ),
+        Map(
+          1 -> BoundParam.Value(Hall.value),
+          2 -> BoundParam.Value("1"),
+          3 -> BoundParam.Value(living.value),
+          4 -> BoundParam.Value(Int.box(10)),
+        ),
+      )
+    )
+    val endTs = OffsetDateTime.ofInstant(Now.plusSeconds(60), ZoneOffset.UTC)
+    assert(
+      driver.bindingsFor(SqlText.listSamples) == Vector(
+        Map(
+          1 -> BoundParam.Value(Hall.value),
+          2 -> BoundParam.Value(living.value),
+          3 -> BoundParam.Null(Types.VARCHAR),
+          4 -> BoundParam.Null(Types.VARCHAR),
+          5 -> BoundParam.Null(Types.VARCHAR),
+          6 -> BoundParam.Null(Types.TIMESTAMP_WITH_TIMEZONE),
+          7 -> BoundParam.Null(Types.VARCHAR),
+          8 -> BoundParam.Null(Types.TIMESTAMP_WITH_TIMEZONE),
+          9 -> BoundParam.Null(Types.VARCHAR),
+          10 -> BoundParam.Null(Types.TIMESTAMP_WITH_TIMEZONE),
+          11 -> BoundParam.Null(Types.VARCHAR),
+          12 -> BoundParam.Null(Types.VARCHAR),
+          13 -> BoundParam.Value(Int.box(10)),
+        ),
+        Map(
+          1 -> BoundParam.Value(Hall.value),
+          2 -> BoundParam.Value(living.value),
+          3 -> BoundParam.Value("1"),
+          4 -> BoundParam.Value("mijia_temperature_celsius"),
+          5 -> BoundParam.Value("1"),
+          6 -> BoundParam.Value(ts),
+          7 -> BoundParam.Value("1"),
+          8 -> BoundParam.Value(endTs),
+          9 -> BoundParam.Value("1"),
+          10 -> BoundParam.Value(ts),
+          11 -> BoundParam.Value("mijia_temperature_celsius"),
+          12 -> BoundParam.Value(sampleId.value),
+          13 -> BoundParam.Value(Int.box(10)),
+        ),
+      )
+    )
+    assert(
+      driver.bindingsFor(SqlText.listScrapes) == Vector(
+        Map(
+          1 -> BoundParam.Value(Hall.value),
+          2 -> BoundParam.Null(Types.VARCHAR),
+          3 -> BoundParam.Null(Types.TIMESTAMP_WITH_TIMEZONE),
+          4 -> BoundParam.Null(Types.VARCHAR),
+          5 -> BoundParam.Value(Int.box(10)),
+        ),
+        Map(
+          1 -> BoundParam.Value(Hall.value),
+          2 -> BoundParam.Value("1"),
+          3 -> BoundParam.Value(ts),
+          4 -> BoundParam.Value(scrapeId.value),
+          5 -> BoundParam.Value(Int.box(10)),
+        ),
+      )
+    )
+    assert(
+      driver.bindingsFor(SqlText.insertScrape) == Vector(
+        Map(
+          1 -> BoundParam.Value(ts),
+          2 -> BoundParam.Value(Hall.value),
+          3 -> BoundParam.Value(scrapeId.value),
+          4 -> BoundParam.Value("FAILED"),
+          5 -> BoundParam.Value(ts),
+          6 -> BoundParam.Value("http://127.0.0.1/metrics"),
+          7 -> BoundParam.Null(Types.INTEGER),
+          8 -> BoundParam.Value(Int.box(0)),
+          9 -> BoundParam.Value(Int.box(0)),
+          10 -> BoundParam.Value("UPSTREAM_UNAVAILABLE"),
+          11 -> BoundParam.Value("The hub could not be reached."),
+        )
+      )
+    )
+    assert(
+      driver.bindingsFor(SqlText.completeKey) == Vector(
+        Map(
+          1 -> BoundParam.Value(Int.box(201)),
+          2 -> BoundParam.Null(Types.VARCHAR),
+          3 -> BoundParam.Bytes(Vector.empty),
+          4 -> BoundParam.Value(Key),
+        ),
+        Map(
+          1 -> BoundParam.Value(Int.box(201)),
+          2 -> BoundParam.Value("application/json"),
+          3 -> BoundParam.Bytes(Vector[Byte](1, 2)),
+          4 -> BoundParam.Value(Key),
+        ),
+      )
+    )
+    assert(
+      driver.bindingsFor(SqlText.insertCursor) == Vector(
+        Map(
+          1 -> BoundParam.Value("tok"),
+          2 -> BoundParam.Value("hubs"),
+          3 -> BoundParam.Value("hubs"),
+          4 -> BoundParam.Value("hall"),
+          5 -> BoundParam.Value(ts),
+        )
+      )
+    )
+    assert(
+      driver.bindingsFor(SqlText.latestSamplesForHub) == Vector(
+        Map(
+          1 -> BoundParam.Value(Hall.value),
+          2 -> BoundParam.ArrayParam(Vector(living.value)),
+        )
+      )
+    )
   }
 
   private def awaitUninterruptibly(latch: CountDownLatch): Unit =
@@ -630,9 +1256,17 @@ class TimescaleReadingStoreTest extends UniTest:
       7 -> body.orNull,
     )
 
+  private enum BoundParam:
+    case Value(value: Any)
+    case Bytes(bytes: Vector[Byte])
+    case Null(sqlType: Int)
+    case ArrayParam(values: Vector[String])
+
   /** Minimal dynamic-proxy JDBC double for deterministic store and cancellation unit tests. */
   private final class ScriptedJdbc:
     private val sqlLog = new CopyOnWriteArrayList[String]()
+    private val bindingLog = new CopyOnWriteArrayList[(String, Map[Int, BoundParam])]()
+    private val arrayElements = new java.util.IdentityHashMap[SqlArray, Vector[String]]()
     private val updateHandlers = scala.collection.mutable.HashMap.empty[String, () => Int]
     private val queryHandlers = scala.collection.mutable.HashMap.empty[String, () => Vector[Map[Int, Any]]]
     val connectionsOpened = new AtomicInteger(0)
@@ -644,11 +1278,14 @@ class TimescaleReadingStoreTest extends UniTest:
     val arraysCreated = new AtomicInteger(0)
     val arraysFreed = new AtomicInteger(0)
     val lastArrayElements = new AtomicReference[Vector[String]](Vector.empty)
+    var onGetConnection: () => Unit = () => ()
     var onConnectionClose: () => Unit = () => ()
     var onStatementCancel: () => Unit = () => ()
     var failResultSetNext: Option[SQLException] = None
     var failResultSetClose: Option[SQLException] = None
+    var failStatementCancel: Option[SQLException] = None
     var failStatementClose: Option[SQLException] = None
+    var failArrayFree: Option[SQLException] = None
     var failCommit: Option[SQLException] = None
     var failRollback: Option[SQLException] = None
     var failConnectionClose: Option[SQLException] = None
@@ -656,10 +1293,13 @@ class TimescaleReadingStoreTest extends UniTest:
     def onUpdate(sql: String, run: () => Int): Unit = updateHandlers.update(sql, run)
     def onQuery(sql: String, run: () => Vector[Map[Int, Any]]): Unit = queryHandlers.update(sql, run)
     def executedSql: Vector[String] = sqlLog.asScala.toVector
+    def bindingsFor(sql: String): Vector[Map[Int, BoundParam]] =
+      bindingLog.asScala.collect { case (recordedSql, params) if recordedSql == sql => params }.toVector
 
     val dataSource: DataSource = proxy(classOf[DataSource]) { (method, _) =>
       method.getName match
         case "getConnection" =>
+          onGetConnection()
           connectionsOpened.incrementAndGet()
           newConnection()
         case other => throw UnsupportedOperationException(other)
@@ -675,7 +1315,9 @@ class TimescaleReadingStoreTest extends UniTest:
             arraysCreated.incrementAndGet()
             val values = args(1).asInstanceOf[Array[AnyRef]].map(_.toString).toVector
             lastArrayElements.set(values)
-            newSqlArray()
+            val sqlArray = newSqlArray()
+            val _ = arrayElements.synchronized(arrayElements.put(sqlArray, values))
+            sqlArray
           case "prepareStatement" =>
             val sql = args(0).asInstanceOf[String]
             sqlLog.add(sql)
@@ -698,21 +1340,35 @@ class TimescaleReadingStoreTest extends UniTest:
 
     private def newStatement(sql: String): PreparedStatement =
       val expectedPlaceholders = sql.count(_ == '?')
-      val boundIndices = scala.collection.mutable.HashSet.empty[Int]
+      val boundParams = scala.collection.mutable.HashMap.empty[Int, BoundParam]
       def checkBindings(): Unit =
         val expected = (1 to expectedPlaceholders).toSet
-        if boundIndices.toSet != expected then
+        if boundParams.keySet.toSet != expected then
           throw AssertionError(
-            s"Placeholder mismatch for SQL [$sql]: expected indices $expected, got ${boundIndices.toSet}."
+            s"Placeholder mismatch for SQL [$sql]: expected indices $expected, got ${boundParams.keySet.toSet}."
           )
+        val _ = bindingLog.add((sql, boundParams.toMap))
+
+      def recordIndex(idx: Int, param: BoundParam): Unit =
+        if idx < 1 || idx > expectedPlaceholders then
+          throw AssertionError(s"Parameter index $idx out of bounds (1..$expectedPlaceholders) for SQL [$sql].")
+        boundParams.update(idx, param)
 
       proxy(classOf[PreparedStatement]) { (method, args) =>
         method.getName match
-          case "setString" | "setInt" | "setDouble" | "setBytes" | "setObject" | "setNull" | "setArray" =>
-            val idx = args(0).asInstanceOf[Int]
-            if idx < 1 || idx > expectedPlaceholders then
-              throw AssertionError(s"Parameter index $idx out of bounds (1..$expectedPlaceholders) for SQL [$sql].")
-            boundIndices += idx
+          case "setString" | "setInt" | "setDouble" | "setObject" =>
+            recordIndex(args(0).asInstanceOf[Int], BoundParam.Value(args(1)))
+            null
+          case "setBytes" =>
+            recordIndex(args(0).asInstanceOf[Int], BoundParam.Bytes(args(1).asInstanceOf[Array[Byte]].toVector))
+            null
+          case "setNull" =>
+            recordIndex(args(0).asInstanceOf[Int], BoundParam.Null(args(1).asInstanceOf[Int]))
+            null
+          case "setArray" =>
+            val sqlArray = args(1).asInstanceOf[SqlArray]
+            val values = arrayElements.synchronized(Option(arrayElements.get(sqlArray)).getOrElse(Vector.empty))
+            recordIndex(args(0).asInstanceOf[Int], BoundParam.ArrayParam(values))
             null
           case "executeUpdate" =>
             checkBindings()
@@ -725,6 +1381,7 @@ class TimescaleReadingStoreTest extends UniTest:
           case "cancel" =>
             statementCancels.incrementAndGet()
             onStatementCancel()
+            failStatementCancel.foreach(throw _)
             null
           case "close" =>
             failStatementClose.foreach(throw _)
@@ -737,6 +1394,7 @@ class TimescaleReadingStoreTest extends UniTest:
         method.getName match
           case "free" =>
             arraysFreed.incrementAndGet()
+            failArrayFree.foreach(throw _)
             null
           case other => throw UnsupportedOperationException(other)
       }

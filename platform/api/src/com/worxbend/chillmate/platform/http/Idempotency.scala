@@ -24,17 +24,20 @@ import wvlet.uni.json.JSONParseException
 final class Idempotency(store: ReadingStore, clock: Clock):
   /** Runs the effect with the claimed key, or answers from the key without running it. */
   def withKey(request: Request, requestId: String)(effect: Option[String] => Response): Response =
-    request.header("Idempotency-Key") match
-      case None => effect(None)
-      case Some(key) if !IdPattern.isIdempotencyKey(key) =>
+    request.headerValues(Idempotency.KeyHeader) match
+      case Seq() => effect(None)
+      case Seq(key) if !IdPattern.isIdempotencyKey(key) =>
         val detail = "Idempotency-Key must be a lowercase UUID."
-        Problems.invalid(requestId, detail, Problems.field(detail, "Idempotency-Key"))
-      case Some(key) =>
+        Problems.invalid(requestId, detail, Problems.field(detail, Idempotency.KeyHeader))
+      case Seq(key) =>
         store.claimIdempotency(IdempotencyRequest(key, Idempotency.fingerprint(request), clock.instant())) match
           case IdempotencyClaim.InFlight                          => Problems.aborted(requestId)
           case IdempotencyClaim.Mismatch                          => Problems.reused(requestId)
           case IdempotencyClaim.Replay(status, contentType, body) => Idempotency.replay(status, contentType, body)
           case IdempotencyClaim.Proceed                           => runClaimed(key, effect)
+      case _ =>
+        val detail = "Idempotency-Key must not be repeated."
+        Problems.invalid(requestId, detail, Problems.field(detail, Idempotency.KeyHeader))
 
   /** Persists a replayable snapshot for the claimed key without returning a response. */
   def complete(key: Option[String], response: Response): Unit =
@@ -45,11 +48,13 @@ final class Idempotency(store: ReadingStore, clock: Clock):
     key.foreach(store.abandonIdempotency)
 
   /** Saves the answer under the key, if there is one, and returns the answer. */
+  @deprecated("Use complete(key, response) or transactional Idempotency.snapshot instead.", "0.1.0")
   def remember(key: Option[String], response: Response): Response =
     complete(key, response)
     response
 
   /** Pure response snapshot for transactional completion inside the store. */
+  @deprecated("Use Idempotency.snapshot instead.", "0.1.0")
   def write(key: String, response: Response): IdempotencyWrite =
     Idempotency.snapshot(key, response)
 
@@ -57,6 +62,10 @@ final class Idempotency(store: ReadingStore, clock: Clock):
   private def runClaimed(key: String, effect: Option[String] => Response): Response =
     try effect(Some(key))
     catch
+      case interrupted: InterruptedException =>
+        try abandonOnFailure(key, interrupted)
+        finally Thread.currentThread().interrupt()
+        throw interrupted
       case NonFatal(failure) =>
         abandonOnFailure(key, failure)
         throw failure
@@ -67,12 +76,14 @@ final class Idempotency(store: ReadingStore, clock: Clock):
 end Idempotency
 
 object Idempotency:
+  private[http] val KeyHeader: String = "Idempotency-Key"
+
   /** Builds a pure replayable snapshot of `response` without touching the store. */
   def snapshot(key: String, response: Response): IdempotencyWrite =
     IdempotencyWrite(
       key,
       response.statusCode,
-      response.header("Content-Type").orElse(response.contentType.map(ContentType.value)),
+      ContentTypes.of(response),
       response.contentAsBytes.getOrElse(Array.emptyByteArray),
     )
 
@@ -85,7 +96,7 @@ object Idempotency:
     val base = Response(HttpStatus.ofCode(status))
     val withBody = contentType match
       case Some(kind) =>
-        base.withContent(HttpContent.bytes(body, ContentType(kind))).setHeader("Content-Type", kind)
+        base.withContent(HttpContent.bytes(body, ContentType(kind))).setHeader(ContentTypes.Header, kind)
       case None if body.nonEmpty => base.withContent(HttpContent.bytes(body))
       case None                  => base
     if status == HttpStatus.Created_201.code then createdLocation(body).fold(withBody)(withBody.withLocation)

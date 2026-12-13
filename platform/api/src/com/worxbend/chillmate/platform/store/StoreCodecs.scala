@@ -16,6 +16,7 @@ import com.worxbend.chillmate.platform.domain.SensorId
 import com.worxbend.chillmate.platform.domain.SensorRecord
 import com.worxbend.chillmate.platform.domain.StoredKey
 
+import java.sql.Array as SqlArray
 import java.sql.PreparedStatement
 import java.sql.ResultSet
 import java.sql.Types
@@ -73,7 +74,9 @@ private[store] object StoreCodecs:
   def readKey(rows: ResultSet): StoredKey =
     val fingerprint =
       RequestFingerprint(rows.getString(1), rows.getString(2), rows.getString(3), rows.getBytes(4))
-    StoredKey(fingerprint, optionalInt(rows, 5), optionalString(rows, 6), Option(rows.getBytes(7)))
+    StoredKey
+      .fromRow(fingerprint, optionalInt(rows, 5), optionalString(rows, 6), Option(rows.getBytes(7)))
+      .getOrElse(throw IllegalStateException("Stored idempotency key has an inconsistent response state."))
 
   def readCursor(rows: ResultSet): PageCursor =
     PageCursor(rows.getString(1), rows.getString(2), rows.getString(3))
@@ -81,6 +84,42 @@ private[store] object StoreCodecs:
   def bindSensor(hubId: HubId, sensorId: SensorId)(statement: PreparedStatement): Unit =
     statement.setString(1, hubId.value)
     statement.setString(2, sensorId.value)
+
+  def bindListHubs(after: Option[HubId], limit: Int)(statement: PreparedStatement): Unit =
+    setFlag(statement, 1, after)
+    setOptionalString(statement, 2, after.map(_.value))
+    statement.setInt(3, limit)
+
+  def bindUpdateMetricsUrl(id: HubId, metricsUrl: String, updateTime: Instant)(statement: PreparedStatement): Unit =
+    statement.setString(1, metricsUrl)
+    setInstant(statement, 2, updateTime)
+    statement.setString(3, id.value)
+
+  def bindHasChildren(hubId: HubId)(statement: PreparedStatement): Unit =
+    statement.setString(1, hubId.value)
+    statement.setString(2, hubId.value)
+    statement.setString(3, hubId.value)
+
+  def bindListSensors(hubId: HubId, after: Option[SensorId], limit: Int)(statement: PreparedStatement): Unit =
+    statement.setString(1, hubId.value)
+    setFlag(statement, 2, after)
+    setOptionalString(statement, 3, after.map(_.value))
+    statement.setInt(4, limit)
+
+  def bindLatestSamplesForHub(hubId: HubId, sensorIds: SqlArray)(statement: PreparedStatement): Unit =
+    statement.setString(1, hubId.value)
+    statement.setArray(2, sensorIds)
+
+  def bindFindSample(hubId: HubId, sensorId: SensorId, sampleId: ResourceId)(statement: PreparedStatement): Unit =
+    bindSensor(hubId, sensorId)(statement)
+    statement.setString(3, sampleId.value)
+
+  def bindFindScrape(hubId: HubId, scrapeId: ResourceId)(statement: PreparedStatement): Unit =
+    statement.setString(1, hubId.value)
+    statement.setString(2, scrapeId.value)
+
+  def bindPurgeKeys(cutoff: Instant)(statement: PreparedStatement): Unit =
+    setInstant(statement, 1, cutoff)
 
   def bindInsertHub(hub: HubRecord)(statement: PreparedStatement): Unit =
     statement.setString(1, hub.id.value)
@@ -162,25 +201,25 @@ private[store] object StoreCodecs:
     statement.setString(4, cursor.sortKey)
     setInstant(statement, 5, createdAt)
 
-  def setInstant(statement: PreparedStatement, index: Int, value: Instant): Unit =
+  private def setInstant(statement: PreparedStatement, index: Int, value: Instant): Unit =
     statement.setObject(index, OffsetDateTime.ofInstant(value, ZoneOffset.UTC))
 
-  def setOptionalInstant(statement: PreparedStatement, index: Int, value: Option[Instant]): Unit =
+  private def setOptionalInstant(statement: PreparedStatement, index: Int, value: Option[Instant]): Unit =
     value match
       case Some(instant) => setInstant(statement, index, instant)
       case None          => statement.setNull(index, Types.TIMESTAMP_WITH_TIMEZONE)
 
-  def setOptionalString(statement: PreparedStatement, index: Int, value: Option[String]): Unit =
+  private def setOptionalString(statement: PreparedStatement, index: Int, value: Option[String]): Unit =
     value match
       case Some(text) => statement.setString(index, text)
       case None       => statement.setNull(index, Types.VARCHAR)
 
-  def setOptionalInt(statement: PreparedStatement, index: Int, value: Option[Int]): Unit =
+  private def setOptionalInt(statement: PreparedStatement, index: Int, value: Option[Int]): Unit =
     value match
       case Some(number) => statement.setInt(index, number)
       case None         => statement.setNull(index, Types.INTEGER)
 
-  def setFlag[A](statement: PreparedStatement, index: Int, value: Option[A]): Unit =
+  private def setFlag[A](statement: PreparedStatement, index: Int, value: Option[A]): Unit =
     value match
       case Some(_) => statement.setString(index, "1")
       case None    => statement.setNull(index, Types.VARCHAR)

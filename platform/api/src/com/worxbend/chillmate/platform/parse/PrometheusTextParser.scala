@@ -16,7 +16,7 @@ final class PrometheusTextParser extends ExpositionParser:
   private def parseLines(
       body: String,
       lineStart: Int,
-      samples: mutable.Builder[GaugeSample, Vector[GaugeSample]]
+      samples: mutable.Builder[GaugeSample, Vector[GaugeSample]],
   ): ParseOutcome =
     val newline = body.indexOf('\n', lineStart)
     val lineEnd = if newline < 0 then body.length else newline
@@ -24,124 +24,135 @@ final class PrometheusTextParser extends ExpositionParser:
       if lineEnd > lineStart && body.charAt(lineEnd - 1) == '\r' then lineEnd - 1
       else lineEnd
     parseLine(body, lineStart, contentEnd) match
-      case Left(()) => ParseOutcome.Rejected
-      case Right(sample) =>
-        sample.foreach(samples.addOne)
+      case LineOutcome.Invalid => ParseOutcome.Rejected
+      case LineOutcome.Ignored =>
+        if newline < 0 then ParseOutcome.Accepted(samples.result())
+        else parseLines(body, newline + 1, samples)
+      case LineOutcome.Sample(gauge) =>
+        val _ = samples.addOne(gauge)
         if newline < 0 then ParseOutcome.Accepted(samples.result())
         else parseLines(body, newline + 1, samples)
 
-  private def parseLine(body: String, start: Int, end: Int): Either[Unit, Option[GaugeSample]] =
+  private def parseLine(body: String, start: Int, end: Int): LineOutcome =
     val trimmedStart = skipAsciiSpaces(body, start, end)
-    if trimmedStart >= end || body.charAt(trimmedStart) == '#' then Right(None)
+    if trimmedStart >= end || body.charAt(trimmedStart) == '#' then LineOutcome.Ignored
     else
       val trimmedEnd = trimRightAsciiSpaces(body, trimmedStart, end)
       sampleLine(body.substring(trimmedStart, trimmedEnd))
 
-  private def sampleLine(line: String): Either[Unit, Option[GaugeSample]] =
+  private def sampleLine(line: String): LineOutcome =
     val nameEnd = metricEnd(line)
-    if nameEnd == 0 || nameEnd >= line.length then Left(())
+    if nameEnd == 0 || nameEnd >= line.length then LineOutcome.Invalid
     else
       val metric = line.substring(0, nameEnd)
       val afterMetric = line.charAt(nameEnd)
       if afterMetric == '{' then parseLabeledSample(line, metric, nameEnd)
-      else if isAsciiSpace(afterMetric) then
-        val next = skipAsciiSpaces(line, nameEnd, line.length)
-        if next >= line.length then Left(())
-        else if line.charAt(next) == '{' then parseLabeledSample(line, metric, next)
-        else finishSample(metric, Map.empty, line.substring(next))
-      else Left(())
+      else if isAsciiSpace(afterMetric) then parseSpacedSample(line, metric, nameEnd)
+      else LineOutcome.Invalid
 
-  private def parseLabeledSample(
-      line: String,
-      metric: String,
-      openBrace: Int
-  ): Either[Unit, Option[GaugeSample]] =
-    parseLabels(line, openBrace).flatMap { case (labels, afterBrace) =>
-      if afterBrace >= line.length || !isAsciiSpace(line.charAt(afterBrace)) then Left(())
-      else
-        val valueStart = skipAsciiSpaces(line, afterBrace, line.length)
-        finishSample(metric, labels, line.substring(valueStart))
-    }
+  private def parseSpacedSample(line: String, metric: String, spaceStart: Int): LineOutcome =
+    val next = skipAsciiSpaces(line, spaceStart, line.length)
+    if next >= line.length then LineOutcome.Invalid
+    else if line.charAt(next) == '{' then parseLabeledSample(line, metric, next)
+    else finishSample(metric, Map.empty, line.substring(next))
 
-  private def finishSample(
-      metric: String,
-      labels: Map[String, String],
-      valueText: String
-  ): Either[Unit, Option[GaugeSample]] =
-    parseNumber(valueText).flatMap { value =>
-      if !Families.known.contains(metric) then Right(None)
-      else knownSample(metric, labels, value)
-    }
+  private def parseLabeledSample(line: String, metric: String, openBrace: Int): LineOutcome =
+    parseLabels(line, openBrace) match
+      case None => LineOutcome.Invalid
+      case Some(ParsedLabels(labels, afterBrace)) =>
+        if afterBrace >= line.length || !isAsciiSpace(line.charAt(afterBrace)) then LineOutcome.Invalid
+        else
+          val valueStart = skipAsciiSpaces(line, afterBrace, line.length)
+          finishSample(metric, labels, line.substring(valueStart))
+
+  private def finishSample(metric: String, labels: Map[String, String], valueText: String): LineOutcome =
+    parseNumber(valueText) match
+      case None                                        => LineOutcome.Invalid
+      case Some(_) if !Families.known.contains(metric) => LineOutcome.Ignored
+      case Some(value)                                 => knownSample(metric, labels, value)
 
   private def metricEnd(line: String): Int =
     if line.isEmpty || !isMetricStart(line.charAt(0)) then 0
     else advanceWhile(line, 1, line.length, isMetricBody)
 
-  private def parseLabels(line: String, openBrace: Int): Either[Unit, (Map[String, String], Int)] =
+  private def parseLabels(line: String, openBrace: Int): Option[ParsedLabels] =
     val first = skipAsciiSpaces(line, openBrace + 1, line.length)
-    if first >= line.length then Left(())
-    else if line.charAt(first) == '}' then Right((Map.empty, first + 1))
+    if first >= line.length then None
+    else if line.charAt(first) == '}' then Some(ParsedLabels(Map.empty, first + 1))
     else readLabels(line, first, Map.empty)
 
   @tailrec
-  private def readLabels(
-      text: String,
-      index: Int,
-      found: Map[String, String]
-  ): Either[Unit, (Map[String, String], Int)] =
+  private def readLabels(text: String, index: Int, found: Map[String, String]): Option[ParsedLabels] =
     readLabel(text, index) match
-      case Left(())                                    => Left(())
-      case Right((name, _, _)) if found.contains(name) => Left(())
-      case Right((name, labelValue, afterQuote)) =>
-        val updated = found.updated(name, labelValue)
-        val delim = skipAsciiSpaces(text, afterQuote, text.length)
-        if delim >= text.length then Left(())
-        else if text.charAt(delim) == '}' then Right((updated, delim + 1))
-        else if text.charAt(delim) != ',' then Left(())
-        else
-          val next = skipAsciiSpaces(text, delim + 1, text.length)
-          if next >= text.length then Left(())
-          else if text.charAt(next) == '}' then Right((updated, next + 1))
-          else readLabels(text, next, updated)
+      case None                                       => None
+      case Some(label) if found.contains(label.name)  => None
+      case Some(ParsedLabel(name, value, afterQuote)) =>
+        val updated = found.updated(name, value)
+        nextLabelDelim(text, afterQuote) match
+          case LabelDelim.Invalid         => None
+          case LabelDelim.Done(nextIndex) => Some(ParsedLabels(updated, nextIndex))
+          case LabelDelim.Next(nextIndex) => readLabels(text, nextIndex, updated)
 
-  private def readLabel(text: String, index: Int): Either[Unit, (String, String, Int)] =
-    if index >= text.length || !isLabelStart(text.charAt(index)) then Left(())
+  private def nextLabelDelim(text: String, afterQuote: Int): LabelDelim =
+    val delim = skipAsciiSpaces(text, afterQuote, text.length)
+    if delim >= text.length then LabelDelim.Invalid
+    else if text.charAt(delim) == '}' then LabelDelim.Done(delim + 1)
+    else if text.charAt(delim) != ',' then LabelDelim.Invalid
     else
-      val nameEnd = advanceWhile(text, index + 1, text.length, isLabelBody)
-      val eqIndex = skipAsciiSpaces(text, nameEnd, text.length)
-      if eqIndex >= text.length || text.charAt(eqIndex) != '=' then Left(())
-      else
-        val quoteIndex = skipAsciiSpaces(text, eqIndex + 1, text.length)
-        if quoteIndex >= text.length || text.charAt(quoteIndex) != '"' then Left(())
-        else
-          readQuoted(text, quoteIndex + 1).map { case (labelValue, next) =>
-            (text.substring(index, nameEnd), labelValue, next)
-          }
+      val next = skipAsciiSpaces(text, delim + 1, text.length)
+      if next >= text.length then LabelDelim.Invalid
+      else if text.charAt(next) == '}' then LabelDelim.Done(next + 1)
+      else LabelDelim.Next(next)
 
-  private def readQuoted(text: String, start: Int): Either[Unit, (String, Int)] =
+  private def readLabel(text: String, index: Int): Option[ParsedLabel] =
+    for
+      nameEnd <- readLabelNameEnd(text, index)
+      eqIndex <- expectAfterSpaces(text, nameEnd, '=')
+      quoteIndex <- expectAfterSpaces(text, eqIndex + 1, '"')
+      (labelValue, next) <- readQuoted(text, quoteIndex + 1)
+    yield ParsedLabel(text.substring(index, nameEnd), labelValue, next)
+
+  private def readLabelNameEnd(text: String, index: Int): Option[Int] =
+    if index >= text.length || !isLabelStart(text.charAt(index)) then None
+    else Some(advanceWhile(text, index + 1, text.length, isLabelBody))
+
+  private def expectAfterSpaces(text: String, start: Int, expected: Char): Option[Int] =
+    val pos = skipAsciiSpaces(text, start, text.length)
+    Option.when(pos < text.length && text.charAt(pos) == expected)(pos)
+
+  private def readQuoted(text: String, start: Int): Option[(String, Int)] =
     val end = text.indexOf('"', start)
-    if end < 0 || hasForbiddenLabelChar(text, start, end) then Left(())
-    else Right((text.substring(start, end), end + 1))
+    if end < 0 || hasForbiddenLabelChar(text, start, end) then None
+    else Some((text.substring(start, end), end + 1))
 
-  private def parseNumber(text: String): Either[Unit, Double] =
-    if !NumberRegex.matches(text) then Left(())
-    else text.toDoubleOption.filter(_.isFinite).toRight(())
+  private def parseNumber(text: String): Option[Double] =
+    if !NumberRegex.matches(text) then None
+    else text.toDoubleOption.filter(_.isFinite)
 
-  private def knownSample(
-      metric: String,
-      labels: Map[String, String],
-      value: Double
-  ): Either[Unit, Option[GaugeSample]] =
+  private def knownSample(metric: String, labels: Map[String, String], value: Double): LineOutcome =
     (labels.get("name"), labels.get("mac")) match
       case (Some(name), Some(mac))
           if name.nonEmpty && mac.nonEmpty && name.length <= MaxDisplayNameLength && mac.length <= MaxMacLength =>
-        Right(Some(GaugeSample(metric, name, mac, value)))
-      case _ => Left(())
+        LineOutcome.Sample(GaugeSample(metric, name, mac, value))
+      case _ => LineOutcome.Invalid
 
 object PrometheusTextParser:
   private val MaxDisplayNameLength = 128
   private val MaxMacLength = 64
   private val NumberRegex = """[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?""".r
+
+  private enum LineOutcome:
+    case Ignored
+    case Sample(gauge: GaugeSample)
+    case Invalid
+
+  private final case class ParsedLabel(name: String, value: String, nextIndex: Int)
+  private final case class ParsedLabels(labels: Map[String, String], nextIndex: Int)
+
+  private enum LabelDelim:
+    case Done(nextIndex: Int)
+    case Next(nextIndex: Int)
+    case Invalid
 
   private def isAsciiLetter(char: Char): Boolean =
     (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z')
@@ -182,5 +193,5 @@ object PrometheusTextParser:
     if index >= end then false
     else
       val char = text.charAt(index)
-      if char == '\\' || char == '\u0000' then true
+      if char == '\\' || char == '\u0000' || char == '\r' then true
       else hasForbiddenLabelChar(text, index + 1, end)

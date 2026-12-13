@@ -21,19 +21,20 @@ private[http] final class HubHandlers(
     val listed = for
       query <- QueryParams.read(request, Paging.Params, requestId)
       page <- Paging.pageRequest(query, requestId)
-      after <- paging.resolveCursor(page.token, Paging.hubs, requestId)
+      rawKey <- paging.resolveCursor(page.token, Paging.hubs, requestId)
+      after <- Paging.hubKey(rawKey, requestId)
     yield
-      val rows = store.listHubs(after.map(HubId.trusted), page.size + 1)
+      val rows = store.listHubs(after, page.size + 1)
       paging.issuePageResponse(rows, page.size, Paging.hubs)(_.id.value, WireJson.hub)
     listed.merge
 
   def createHub(request: Request, requestId: String): Response =
     idempotency.withKey(request, requestId) { key =>
       val created = for
-        query <- QueryParams.read(request, Set("hub_id"), requestId)
-        id <- RequestArguments.hubId(query.get("hub_id"), requestId)
+        query <- QueryParams.read(request, Set(WireParams.HubId), requestId)
+        id <- RequestArguments.hubId(query.get(WireParams.HubId), requestId)
         fields <- JsonBodyReader.jsonObject(request, requestId)
-        _ <- JsonBodyReader.rejectUnknown(fields, Set("metrics_url"), requestId)
+        _ <- JsonBodyReader.rejectUnknown(fields, Set(WireParams.MetricsUrl), requestId)
         url <- RequestArguments.requiredMetricsUrl(fields, requestId)
         saved <- insertHub(id, url, key, requestId)
       yield createdHub(saved)
@@ -53,18 +54,18 @@ private[http] final class HubHandlers(
 
   def patchHub(id: HubId, request: Request, requestId: String): Response =
     val patched = for
-      query <- QueryParams.read(request, Set("update_mask"), requestId)
+      query <- QueryParams.read(request, Set(WireParams.UpdateMask), requestId)
       fields <- JsonBodyReader.jsonObject(request, requestId)
-      _ <- JsonBodyReader.rejectUnknown(fields, Set("metrics_url"), requestId)
-      url <- RequestArguments.maskedMetricsUrl(query.get("update_mask"), fields, requestId)
+      _ <- JsonBodyReader.rejectUnknown(fields, Set(WireParams.MetricsUrl), requestId)
+      url <- RequestArguments.maskedMetricsUrl(query.get(WireParams.UpdateMask), fields, requestId)
       hub <- applyPatch(id, url).toRight(Problems.notFound(requestId))
     yield Response.ok.withJsonContent(WireJson.hub(hub))
     patched.merge
 
   def deleteHub(id: HubId, request: Request, requestId: String): Response =
     val deleted = for
-      query <- QueryParams.read(request, Set("force"), requestId)
-      policy <- RequestArguments.deletePolicy(query.get("force"), requestId)
+      query <- QueryParams.read(request, Set(WireParams.Force), requestId)
+      policy <- RequestArguments.deletePolicy(query.get(WireParams.Force), requestId)
     yield deleteResponse(store.deleteHub(id, policy), requestId)
     deleted.merge
 

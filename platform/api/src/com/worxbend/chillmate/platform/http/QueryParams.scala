@@ -5,6 +5,7 @@ import com.worxbend.chillmate.platform.text.StrictUtf8
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import scala.annotation.tailrec
+import scala.collection.mutable
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 
@@ -18,48 +19,59 @@ object QueryParams:
       allowed: Set[String],
       requestId: String,
   ): Either[Response, Map[String, String]] =
-    @tailrec
-    def step(
-        index: Int,
-        values: Map[String, String],
-        unknown: Option[String],
-    ): Either[Response, Map[String, String]] =
-      if index >= parsed.length then
-        unknown match
-          case Some(name) =>
-            val detail = s"Unknown query parameter $name."
-            Left(Problems.invalid(requestId, detail, Problems.field(detail, name)))
-          case None => Right(values)
-      else
-        val (name, value) = parsed(index)
-        if values.contains(name) then
-          val detail = "A query parameter is repeated."
-          Left(Problems.invalid(requestId, detail, Problems.field(detail, name)))
-        else
-          val nextUnknown = unknown.orElse(Option.when(!allowed.contains(name))(name))
-          step(index + 1, values.updated(name, value), nextUnknown)
+    validateAt(parsed, 0, Map.empty, None, allowed, requestId)
 
-    step(0, Map.empty, None)
+  @tailrec
+  private def validateAt(
+      parsed: Vector[(String, String)],
+      index: Int,
+      values: Map[String, String],
+      unknown: Option[String],
+      allowed: Set[String],
+      requestId: String,
+  ): Either[Response, Map[String, String]] =
+    if index >= parsed.length then finishValidation(values, unknown, requestId)
+    else
+      val (name, value) = parsed(index)
+      if values.contains(name) then Left(repeatedParam(name, requestId))
+      else
+        val nextUnknown = unknown.orElse(Option.when(!allowed.contains(name))(name))
+        validateAt(parsed, index + 1, values.updated(name, value), nextUnknown, allowed, requestId)
+
+  private def finishValidation(
+      values: Map[String, String],
+      unknown: Option[String],
+      requestId: String,
+  ): Either[Response, Map[String, String]] =
+    unknown match
+      case None => Right(values)
+      case Some(name) =>
+        val detail = s"Unknown query parameter $name."
+        Left(Problems.invalid(requestId, detail, Problems.field(detail, name)))
+
+  private def repeatedParam(name: String, requestId: String): Response =
+    val detail = "A query parameter is repeated."
+    Problems.invalid(requestId, detail, Problems.field(detail, name))
 
   private def pairs(raw: Option[String], requestId: String): Either[Response, Vector[(String, String)]] =
     raw match
       case None | Some("") => Right(Vector.empty)
-      case Some(text) =>
-        val parts = text.split("&", -1)
-        val out = Vector.newBuilder[(String, String)]
+      case Some(text)      => decodeAt(text.split("&", -1), 0, Vector.newBuilder, requestId)
 
-        @tailrec
-        def decodeAt(index: Int): Either[Response, Vector[(String, String)]] =
-          if index >= parts.length then Right(out.result())
-          else
-            decodePair(parts(index)) match
-              case Some(pair) =>
-                out += pair
-                decodeAt(index + 1)
-              case None =>
-                Left(Problems.invalid(requestId, "A query parameter is not valid.", Vector.empty))
-
-        decodeAt(0)
+  @tailrec
+  private def decodeAt(
+      parts: Array[String],
+      index: Int,
+      out: mutable.Builder[(String, String), Vector[(String, String)]],
+      requestId: String,
+  ): Either[Response, Vector[(String, String)]] =
+    if index >= parts.length then Right(out.result())
+    else
+      decodePair(parts(index)) match
+        case None => Left(Problems.invalid(requestId, "A query parameter is not valid.", Vector.empty))
+        case Some(pair) =>
+          val _ = out.addOne(pair)
+          decodeAt(parts, index + 1, out, requestId)
 
   private def decodePair(raw: String): Option[(String, String)] =
     val cut = raw.indexOf('=')
@@ -69,25 +81,25 @@ object QueryParams:
       decodedValue <- decodeComponent(value)
     yield (decodedName, decodedValue)
 
-  /** None when an escape is cut short, is not hex, or produces invalid UTF-8. A surrogate pair is encoded as one code point. */
+  /** None when an escape is cut short, is not hex, or produces invalid UTF-8.
+    * A surrogate pair is encoded as one code point.
+    */
   private def decodeComponent(raw: String): Option[String] =
-    val out = new ByteArrayOutputStream
+    decodeFrom(raw, 0, new ByteArrayOutputStream).flatMap(StrictUtf8.decode)
 
-    @tailrec
-    def decodeFrom(index: Int): Boolean =
-      if index >= raw.length then true
-      else if raw.charAt(index) == '%' then
-        escapedByte(raw, index) match
-          case Some(byte) =>
-            out.write(byte)
-            decodeFrom(index + 3)
-          case None => false
-      else
-        val width = Character.charCount(raw.codePointAt(index))
-        out.write(raw.substring(index, index + width).getBytes(StandardCharsets.UTF_8))
-        decodeFrom(index + width)
-
-    if decodeFrom(0) then StrictUtf8.decode(out.toByteArray) else None
+  @tailrec
+  private def decodeFrom(raw: String, index: Int, out: ByteArrayOutputStream): Option[Array[Byte]] =
+    if index >= raw.length then Some(out.toByteArray)
+    else if raw.charAt(index) == '%' then
+      escapedByte(raw, index) match
+        case None => None
+        case Some(byte) =>
+          out.write(byte)
+          decodeFrom(raw, index + 3, out)
+    else
+      val width = Character.charCount(raw.codePointAt(index))
+      out.write(raw.substring(index, index + width).getBytes(StandardCharsets.UTF_8))
+      decodeFrom(raw, index + width, out)
 
   /** Integer.parseInt also takes a sign, so "%+1" reads as 0x01. That quirk is kept on purpose. */
   private def escapedByte(raw: String, index: Int): Option[Int] =

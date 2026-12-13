@@ -6,12 +6,16 @@ import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.http.PlatformServer
 import com.worxbend.chillmate.platform.scrape.MetricsRead
 
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.postgresql.ds.PGSimpleDataSource
 import scala.util.Try
+import scala.util.Using
 import wvlet.uni.design.Design
+import wvlet.uni.design.DesignException
 import wvlet.uni.http.HttpClientConfig
 import wvlet.uni.http.HttpSyncClient
 import wvlet.uni.http.Request
@@ -35,7 +39,7 @@ class ApiDesignTest extends UniTest:
         }
       finally
         if closeCount.get() == 0 then realClient.close()
-    intercept[IllegalStateException](started.localPort)
+    val _ = intercept[IllegalStateException](started.localPort)
     assert(closeCount.get() == 1)
   }
 
@@ -116,9 +120,100 @@ class ApiDesignTest extends UniTest:
     val client = new RecordingSyncClient(() => {
       val _ = closeCount.incrementAndGet()
     })
-    val result = Try(Main.runWithClient(client, Design.empty)(() => ()))
-    assert(result.isFailure)
+    val caught = intercept[DesignException](Main.runWithClient(client, Design.empty)(() => ()))
+    assert(caught.getMessage.contains("PlatformServer"))
     assert(closeCount.get() == 1)
+  }
+
+  test("Main.runWithClient closes HttpSyncClient strictly once when PlatformServer bind fails") {
+    Using.resource(new ServerSocket(0, 1, InetAddress.getByName(PlatformServer.LoopbackHost))) { occupant =>
+      val closeCount = new AtomicInteger(0)
+      val awaitCalled = new AtomicBoolean(false)
+      val client = new RecordingSyncClient(() => {
+        val _ = closeCount.incrementAndGet()
+      })
+      val design = ApiDesign.design(
+        ServerConfig(occupant.getLocalPort),
+        ApiFixture.clock,
+        new SequenceIds,
+        new PGSimpleDataSource(),
+        client,
+      )
+      val thrown =
+        try
+          Main.runWithClient(client, design)(() => awaitCalled.set(true))
+          fail("Expected bind failure.")
+        catch case failure: Throwable => failure
+      assert(!awaitCalled.get())
+      assert(thrown.isInstanceOf[java.net.BindException] || thrown.getCause.isInstanceOf[java.net.BindException])
+      assert(closeCount.get() == 1)
+    }
+  }
+
+  test("Main.runWithClient closes the client strictly once on post-start NonFatal, InterruptedException, and Error") {
+    val failures: Seq[Throwable] = Seq(
+      new RuntimeException("post-start failure"),
+      new InterruptedException("post-start interrupt"),
+      new LinkageError("post-start fatal"),
+    )
+    failures.foreach { primary =>
+      val closeCount = new AtomicInteger(0)
+      val client = new RecordingSyncClient(() => {
+        val _ = closeCount.incrementAndGet()
+      })
+      val design = ApiDesign.design(
+        ServerConfig(0),
+        ApiFixture.clock,
+        new SequenceIds,
+        new PGSimpleDataSource(),
+        client,
+      )
+      val thrown =
+        try
+          Main.runWithClient(client, design)(() => throw primary)
+          fail(s"Expected runWithClient to rethrow $primary.")
+        catch case failure: Throwable => failure
+      assert(thrown eq primary)
+      assert(closeCount.get() == 1)
+    }
+  }
+
+  test("Main.runWithClient closes the client once on pre-session InterruptedException and Error, suppressing only NonFatal close errors") {
+    val preSessionFailures: Seq[Throwable] = Seq(
+      new InterruptedException("pre-session interrupt"),
+      new LinkageError("pre-session fatal"),
+    )
+    preSessionFailures.foreach { primary =>
+      val closeCount = new AtomicInteger(0)
+      val secondary = new RuntimeException("close failed")
+      val client = new RecordingSyncClient(() => {
+        val _ = closeCount.incrementAndGet()
+        throw secondary
+      })
+      val thrown =
+        try
+          Main.runWithClient(client, throw primary)(() => ())
+          fail(s"Expected runWithClient to rethrow $primary.")
+        catch case failure: Throwable => failure
+      assert(thrown eq primary)
+      assert(closeCount.get() == 1)
+      assert(thrown.getSuppressed.toSeq == Seq(secondary))
+    }
+
+    val fatalCloseCount = new AtomicInteger(0)
+    val primary = new IllegalStateException("design failed")
+    val fatalClose = new LinkageError("fatal close error")
+    val client = new RecordingSyncClient(() => {
+      val _ = fatalCloseCount.incrementAndGet()
+      throw fatalClose
+    })
+    val thrown =
+      try
+        Main.runWithClient(client, throw primary)(() => ())
+        fail("Expected fatal close error to propagate.")
+      catch case failure: Throwable => failure
+    assert(thrown eq fatalClose)
+    assert(fatalCloseCount.get() == 1)
   }
 
   private final class DelegatingSyncClient(delegate: HttpSyncClient, onClose: () => Unit) extends HttpSyncClient:

@@ -7,6 +7,7 @@ import com.worxbend.chillmate.platform.QuietFetcher
 import com.worxbend.chillmate.platform.Reply
 import com.worxbend.chillmate.platform.ScriptedFetcher
 import com.worxbend.chillmate.platform.domain.HubId
+import com.worxbend.chillmate.platform.domain.PageCursor
 import com.worxbend.chillmate.platform.domain.ResourceId
 import com.worxbend.chillmate.platform.domain.SampleKey
 import com.worxbend.chillmate.platform.domain.SampleQuery
@@ -135,6 +136,45 @@ class PageTokenTest extends UniTest:
     assert(Paging.scrapeKey(Some(s"not-a-time\u001f$validId"), "req-1").left.toOption.map(_.statusCode) == Some(400))
   }
 
+  test("hubKey and sensorKey validate stored cursor keys and reject corrupted cursors") {
+    assert(Paging.hubKey(None, "req-1") == Right(None))
+    assert(Paging.hubKey(Some("hall"), "req-1") == Right(Some(HubId.trusted("hall"))))
+    assert(Paging.hubKey(Some("INVALID_HUB!"), "req-1").left.toOption.map(_.statusCode) == Some(400))
+
+    assert(Paging.sensorKey(None, "req-1") == Right(None))
+    assert(Paging.sensorKey(Some("living-room"), "req-1") == Right(Some(SensorId.trusted("living-room"))))
+    assert(
+      Paging.sensorKey(Some("s0123456789abcdef0123"), "req-1") ==
+        Right(Some(SensorId.trusted("s0123456789abcdef0123")))
+    )
+    assert(Paging.sensorKey(Some("BAD_SENSOR!"), "req-1").left.toOption.map(_.statusCode) == Some(400))
+
+    val ids = new SequenceIds
+    val store = new MemoryReadingStore(ids)
+    val server = ApiFixture.platform(store, ids, new PrometheusTextParser(), new QuietFetcher())
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+
+    val badHubToken = ids.pageToken()
+    store.putCursor(badHubToken, PageCursor("hubs", Paging.hubs.fingerprint, "BAD_HUB!"), ApiFixture.When)
+    val badTokenShape = ProblemShape(
+      400,
+      "INVALID_ARGUMENT",
+      "invalid-argument",
+      "Invalid argument",
+      "page_token must be an opaque token.",
+    )
+    val badHubResp = server.route(Request.get(s"http://127.0.0.1/v1/hubs?page_token=$badHubToken"))
+    val badHubErr = ApiFixture.firstFieldError(ApiFixture.expectProblem(badHubResp, badTokenShape))
+    assert(ApiFixture.stringField(badHubErr, "parameter") == "page_token")
+
+    val hallListing = Paging.sensors(HubId.trusted("hall"))
+    val badSensorToken = ids.pageToken()
+    store.putCursor(badSensorToken, PageCursor("sensors", hallListing.fingerprint, "BAD_SENSOR!"), ApiFixture.When)
+    val badSensorResp = server.route(Request.get(s"http://127.0.0.1/v1/hubs/hall/sensors?page_token=$badSensorToken"))
+    val badSensorErr = ApiFixture.firstFieldError(ApiFixture.expectProblem(badSensorResp, badTokenShape))
+    assert(ApiFixture.stringField(badSensorErr, "parameter") == "page_token")
+  }
+
   test("bad syntax, unknown, and cross-list page_token requests return 400 problem bodies") {
     val ids = new SequenceIds
     val store = new MemoryReadingStore(ids)
@@ -191,7 +231,7 @@ class PageTokenTest extends UniTest:
     val sensorsPage = ApiFixture.json(server.route(Request.get("http://127.0.0.1/v1/hubs/hall/sensors?page_size=1")))
     val sensorsToken = ApiFixture.stringField(sensorsPage, "next_page_token")
     val wrongHubSensors = server.route(Request.get(s"http://127.0.0.1/v1/hubs/attic/sensors?page_token=$sensorsToken"))
-    ApiFixture.expectProblem(wrongHubSensors, mismatchShape)
+    ApiFixture.assertProblem(wrongHubSensors, mismatchShape)
 
     // Issue a samples cursor without metric filter, reject it when metric= (empty) or a specific metric is supplied.
     val unfilteredPage =
@@ -200,13 +240,13 @@ class PageTokenTest extends UniTest:
     val emptyMetricMismatch = server.route(
       Request.get(s"http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples?metric=&page_token=$unfilteredToken")
     )
-    ApiFixture.expectProblem(emptyMetricMismatch, mismatchShape)
+    ApiFixture.assertProblem(emptyMetricMismatch, mismatchShape)
     val namedMetricMismatch = server.route(
       Request.get(
         s"http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples?metric=mijia_temperature_celsius&page_token=$unfilteredToken"
       )
     )
-    ApiFixture.expectProblem(namedMetricMismatch, mismatchShape)
+    ApiFixture.assertProblem(namedMetricMismatch, mismatchShape)
 
     // Overflowing page_size caps cleanly over HTTP; non-ASCII digits return 400.
     val overflow = server.route(Request.get("http://127.0.0.1/v1/hubs?page_size=99999999999999999999"))

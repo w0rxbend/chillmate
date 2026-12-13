@@ -9,10 +9,14 @@ import com.worxbend.chillmate.platform.scrape.MetricsRead
 import java.time.Clock
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import org.postgresql.ds.PGSimpleDataSource
 import scala.util.control.NonFatal
 import wvlet.uni.design.Design
+import wvlet.uni.http.HttpClientConfig
 import wvlet.uni.http.HttpSyncClient
+import wvlet.uni.http.Request
+import wvlet.uni.http.Response
 
 object Main:
   private val DbConnectTimeoutSeconds: Int = 5
@@ -45,14 +49,18 @@ object Main:
     )
 
   private[platform] def runWithClient(client: HttpSyncClient, design: => Design)(awaitStop: () => Unit): Unit =
+    val managedClient = new CloseOnceSyncClient(client)
     try
-      design.run[PlatformServer, Unit] { _ =>
-        awaitStop()
-      }
+      design
+        .bindInstance[HttpSyncClient](managedClient)
+        .run[PlatformServer, Unit] { _ =>
+          awaitStop()
+        }
     catch
-      case NonFatal(failure) =>
-        closeClientSuppressing(client, failure)
+      case failure: Throwable =>
+        closeClientSuppressing(managedClient, failure)
         throw failure
+    managedClient.close()
 
   private[platform] def dataSource(database: DatabaseConfig): PGSimpleDataSource =
     val source = new PGSimpleDataSource()
@@ -82,3 +90,14 @@ object Main:
   private def closeClientSuppressing(client: HttpSyncClient, primary: Throwable): Unit =
     try client.close()
     catch case NonFatal(secondary) => primary.addSuppressed(secondary)
+
+  private final class CloseOnceSyncClient(delegate: HttpSyncClient) extends HttpSyncClient:
+    private val closed = new AtomicBoolean(false)
+
+    override def config: HttpClientConfig = delegate.config
+    override def send(request: Request): Response = delegate.send(request)
+    override def noRetry: HttpSyncClient = delegate.noRetry
+    override def withMaxRetry(maxRetry: Int): HttpSyncClient = delegate.withMaxRetry(maxRetry)
+    override def withConfig(newConfig: HttpClientConfig): HttpSyncClient = delegate.withConfig(newConfig)
+    override def close(): Unit =
+      if closed.compareAndSet(false, true) then delegate.close()

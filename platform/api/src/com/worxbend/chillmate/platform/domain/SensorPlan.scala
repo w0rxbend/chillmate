@@ -7,22 +7,35 @@ enum SensorPlan:
   case Conflict
 
 object SensorPlan:
-  private final case class PendingGroup(name: String, mac: String, gauges: Vector[GaugeSample])
+  private final case class SensorIdentity(displayName: String, mac: String)
+
+  private object SensorIdentity:
+    given Ordering[SensorIdentity] = Ordering.by(identity => (identity.displayName, identity.mac))
+
+  private final case class PendingGroup(identity: SensorIdentity, gauges: Vector[GaugeSample]):
+    def name: String = identity.displayName
+    def mac: String = identity.mac
+
+  private enum SensorSlot:
+    case NeedsToken(group: PendingGroup)
+    case Named(group: SensorGroup)
+
+  private final case class NamedStep(byId: Map[SensorId, SensorRecord], slot: SensorSlot)
 
   def assign(hubId: HubId, existing: Vector[SensorRecord], gauges: Vector[GaugeSample], ids: IdSource): SensorPlan =
-    val byId = existing.map(sensor => sensor.sensorId -> sensor).toMap
-    val byIdentity = existing.map(sensor => (sensor.displayName, sensor.mac) -> sensor).toMap
+    val byId = existing.iterator.map(sensor => sensor.sensorId -> sensor).toMap
+    val byIdentity = existing.iterator.map(sensor => SensorIdentity(sensor.displayName, sensor.mac) -> sensor).toMap
     val grouped = gauges
-      .groupBy(gauge => (gauge.displayName, gauge.mac))
+      .groupBy(gauge => SensorIdentity(gauge.displayName, gauge.mac))
       .toVector
       .sortBy(_._1)
-      .map { case ((name, mac), rows) => PendingGroup(name, mac, rows) }
+      .map { case (identity, rows) => PendingGroup(identity, rows) }
     resolveNamed(hubId, byId, grouped) match
       case None => SensorPlan.Conflict
       case Some(slots) =>
         val planned = slots.map {
-          case Right(named) => named
-          case Left(group)  => tokenGroup(hubId, byIdentity, ids, group)
+          case SensorSlot.Named(named)      => named
+          case SensorSlot.NeedsToken(group) => tokenGroup(hubId, byIdentity, ids, group)
         }
         SensorPlan.Ready(planned)
 
@@ -31,48 +44,53 @@ object SensorPlan:
       hubId: HubId,
       initialById: Map[SensorId, SensorRecord],
       groups: Vector[PendingGroup],
-  ): Option[Vector[Either[PendingGroup, SensorGroup]]] =
-    val slots = Vector.newBuilder[Either[PendingGroup, SensorGroup]]
+  ): Option[Vector[SensorSlot]] =
+    val slots = Vector.newBuilder[SensorSlot]
 
     @tailrec
-    def loop(index: Int, byId: Map[SensorId, SensorRecord]): Option[Vector[Either[PendingGroup, SensorGroup]]] =
+    def loop(index: Int, byId: Map[SensorId, SensorRecord]): Option[Vector[SensorSlot]] =
       if index >= groups.length then Some(slots.result())
       else
-        val group = groups(index)
-        if !IdPattern.isHub(group.name) then
-          slots += Left(group)
-          loop(index + 1, byId)
-        else
-          namedGroup(hubId, byId, group) match
-            case None => None
-            case Some((updatedById, resolved)) =>
-              slots += Right(resolved)
-              loop(index + 1, updatedById)
+        resolveGroup(hubId, byId, groups(index)) match
+          case None => None
+          case Some(NamedStep(updatedById, slot)) =>
+            val _ = slots.addOne(slot)
+            loop(index + 1, updatedById)
 
     loop(0, initialById)
+
+  private def resolveGroup(
+      hubId: HubId,
+      byId: Map[SensorId, SensorRecord],
+      group: PendingGroup,
+  ): Option[NamedStep] =
+    HubId.from(group.name) match
+      case None         => Some(NamedStep(byId, SensorSlot.NeedsToken(group)))
+      case Some(nameId) => namedGroup(hubId, byId, SensorId.fromHub(nameId), group)
 
   /** A hub-shaped display name is the stable sensor id. None when that id already maps to another MAC. */
   private def namedGroup(
       hubId: HubId,
       byId: Map[SensorId, SensorRecord],
+      id: SensorId,
       group: PendingGroup,
-  ): Option[(Map[SensorId, SensorRecord], SensorGroup)] =
-    val id = SensorId.trusted(group.name)
+  ): Option[NamedStep] =
     byId.get(id) match
       case Some(stored) if stored.mac != group.mac => None
       case Some(stored) =>
-        Some((byId, SensorGroup(stored, SensorOrigin.Stored, group.gauges)))
+        Some(NamedStep(byId, SensorSlot.Named(SensorGroup(stored, SensorOrigin.Stored, group.gauges))))
       case None =>
         val created = SensorRecord(hubId, id, group.name, group.mac)
-        Some((byId.updated(id, created), SensorGroup(created, SensorOrigin.Created, group.gauges)))
+        val sensorGroup = SensorGroup(created, SensorOrigin.Created, group.gauges)
+        Some(NamedStep(byId.updated(id, created), SensorSlot.Named(sensorGroup)))
 
   private def tokenGroup(
       hubId: HubId,
-      byIdentity: Map[(String, String), SensorRecord],
+      byIdentity: Map[SensorIdentity, SensorRecord],
       ids: IdSource,
       group: PendingGroup,
   ): SensorGroup =
-    byIdentity.get((group.name, group.mac)) match
+    byIdentity.get(group.identity) match
       case Some(stored) => SensorGroup(stored, SensorOrigin.Stored, group.gauges)
       case None =>
         val id = SensorId.fromToken(ids.sensorToken())
