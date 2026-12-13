@@ -2,8 +2,10 @@ package com.worxbend.chillmate.platform.http
 
 final case class FieldError(detail: String, pointer: Option[String], parameter: Option[String], code: String):
   require(
-    detail.nonEmpty && code.nonEmpty && (pointer.isDefined ^ parameter.isDefined),
-    "FieldError requires non-empty detail and code, and exactly one of pointer or parameter.",
+    detail.nonEmpty && code.nonEmpty &&
+      (pointer.isDefined ^ parameter.isDefined) &&
+      pointer.forall(_.nonEmpty) && parameter.forall(_.nonEmpty),
+    "FieldError requires non-empty detail, code, and exactly one non-empty pointer or parameter.",
   )
 
 object FieldError:

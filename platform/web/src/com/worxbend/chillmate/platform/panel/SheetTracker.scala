@@ -1,11 +1,7 @@
 package com.worxbend.chillmate.platform.panel
 
 import scala.concurrent.ExecutionContext
-import scala.concurrent.Future
 import scala.scalajs.js
-import scala.util.Failure
-import scala.util.Success
-import scala.util.control.NonFatal
 
 private[panel] enum ChartLoad:
   case Pending
@@ -26,13 +22,13 @@ private[panel] final case class SheetState(selection: DashSelection, load: Chart
 
   def needsLoad: Boolean =
     load match
-      case ChartLoad.Pending => true
-      case _                 => false
+      case ChartLoad.Pending                                                => true
+      case ChartLoad.InFlight(_) | ChartLoad.Ready(_) | ChartLoad.Failed(_) => false
 
   def canRetry: Boolean =
     load match
-      case ChartLoad.Failed(_) => true
-      case _                   => false
+      case ChartLoad.Failed(_)                                              => true
+      case ChartLoad.Pending | ChartLoad.InFlight(_) | ChartLoad.Ready(_)   => false
 
 private[panel] final case class ChartSnapshot(
     selection: DashSelection,
@@ -40,44 +36,63 @@ private[panel] final case class ChartSnapshot(
     status: LoadStatus,
 )
 
-private[panel] enum SelectOutcome(val selectionChanged: Boolean, val stateChanged: Boolean):
-  case Unchanged extends SelectOutcome(false, false)
-  case Retried extends SelectOutcome(false, true)
-  case SelectionChanged extends SelectOutcome(true, true)
-
-private[panel] object SelectOutcome:
-  def apply(selectionChanged: Boolean, stateChanged: Boolean): SelectOutcome =
-    (selectionChanged, stateChanged) match
-      case (true, true)   => SelectionChanged
-      case (false, true)  => Retried
-      case (false, false) => Unchanged
-      case (true, false) =>
-        throw new IllegalArgumentException("SelectOutcome cannot have selectionChanged=true and stateChanged=false")
+private[panel] enum SelectOutcome:
+  case Unchanged
+  case Retried
+  case SelectionChanged
 
 /** Tracks sheet selection transitions, monotonic request IDs, and retry-on-refresh without DOM coupling. */
 private[panel] final class SheetTracker(
     initial: DashSelection,
     onChange: () => Unit,
-    history: Option[(Room, Gauge, Window, Double) => Future[Either[LoadFailure, Vector[Point]]]] = None,
+    history: Option[HistoryLoader] = None,
     clock: () => Double = () => js.Date.now(),
 )(using ExecutionContext):
-  private val fetchHistory =
+  private final case class TrackerState(
+      sheet: SheetState,
+      requestId: Long,
+      lastFeedLoadedAt: Option[Double],
+  ):
+    def withSelection(next: DashSelection): TrackerState =
+      copy(sheet = SheetState(next, ChartLoad.Pending))
+
+    def withFeedLoadedAt(loadedAt: Option[Double]): TrackerState =
+      copy(lastFeedLoadedAt = loadedAt)
+
+    def beginLoad: TrackerState =
+      val nextId = requestId + 1L
+      copy(sheet = sheet.copy(load = ChartLoad.InFlight(nextId)), requestId = nextId)
+
+    def finishLoad(id: Long, target: DashSelection, outcome: Either[LoadFailure, Vector[Point]]): Option[TrackerState] =
+      Option.when(sheet.selection == target && sheet.load == ChartLoad.InFlight(id)) {
+        val nextLoad = outcome.fold(ChartLoad.Failed(_), ChartLoad.Ready(_))
+        copy(sheet = sheet.copy(load = nextLoad))
+      }
+
+    def onStop: TrackerState =
+      val nextLoad = sheet.load match
+        case ChartLoad.InFlight(_)                                        => ChartLoad.Pending
+        case ChartLoad.Pending | ChartLoad.Ready(_) | ChartLoad.Failed(_) => sheet.load
+      copy(sheet = sheet.copy(load = nextLoad), requestId = requestId + 1L)
+
+    def onReset(nextSelection: DashSelection): TrackerState =
+      TrackerState(SheetState(nextSelection, ChartLoad.Pending), requestId + 1L, None)
+
+  private val fetchHistory: HistoryLoader =
     history.getOrElse((room, gauge, window, now) => HomeLoad.history(room, gauge, window, now))
-  private val sheetStore = Store(SheetState(initial, ChartLoad.Pending))
-  private val sheetRequestId = Store(0L)
-  private val lastFeedLoadedAt = Store(Option.empty[Double])
+  private val store = Store(TrackerState(SheetState(initial, ChartLoad.Pending), 0L, None))
 
-  def selection: DashSelection = sheetStore.state.selection
+  def selection: DashSelection = store.state.sheet.selection
 
-  def snapshot: ChartSnapshot = sheetStore.state.snapshot
+  def snapshot: ChartSnapshot = store.state.sheet.snapshot
 
   def openRoom(rooms: Vector[Room]): Option[Room] =
-    sheetStore.state.selection.room.flatMap(id => rooms.find(_.id == id))
+    store.state.sheet.selection.room.flatMap(id => rooms.find(_.id == id))
 
   def select(next: DashSelection, rooms: Vector[Room]): SelectOutcome =
-    val current = sheetStore.state
+    val current = store.state.sheet
     if next != current.selection then
-      sheetStore.update(_ => SheetState(next, ChartLoad.Pending))
+      store.update(_.withSelection(next))
       openRoom(rooms).foreach(loadSheet)
       SelectOutcome.SelectionChanged
     else if next.room.isDefined && current.canRetry then
@@ -89,41 +104,44 @@ private[panel] final class SheetTracker(
     else SelectOutcome.Unchanged
 
   def onFeed(state: FeedState): Unit =
-    val refreshed = state.loadedAtMillis.exists(at => !lastFeedLoadedAt.state.contains(at))
-    if refreshed then lastFeedLoadedAt.update(_ => state.loadedAtMillis)
+    val refreshed = state.loadedAtMillis.exists(at => !store.state.lastFeedLoadedAt.contains(at))
+    if refreshed then store.update(_.withFeedLoadedAt(state.loadedAtMillis))
     openRoom(state.rooms).foreach { room =>
-      val current = sheetStore.state
+      val current = store.state.sheet
       if current.needsLoad || (refreshed && current.canRetry) then loadSheet(room)
     }
 
+  /** Invalidates any in-flight chart request so late replies after stop are dropped. */
+  def stop(): Unit = store.update(_.onStop)
+
+  /** Resets selection, load state, and feed refresh tracking for a fresh start cycle. */
+  def reset(selection: DashSelection): Unit = store.update(_.onReset(selection))
+
   /** Sends the chart request with a monotonic ID so stale and ABA replies are dropped. */
   private def loadSheet(room: Room): Unit =
-    sheetRequestId.update(_ + 1L)
-    val requestId = sheetRequestId.state
-    val target = sheetStore.state.selection
-    sheetStore.update(_.copy(load = ChartLoad.InFlight(requestId)))
-    fetchHistory(room, target.gauge, target.window, clock()).onComplete {
-      case Success(result)      => finishSheetLoad(requestId, target, result)
-      case Failure(NonFatal(_)) => finishSheetLoad(requestId, target, Left(LoadFailure(None)))
-      case Failure(_)           => ()
-    }
+    store.update(_.beginLoad)
+    val current = store.state
+    val requestId = current.requestId
+    val target = current.sheet.selection
+    HomeLoad.onResult(fetchHistory(room, target.gauge, target.window, clock()))(
+      finishSheetLoad(requestId, target, _)
+    )
 
   private def finishSheetLoad(
       requestId: Long,
       target: DashSelection,
-      result: Either[LoadFailure, Vector[Point]],
+      outcome: Either[LoadFailure, Vector[Point]],
   ): Unit =
-    val current = sheetStore.state
-    if current.selection == target && current.load == ChartLoad.InFlight(requestId) then
-      val nextLoad = result.fold(ChartLoad.Failed(_), ChartLoad.Ready(_))
-      sheetStore.update(_.copy(load = nextLoad))
+    store.state.finishLoad(requestId, target, outcome).foreach { nextState =>
+      store.update(_ => nextState)
       onChange()
+    }
 
 private[panel] object SheetTracker:
   def apply(
       initial: DashSelection,
       onChange: () => Unit,
-      history: Option[(Room, Gauge, Window, Double) => Future[Either[LoadFailure, Vector[Point]]]] = None,
+      history: Option[HistoryLoader] = None,
       clock: () => Double = () => js.Date.now(),
   )(using ExecutionContext): SheetTracker =
     new SheetTracker(initial, onChange, history, clock)

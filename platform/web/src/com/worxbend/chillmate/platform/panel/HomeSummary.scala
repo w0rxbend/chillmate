@@ -19,11 +19,17 @@ private[panel] object HomeSummary:
       .foldLeft(SummaryAcc.Empty)((acc, room) => acc.add(room, nowMillis))
       .build(rooms.length)
 
+  private final case class RunningMean(sum: Double, count: Int):
+    def add(value: Double): RunningMean = RunningMean(sum + value, count + 1)
+
+    def average: Option[Double] = Option.when(count > 0)(sum / count)
+
+  private object RunningMean:
+    val Empty: RunningMean = RunningMean(0d, 0)
+
   private final case class SummaryAcc(
-      tempSum: Double,
-      tempCount: Int,
-      humiditySum: Double,
-      humidityCount: Int,
+      temperature: RunningMean,
+      humidity: RunningMean,
       warmest: Option[RoomValue],
       coolest: Option[RoomValue],
       live: Int,
@@ -37,20 +43,17 @@ private[panel] object HomeSummary:
         room.value(Gauge.Humidity).fold(withTemp)(withTemp.recordHumidity)
 
     def build(total: Int): HomeSummary =
-      HomeSummary(mean(tempSum, tempCount), mean(humiditySum, humidityCount), warmest, coolest, live, total)
+      HomeSummary(temperature.average, humidity.average, warmest, coolest, live, total)
 
-    private def recordTemperature(room: Room, temperature: Double): SummaryAcc =
+    private def recordTemperature(room: Room, reading: Double): SummaryAcc =
       copy(
-        tempSum = tempSum + temperature,
-        tempCount = tempCount + 1,
-        warmest = if warmest.forall(temperature > _.value) then Some(RoomValue(room, temperature)) else warmest,
-        coolest = if coolest.forall(temperature < _.value) then Some(RoomValue(room, temperature)) else coolest,
+        temperature = temperature.add(reading),
+        warmest = if warmest.forall(reading > _.value) then Some(RoomValue(room, reading)) else warmest,
+        coolest = if coolest.forall(reading < _.value) then Some(RoomValue(room, reading)) else coolest,
       )
 
-    private def recordHumidity(humidity: Double): SummaryAcc =
-      copy(humiditySum = humiditySum + humidity, humidityCount = humidityCount + 1)
-
-    private def mean(sum: Double, count: Int): Option[Double] = Option.when(count > 0)(sum / count)
+    private def recordHumidity(reading: Double): SummaryAcc =
+      copy(humidity = humidity.add(reading))
 
   private object SummaryAcc:
-    val Empty: SummaryAcc = SummaryAcc(0d, 0, 0d, 0, None, None, 0)
+    val Empty: SummaryAcc = SummaryAcc(RunningMean.Empty, RunningMean.Empty, None, None, 0)

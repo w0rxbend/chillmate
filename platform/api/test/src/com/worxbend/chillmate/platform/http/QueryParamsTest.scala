@@ -49,6 +49,24 @@ class QueryParamsTest extends UniTest:
     assert(read("metric") == Right(Map("metric" -> "")))
   }
 
+  test("empty parameter names are rejected without emitting empty FieldError parameter values") {
+    Vector("=1", "&metric=1", "metric=1&", "&", "=", "metric=1&&metric=2").foreach { query =>
+      val body = expectInvalid(read(query), InvalidParam)
+      assert(body.get("errors").isEmpty)
+    }
+
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
+    Vector("=1", "&page_size=1", "page_size=1&").foreach { query =>
+      val body = ApiFixture.expectProblem(server.route(Request.get(s"http://127.0.0.1/v1/hubs?$query")), InvalidParam)
+      assert(body.get("errors").isEmpty)
+    }
+  }
+
+  test("mixed ASCII fast path, percent escapes, and multi-byte UTF-8 decode accurately") {
+    assert(read("metric=abc+1%20%C3%A9😀") == Right(Map("metric" -> "abc+1 é😀")))
+  }
+
   test("invalid UTF-8 escape bytes are rejected in parameter values and names") {
     Vector("metric=%FF", "metric=%C3", "metric=%C0%AF", "%FF=1").foreach { query =>
       val body = expectInvalid(read(query), InvalidParam)

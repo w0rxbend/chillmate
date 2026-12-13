@@ -9,12 +9,20 @@ import com.worxbend.chillmate.platform.dash.SensorCard
 
 import io.worxbend.tui.core.Size
 import io.worxbend.tui.testsupport.Pilot
+import wvlet.uni.http.Http
+import wvlet.uni.http.HttpClientConfig
+import wvlet.uni.http.HttpSyncClient
+import wvlet.uni.http.Request
+import wvlet.uni.http.Response
 import wvlet.uni.test.UniTest
 
+import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import scala.jdk.CollectionConverters.*
 
 class GlyphDashTest extends UniTest:
   test("the screen shows the living-room gauge and r reloads") {
@@ -44,16 +52,18 @@ class GlyphDashTest extends UniTest:
       assert(release.await(5, TimeUnit.SECONDS))
       GlyphDashTest.ready(1)
     )
-    Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
-      pilot.await("loading is drawn")(pilot.screenText.contains("reading hubs"))
-      assert(pilot.screenText.contains("chillmate"))
-      assert(pilot.screenText.contains("reading hubs"))
-      release.countDown()
-      pilot.await("ready state is drawn")(pilot.screenText.contains("hubs/hall-1"))
-      assert(!pilot.screenText.contains("reading hubs"))
-      pilot.pressKey("q")
-      assert(pilot.awaitTermination())
-    }
+    try
+      Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
+        pilot.await("loading is drawn")(pilot.screenText.contains("reading hubs"))
+        assert(pilot.screenText.contains("chillmate"))
+        assert(pilot.screenText.contains("reading hubs"))
+        release.countDown()
+        pilot.await("ready state is drawn")(pilot.screenText.contains("hubs/hall-1"))
+        assert(!pilot.screenText.contains("reading hubs"))
+        pilot.pressKey("q")
+        assert(pilot.awaitTermination())
+      }
+    finally release.countDown()
   }
 
   test("shows Empty state when no hubs are stored") {
@@ -102,18 +112,20 @@ class GlyphDashTest extends UniTest:
         finally firstFinished.countDown()
       else GlyphDashTest.ready(current)
     )
-    Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
-      assert(firstStarted.await(5, TimeUnit.SECONDS))
-      pilot.pressKey("r")
-      pilot.await("the newer reload is drawn")(pilot.screenText.contains("hubs/hall-2"))
-      releaseFirst.countDown()
-      assert(firstFinished.await(5, TimeUnit.SECONDS))
-      pilot.awaitIdle()
-      assert(pilot.screenText.contains("hubs/hall-2"))
-      assert(!pilot.screenText.contains("hubs/hall-1"))
-      pilot.pressKey("q")
-      assert(pilot.awaitTermination())
-    }
+    try
+      Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
+        assert(firstStarted.await(5, TimeUnit.SECONDS))
+        pilot.pressKey("r")
+        pilot.await("the newer reload is drawn")(pilot.screenText.contains("hubs/hall-2"))
+        releaseFirst.countDown()
+        assert(firstFinished.await(5, TimeUnit.SECONDS))
+        pilot.awaitIdle()
+        assert(pilot.screenText.contains("hubs/hall-2"))
+        assert(!pilot.screenText.contains("hubs/hall-1"))
+        pilot.pressKey("q")
+        assert(pilot.awaitTermination())
+      }
+    finally releaseFirst.countDown()
   }
 
   test("a slower earlier defect does not overwrite a newer successful reload") {
@@ -130,18 +142,20 @@ class GlyphDashTest extends UniTest:
         finally firstFinished.countDown()
       else GlyphDashTest.ready(current)
     )
-    Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
-      assert(firstStarted.await(5, TimeUnit.SECONDS))
-      pilot.pressKey("r")
-      pilot.await("the newer reload is drawn")(pilot.screenText.contains("hubs/hall-2"))
-      releaseFirst.countDown()
-      assert(firstFinished.await(5, TimeUnit.SECONDS))
-      pilot.awaitIdle()
-      assert(pilot.screenText.contains("hubs/hall-2"))
-      assert(!pilot.screenText.contains("The dashboard failed with IllegalStateException."))
-      pilot.pressKey("q")
-      assert(pilot.awaitTermination())
-    }
+    try
+      Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
+        assert(firstStarted.await(5, TimeUnit.SECONDS))
+        pilot.pressKey("r")
+        pilot.await("the newer reload is drawn")(pilot.screenText.contains("hubs/hall-2"))
+        releaseFirst.countDown()
+        assert(firstFinished.await(5, TimeUnit.SECONDS))
+        pilot.awaitIdle()
+        assert(pilot.screenText.contains("hubs/hall-2"))
+        assert(!pilot.screenText.contains("The dashboard failed with IllegalStateException."))
+        pilot.pressKey("q")
+        assert(pilot.awaitTermination())
+      }
+    finally releaseFirst.countDown()
   }
 
   test("a failed read stays on the error line") {
@@ -197,14 +211,126 @@ class GlyphDashTest extends UniTest:
         GlyphDashTest.ready(1)
       finally finished.countDown()
     )
-    Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
-      assert(started.await(5, TimeUnit.SECONDS))
-      pilot.await("loading is drawn")(pilot.screenText.contains("reading hubs"))
+    try
+      Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
+        assert(started.await(5, TimeUnit.SECONDS))
+        pilot.await("loading is drawn")(pilot.screenText.contains("reading hubs"))
+        pilot.pressKey("q")
+        assert(pilot.awaitTermination())
+      }
+    finally release.countDown()
+    assert(finished.await(5, TimeUnit.SECONDS))
+  }
+
+  test("an anonymous defect subclass renders its class name instead of blank") {
+    val anonymous = new RuntimeException("anon loader") {}
+    assert(anonymous.getClass.getSimpleName.isEmpty)
+    val app = GlyphDash(() => throw anonymous)
+    Pilot.using(Size(140, 24))(backend => app.runWith(backend)) { pilot =>
+      pilot.await("the anonymous defect is drawn")(
+        pilot.screenText.contains(s"The dashboard failed with ${anonymous.getClass.getName}.")
+      )
       pilot.pressKey("q")
       assert(pilot.awaitTermination())
     }
-    release.countDown()
-    assert(finished.await(5, TimeUnit.SECONDS))
+  }
+
+  test("runForOrigin normalizes trailing slashes, renders HTTP response, and closes HttpSyncClient on exit and error") {
+    val seenUrls = new CopyOnWriteArrayList[String]()
+    val closeCount = new AtomicInteger(0)
+    val hubsJson = """{"hubs":[{"name":"hubs/hall","metrics_url":"http://192.168.1.20/metrics"}]}"""
+    val sensorsJson =
+      """{"sensors":[{"name":"hubs/hall/sensors/living-room","display_name":"living-room","mac":"A4:C1:38:02:83:F4","latest_samples":[""" +
+        """{"name":"hubs/hall/sensors/living-room/samples/1","metric":"mijia_temperature_celsius","value":23.4,"observed_at":"2026-12-03T00:00:00Z","scrape":"hubs/hall/scrapes/1"}""" +
+        """]}]}"""
+
+    val stub = GlyphDashTest.stubClient(
+      request => {
+        val _ = seenUrls.add(request.uri)
+        request.uri match
+          case "http://127.0.0.1:8080/v1/hubs?page_size=100"              => Response.ok.withJsonContent(hubsJson)
+          case "http://127.0.0.1:8080/v1/hubs/hall/sensors?page_size=100" => Response.ok.withJsonContent(sensorsJson)
+          case _                                                          => Response.notFound
+      },
+      () => { val _ = closeCount.incrementAndGet() }
+    )
+
+    GlyphDash.runForOrigin("http://127.0.0.1:8080///", () => stub) { app =>
+      Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
+        pilot.await("rendered hub is drawn")(pilot.screenText.contains("hubs/hall"))
+        assert(pilot.screenText.contains("chillmate"))
+        assert(pilot.screenText.contains("living-room"))
+        assert(pilot.screenText.contains("temperature C"))
+        assert(pilot.screenText.contains("23.4"))
+        assert(closeCount.get() == 0)
+        pilot.pressKey("q")
+        assert(pilot.awaitTermination())
+      }
+    }
+
+    assert(
+      seenUrls.asScala.toVector == Vector(
+        "http://127.0.0.1:8080/v1/hubs?page_size=100",
+        "http://127.0.0.1:8080/v1/hubs/hall/sensors?page_size=100"
+      )
+    )
+    assert(closeCount.get() == 1)
+
+    val errorCloseCount = new AtomicInteger(0)
+    val primary = new IllegalStateException("runner failed")
+    val closeError = new IOException("close failed")
+    val failingStub = GlyphDashTest.stubClient(
+      _ => Response.ok.withJsonContent("""{"hubs":[]}"""),
+      () => {
+        val _ = errorCloseCount.incrementAndGet()
+        throw closeError
+      }
+    )
+    val thrown =
+      try
+        GlyphDash.runForOrigin("http://127.0.0.1:8080", () => failingStub)(_ => throw primary)
+        None
+      catch case err: Throwable => Some(err)
+    assert(thrown.contains(primary))
+    assert(errorCloseCount.get() == 1)
+    assert(primary.getSuppressed.toVector == Vector(closeError))
+  }
+
+  test("runForOrigin quits immediately during an in-flight HTTP load and closes HttpSyncClient after the load finishes") {
+    val started = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val closed = new CountDownLatch(1)
+    val closeCount = new AtomicInteger(0)
+    val closedDuringSend = new AtomicBoolean(false)
+
+    val stub = GlyphDashTest.stubClient(
+      _ => {
+        started.countDown()
+        assert(release.await(5, TimeUnit.SECONDS))
+        if closeCount.get() > 0 then closedDuringSend.set(true)
+        Response.ok.withJsonContent("""{"hubs":[]}""")
+      },
+      () => {
+        val _ = closeCount.incrementAndGet()
+        closed.countDown()
+      }
+    )
+
+    try
+      GlyphDash.runForOrigin("http://127.0.0.1:8080", () => stub) { app =>
+        Pilot.using(Size(80, 24))(backend => app.runWith(backend)) { pilot =>
+          assert(started.await(5, TimeUnit.SECONDS))
+          pilot.await("loading is drawn")(pilot.screenText.contains("reading hubs"))
+          pilot.pressKey("q")
+          assert(pilot.awaitTermination())
+        }
+      }
+      assert(closeCount.get() == 0)
+    finally release.countDown()
+
+    assert(closed.await(5, TimeUnit.SECONDS))
+    assert(!closedDuringSend.get())
+    assert(closeCount.get() == 1)
   }
 
   extension (pilot: Pilot)
@@ -226,6 +352,15 @@ object GlyphDashTest:
     )
     val hub = HubCard(hubName(s"hubs/hall-$generation"), "http://192.168.1.20/metrics", Vector(card))
     DashView.Ready(Vector(hub), false)
+
+  def stubClient(handler: Request => Response, onClose: () => Unit): HttpSyncClient =
+    new HttpSyncClient:
+      override def config: HttpClientConfig = Http.client.noRetry
+      override def send(request: Request): Response = handler(request)
+      override def noRetry: HttpSyncClient = this
+      override def withMaxRetry(maxRetry: Int): HttpSyncClient = this
+      override def withConfig(newConfig: HttpClientConfig): HttpSyncClient = this
+      override def close(): Unit = onClose()
 
   private def hubName(raw: String): HubName =
     HubName.from(raw).getOrElse(throw IllegalArgumentException(s"$raw is not a hub name"))

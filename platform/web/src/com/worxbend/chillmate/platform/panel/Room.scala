@@ -6,6 +6,8 @@ import scala.scalajs.js
 private[panel] opaque type RoomId = String
 
 private[panel] object RoomId:
+  given Ordering[RoomId] = Ordering.String
+
   def apply(name: String): RoomId = name
 
   extension (id: RoomId) def value: String = id

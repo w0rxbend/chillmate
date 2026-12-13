@@ -1,6 +1,5 @@
 package com.worxbend.chillmate.platform.domain
 
-import java.util.Arrays
 import java.util.Objects
 
 /** A claimed idempotency key. The status and body stay empty until the first answer is saved. */
@@ -10,19 +9,28 @@ final case class StoredKey(
     contentType: Option[String],
     body: Option[Array[Byte]],
 ):
+  require(StoredKey.hasNonNullBody(body), "StoredKey body must not be null or contain null.")
   require(
     StoredKey.isValidState(status, contentType, body),
     "StoredKey status and body must both be defined or both empty, and contentType requires a completed response.",
   )
 
-  def isInFlight: Boolean = status.isEmpty
+  val state: StoredKey.State =
+    (status, body) match
+      case (Some(code), Some(bytes)) => StoredKey.State.Completed(code, contentType, bytes)
+      case (None, None)              => StoredKey.State.InFlight
+      case (Some(_), None) | (None, Some(_)) =>
+        throw IllegalStateException("StoredKey status and body must both be defined or both empty.")
+
+  def isInFlight: Boolean = state == StoredKey.State.InFlight
 
   def claimFor(request: RequestFingerprint): IdempotencyClaim =
     if !fingerprint.matches(request) then IdempotencyClaim.Mismatch
     else
-      (status, body) match
-        case (Some(code), Some(bytes)) => IdempotencyClaim.Replay(code, contentType, bytes)
-        case _                         => IdempotencyClaim.InFlight
+      state match
+        case StoredKey.State.InFlight => IdempotencyClaim.InFlight
+        case StoredKey.State.Completed(code, mediaType, bytes) =>
+          IdempotencyClaim.Replay(code, mediaType, bytes)
 
   def completed(write: IdempotencyWrite): StoredKey =
     copy(status = Some(write.status), contentType = write.contentType, body = Some(write.body))
@@ -33,16 +41,37 @@ final case class StoredKey(
         fingerprint == that.fingerprint &&
         status == that.status &&
         contentType == that.contentType &&
-        StoredKey.sameBody(body, that.body)
+        ByteValues.sameOption(body, that.body)
       case _ => false
 
   override def hashCode(): Int =
     var h = Objects.hashCode(fingerprint)
     h = 31 * h + Objects.hashCode(status)
     h = 31 * h + Objects.hashCode(contentType)
-    31 * h + body.fold(0)(Arrays.hashCode)
+    31 * h + ByteValues.hashOption(body)
 
 object StoredKey:
+  sealed trait State
+
+  object State:
+    case object InFlight extends State
+
+    final case class Completed(status: Int, contentType: Option[String], body: Array[Byte]) extends State:
+      require(body != null, "StoredKey.State.Completed body must not be null.")
+
+      override def equals(other: Any): Boolean =
+        other match
+          case that: Completed =>
+            status == that.status &&
+            contentType == that.contentType &&
+            ByteValues.same(body, that.body)
+          case _ => false
+
+      override def hashCode(): Int =
+        var h = status
+        h = 31 * h + Objects.hashCode(contentType)
+        31 * h + ByteValues.hash(body)
+
   def inFlight(fingerprint: RequestFingerprint): StoredKey =
     StoredKey(fingerprint, None, None, None)
 
@@ -52,13 +81,12 @@ object StoredKey:
       contentType: Option[String],
       body: Option[Array[Byte]],
   ): Option[StoredKey] =
-    Option.when(isValidState(status, contentType, body))(StoredKey(fingerprint, status, contentType, body))
+    Option.when(hasNonNullBody(body) && isValidState(status, contentType, body))(
+      StoredKey(fingerprint, status, contentType, body)
+    )
+
+  private def hasNonNullBody(body: Option[Array[Byte]]): Boolean =
+    body != null && body.forall(_ != null)
 
   private def isValidState(status: Option[Int], contentType: Option[String], body: Option[Array[Byte]]): Boolean =
     status.isDefined == body.isDefined && (status.isDefined || contentType.isEmpty)
-
-  private def sameBody(left: Option[Array[Byte]], right: Option[Array[Byte]]): Boolean =
-    (left, right) match
-      case (None, None)       => true
-      case (Some(a), Some(b)) => Arrays.equals(a, b)
-      case _                  => false

@@ -11,7 +11,7 @@ import com.worxbend.chillmate.platform.domain.SampleRecord
 import com.worxbend.chillmate.platform.domain.ScrapeKey
 import com.worxbend.chillmate.platform.domain.ScrapeRecord
 import com.worxbend.chillmate.platform.domain.SensorId
-import com.worxbend.chillmate.platform.store.ReadingStore
+import com.worxbend.chillmate.platform.store.CursorStore
 
 import java.time.Clock
 import wvlet.uni.http.Response
@@ -21,7 +21,7 @@ import wvlet.uni.json.JSON.JSONString
 import wvlet.uni.json.JSON.JSONValue
 
 /** Page tokens: each one names a stored cursor, and a cursor is good only for the list that issued it. */
-final class Paging(store: ReadingStore, ids: IdSource, clock: Clock):
+final class Paging(store: CursorStore, ids: IdSource, clock: Clock):
   /** The last sort key of the previous page, or None for the first page. */
   def resolveCursor(token: Option[String], listing: Listing, requestId: String): Either[Response, Option[String]] =
     token match
@@ -31,15 +31,21 @@ final class Paging(store: ReadingStore, ids: IdSource, clock: Clock):
         store.findCursor(value) match
           case None => Left(Problems.badPageToken(requestId))
           case Some(cursor) if cursor.listName != listing.name || cursor.fingerprint != listing.fingerprint =>
-            val detail = "page_token does not match this list."
-            Left(Problems.invalid(requestId, detail, Problems.field(detail, WireParams.PageToken)))
+            Left(Problems.invalidParameter(requestId, WireParams.PageToken, "page_token does not match this list."))
           case Some(cursor) => Right(Some(cursor.sortKey))
+
+  /** Resolves a page token for `listing` and decodes the stored sort key into a typed cursor. */
+  def resolveKey[A](token: Option[String], listing: Listing, requestId: String)(
+      decode: (Option[String], String) => Either[Response, Option[A]]
+  ): Either[Response, Option[A]] =
+    resolveCursor(token, listing, requestId).flatMap(rawKey => decode(rawKey, requestId))
 
   /** Slices one page from `rows` (one lookahead row signals another page), persists the next cursor if needed, and encodes the list response. */
   def issuePageResponse[A](rows: Vector[A], pageSize: Int, listing: Listing)(
       sortKey: A => String,
       encode: A => JSONValue,
   ): Response =
+    require(pageSize > 0, s"pageSize must be positive, got $pageSize.")
     val hasNext = rows.length > pageSize
     val kept = if hasNext then rows.take(pageSize) else rows
     val token =
@@ -93,10 +99,10 @@ object Paging:
     pageSize(query.get(WireParams.PageSize), requestId).map(size => PageRequest(size, query.get(WireParams.PageToken)))
 
   def sampleSortKey(row: SampleRecord): String =
-    Vector(TimeText.write(row.observedAt), row.metric, row.sampleId.value).mkString(Separator)
+    s"${TimeText.write(row.observedAt)}$Separator${row.metric}$Separator${row.sampleId.value}"
 
   def scrapeSortKey(row: ScrapeRecord): String =
-    Vector(TimeText.write(row.startedAt), row.scrapeId.value).mkString(Separator)
+    s"${TimeText.write(row.startedAt)}$Separator${row.scrapeId.value}"
 
   def hubKey(raw: Option[String], requestId: String): Either[Response, Option[HubId]] =
     decodeKey(raw, requestId)(HubId.from)
@@ -144,8 +150,7 @@ object Paging:
         val parsed = text.toIntOption.getOrElse(MaxPageSize)
         Right(if parsed == 0 then DefaultPageSize else math.min(parsed, MaxPageSize))
       case Some(_) =>
-        val error = Problems.field(Problems.PageSizeDetail, WireParams.PageSize)
-        Left(Problems.invalid(requestId, Problems.PageSizeDetail, error))
+        Left(Problems.invalidParameter(requestId, WireParams.PageSize, Problems.PageSizeDetail))
 
   private def optionalJsonString(value: Option[String]): JSONValue =
     value.fold[JSONValue](JSONNull())(JSONString(_))

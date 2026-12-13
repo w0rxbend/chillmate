@@ -21,17 +21,15 @@ private[http] final class TelemetryHandlers(
     idempotency: Idempotency,
 ):
   def scrapeHub(id: HubId, request: Request, requestId: String): Response =
-    idempotency.withKey(request, requestId) { key =>
+    idempotency.withKeyOutcome(request, requestId) { (key, buffered) =>
       val validated = for
-        _ <- QueryParams.read(request, Set.empty, requestId)
-        _ <- RequestArguments.emptyScrapeBody(request, requestId)
+        _ <- QueryParams.read(buffered, Set.empty, requestId)
+        _ <- RequestArguments.emptyScrapeBody(buffered, requestId)
         hub <- store.findHub(id).toRight(Problems.notFound(requestId))
       yield hub
       validated match
-        case Left(problem) =>
-          idempotency.complete(key, problem)
-          problem
-        case Right(hub) => storeScrape(hub, key, requestId)
+        case Left(problem) => KeyOutcome.Cache(problem)
+        case Right(hub)    => storeScrape(hub, key, requestId)
     }
 
   def listSensors(hub: HubId, request: Request, requestId: String): Response =
@@ -40,8 +38,7 @@ private[http] final class TelemetryHandlers(
       query <- QueryParams.read(request, Paging.Params, requestId)
       page <- Paging.pageRequest(query, requestId)
       _ <- requireHub(hub, requestId)
-      rawKey <- paging.resolveCursor(page.token, listing, requestId)
-      after <- Paging.sensorKey(rawKey, requestId)
+      after <- paging.resolveKey(page.token, listing, requestId)(Paging.sensorKey)
     yield
       val rows = store.listSensors(hub, after, page.size + 1)
       val pageSensors = rows.take(page.size)
@@ -84,8 +81,7 @@ private[http] final class TelemetryHandlers(
       query <- QueryParams.read(request, Paging.Params, requestId)
       page <- Paging.pageRequest(query, requestId)
       _ <- requireHub(hub, requestId)
-      rawKey <- paging.resolveCursor(page.token, listing, requestId)
-      after <- Paging.scrapeKey(rawKey, requestId)
+      after <- paging.resolveKey(page.token, listing, requestId)(Paging.scrapeKey)
     yield
       val rows = store.listScrapes(hub, after, page.size + 1)
       paging.issuePageResponse(rows, page.size, listing)(Paging.scrapeSortKey, WireJson.scrape)
@@ -102,29 +98,20 @@ private[http] final class TelemetryHandlers(
   /** A stored scrape completes the key in the same transaction; missing hubs cache 404;
     * transient rejections release it for retry.
     */
-  private def storeScrape(hub: HubRecord, key: Option[String], requestId: String): Response =
+  private def storeScrape(hub: HubRecord, key: Option[String], requestId: String): KeyOutcome =
     val writer = key.map(value => (saved: ScrapeRecord) => Idempotency.snapshot(value, createdScrape(hub.id, saved)))
     scrapes.scrape(hub, writer) match
-      case ScrapeAttempt.Stored(saved) => createdScrape(hub.id, saved)
-      case ScrapeAttempt.MissingHub =>
-        val problem = Problems.notFound(requestId)
-        idempotency.complete(key, problem)
-        problem
-      case ScrapeAttempt.Shed =>
-        idempotency.abandonKey(key)
-        Problems.shed(requestId)
-      case ScrapeAttempt.Open =>
-        idempotency.abandonKey(key)
-        Problems.paused(requestId)
+      case ScrapeAttempt.Stored(saved) => KeyOutcome.Persisted(createdScrape(hub.id, saved))
+      case ScrapeAttempt.MissingHub    => KeyOutcome.Cache(Problems.notFound(requestId))
+      case ScrapeAttempt.Shed          => KeyOutcome.Release(Problems.shed(requestId))
+      case ScrapeAttempt.Open          => KeyOutcome.Release(Problems.paused(requestId))
 
   private def samplePage(query: SampleQuery, page: PageRequest, requestId: String): Either[Response, Response] =
     val listing = Paging.samples(query)
-    for
-      rawKey <- paging.resolveCursor(page.token, listing, requestId)
-      after <- Paging.sampleKey(rawKey, requestId)
-    yield
+    paging.resolveKey(page.token, listing, requestId)(Paging.sampleKey).map { after =>
       val rows = store.listSamples(query.copy(after = after))
       paging.issuePageResponse(rows, page.size, listing)(Paging.sampleSortKey, WireJson.sample)
+    }
 
   private def createdScrape(hub: HubId, scrape: ScrapeRecord): Response =
     Response.created

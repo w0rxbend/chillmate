@@ -95,6 +95,16 @@ class ScrapeRowTest extends UniTest:
   }
 
   test("ScrapeFailure.isValidStatus, ScrapeOutcome guards, and smart constructors enforce invariants") {
+    assert(ScrapeFailure.isUpstreamErrorStatus(100))
+    assert(ScrapeFailure.isUpstreamErrorStatus(199))
+    assert(ScrapeFailure.isUpstreamErrorStatus(201))
+    assert(ScrapeFailure.isUpstreamErrorStatus(599))
+    assert(!ScrapeFailure.isUpstreamErrorStatus(-1))
+    assert(!ScrapeFailure.isUpstreamErrorStatus(0))
+    assert(!ScrapeFailure.isUpstreamErrorStatus(99))
+    assert(!ScrapeFailure.isUpstreamErrorStatus(200))
+    assert(!ScrapeFailure.isUpstreamErrorStatus(600))
+
     assert(ScrapeFailure.UpstreamStatus.isValidStatus(Some(100)))
     assert(ScrapeFailure.UpstreamStatus.isValidStatus(Some(199)))
     assert(ScrapeFailure.UpstreamStatus.isValidStatus(Some(201)))

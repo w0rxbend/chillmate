@@ -203,18 +203,17 @@ class RouteTest extends UniTest:
       method <- methods
     do
       val resolved = route.resolve(method)
-      if route.isAllowed(method) then assert(resolved.isInstanceOf[RouteResolution.Matched])
+      if route.isAllowed(method) then
+        resolved match
+          case RouteResolution.Matched(_) => ()
+          case other                      => fail(s"Expected Matched, got $other.")
       else assert(resolved == RouteResolution.MethodNotAllowed(route.allow))
   }
 
-  test("hub CRUD, read routes, sample window filtering, and Cache-Control immutable contract") {
-    val clock = new MutableClock(ApiFixture.When)
+  test("create and get hub echo valid X-Request-Id, replace invalid X-Request-Id, and stamp no-store") {
     val ids = new SequenceIds
-    val store = new MemoryReadingStore(ids)
-    val fetcher = new ScriptedFetcher(Reply.text(ApiFixture.LivingRoom), Reply.text(ApiFixture.TemperatureLine))
-    val server = ApiFixture.platform(store, ids, new PrometheusTextParser(), fetcher, clock)
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
 
-    // Create hub with valid X-Request-Id echo.
     val createResp = server.route(
       ApiFixture.createHubRequest("http://127.0.0.1", "hall").setHeader("X-Request-Id", "req-custom-0001")
     )
@@ -223,7 +222,6 @@ class RouteTest extends UniTest:
     assert(createResp.header("Cache-Control") == Some("no-store"))
     assert(createResp.header("X-Request-Id") == Some("req-custom-0001"))
 
-    // GET hub returns exact fields and replaces invalid X-Request-Id.
     val getHubResp = server.route(Request.get("http://127.0.0.1/v1/hubs/hall").setHeader("X-Request-Id", "bad id!"))
     assert(getHubResp.statusCode == 200)
     assert(getHubResp.header("Cache-Control") == Some("no-store"))
@@ -233,8 +231,14 @@ class RouteTest extends UniTest:
     assert(ApiFixture.stringField(hubBody, "metrics_url") == "http://127.0.0.1/metrics")
     assert(ApiFixture.stringField(hubBody, "create_time") == "2026-12-02T15:00:00Z")
     assert(ApiFixture.stringField(hubBody, "update_time") == "2026-12-02T15:00:00Z")
+  }
 
-    // PATCH with update_mask=* advances update_time; empty mask is a no-op; bad mask is 400; missing hub is 404.
+  test("patch hub updates under wildcard mask, treats empty mask as no-op, and rejects bad mask, bad url, or missing hub") {
+    val clock = new MutableClock(ApiFixture.When)
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher(), clock)
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+
     clock.set(ApiFixture.When.plusSeconds(30))
     val patchedStar = server.route(
       Request
@@ -298,20 +302,20 @@ class RouteTest extends UniTest:
       server.route(Request.patch("http://127.0.0.1/v1/hubs/missing").withJsonContent("""{}""")),
       NotFound,
     )
+  }
 
-    // Scrape twice at distinct timestamps so window filtering can distinguish inclusive start / exclusive end.
-    clock.set(ApiFixture.When.plusSeconds(60))
-    val firstScrape = server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape"))
-    assert(firstScrape.statusCode == 201)
-    assert(firstScrape.header("Cache-Control") == Some("no-store"))
-    val firstScrapeLocation = firstScrape.header("Location").getOrElse(fail("Missing scrape Location."))
+  test("scrape and read routes return scrape and sensor details with no-store and 404 for missing scrape") {
+    val ids = new SequenceIds
+    val fetcher = new ScriptedFetcher(Reply.text(ApiFixture.LivingRoom))
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), fetcher)
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
 
-    clock.set(ApiFixture.When.plusSeconds(120))
-    val secondScrape = server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape"))
-    assert(secondScrape.statusCode == 201)
+    val scrapeResp = server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape"))
+    assert(scrapeResp.statusCode == 201)
+    assert(scrapeResp.header("Cache-Control") == Some("no-store"))
+    val scrapeLocation = scrapeResp.header("Location").getOrElse(fail("Missing scrape Location."))
 
-    // GET single scrape returns 200 with Cache-Control: no-store; missing scrape returns 404.
-    val getScrape = server.route(Request.get(s"http://127.0.0.1$firstScrapeLocation"))
+    val getScrape = server.route(Request.get(s"http://127.0.0.1$scrapeLocation"))
     assert(getScrape.statusCode == 200)
     assert(getScrape.header("Cache-Control") == Some("no-store"))
     val scrapeJson = ApiFixture.json(getScrape)
@@ -324,7 +328,6 @@ class RouteTest extends UniTest:
       NotFound,
     )
 
-    // GET single sensor returns display_name, mac, latest_samples with Cache-Control: no-store.
     val getSensor = server.route(Request.get("http://127.0.0.1/v1/hubs/hall/sensors/living-room"))
     assert(getSensor.statusCode == 200)
     assert(getSensor.header("Cache-Control") == Some("no-store"))
@@ -333,8 +336,20 @@ class RouteTest extends UniTest:
     assert(ApiFixture.stringField(sensorJson, "display_name") == "living-room")
     assert(ApiFixture.stringField(sensorJson, "mac") == "A4:C1:38:02:83:F4")
     assert(ApiFixture.arrayField(sensorJson, "latest_samples").length == 6)
+  }
 
-    // GET samples filtered by metric and [interval_start, interval_end) window.
+  test("sample window filtering enforces half-open bounds, reversed-window 400, and immutable Cache-Control on found samples") {
+    val clock = new MutableClock(ApiFixture.When)
+    val ids = new SequenceIds
+    val fetcher = new ScriptedFetcher(Reply.text(ApiFixture.LivingRoom), Reply.text(ApiFixture.TemperatureLine))
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), fetcher, clock)
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+
+    clock.set(ApiFixture.When.plusSeconds(60))
+    assert(server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape")).statusCode == 201)
+    clock.set(ApiFixture.When.plusSeconds(120))
+    assert(server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape")).statusCode == 201)
+
     val filteredSamples = server.route(
       Request.get(
         "http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples?metric=mijia_temperature_celsius&interval_start=2026-12-02T15:01:00Z&interval_end=2026-12-02T15:02:00Z"
@@ -344,12 +359,13 @@ class RouteTest extends UniTest:
     assert(filteredSamples.header("Cache-Control") == Some("no-store"))
     val sampleRows = ApiFixture.arrayField(ApiFixture.json(filteredSamples), "samples")
     assert(sampleRows.length == 1)
-    val sampleObj = sampleRows.head.asInstanceOf[JSON.JSONObject]
+    val sampleObj = sampleRows.headOption match
+      case Some(obj: JSON.JSONObject) => obj
+      case other                      => fail(s"Expected sample JSON object, got $other.")
     val sampleName = ApiFixture.stringField(sampleObj, "name")
     assert(ApiFixture.stringField(sampleObj, "metric") == "mijia_temperature_celsius")
     assert(ApiFixture.stringField(sampleObj, "observed_at") == "2026-12-02T15:01:00Z")
 
-    // Reversed interval_end < interval_start returns 400.
     val reversedWindow = server.route(
       Request.get(
         "http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples?interval_start=2026-12-02T15:02:00Z&interval_end=2026-12-02T15:01:00Z"
@@ -369,18 +385,23 @@ class RouteTest extends UniTest:
     )
     assert(ApiFixture.stringField(reversedErr, "parameter") == "interval_end")
 
-    // GET single sample returns 200 with Cache-Control: private, max-age=31536000, immutable.
     val getSample = server.route(Request.get(s"http://127.0.0.1/v1/$sampleName"))
     assert(getSample.statusCode == 200)
     assert(getSample.header("Cache-Control") == Some("private, max-age=31536000, immutable"))
     assert(ApiFixture.stringField(ApiFixture.json(getSample), "name") == sampleName)
 
-    // Missing sample returns 404 with Cache-Control: no-store (never immutable).
     val missingSample =
       server.route(Request.get("http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples/99999999999999999999"))
     ApiFixture.assertProblem(missingSample, NotFound)
+  }
 
-    // DELETE hub: force=false blocked, force=maybe invalid, force=true cascades with 204, repeated delete is 404.
+  test("delete hub enforces force precondition, rejects invalid force, cascades with force=true, and deletes empty hubs") {
+    val ids = new SequenceIds
+    val fetcher = new ScriptedFetcher(Reply.text(ApiFixture.TemperatureLine))
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), fetcher)
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+    assert(server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape")).statusCode == 201)
+
     val blockedDelete = server.route(Request.delete("http://127.0.0.1/v1/hubs/hall?force=false"))
     ApiFixture.assertProblem(
       blockedDelete,
@@ -407,7 +428,34 @@ class RouteTest extends UniTest:
     assert(cascadeDelete.header("Cache-Control") == Some("no-store"))
     ApiFixture.assertProblem(server.route(Request.delete("http://127.0.0.1/v1/hubs/hall")), NotFound)
 
-    // Empty hub deletes cleanly without force=true.
     assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "empty")).statusCode == 201)
     assert(server.route(Request.delete("http://127.0.0.1/v1/hubs/empty")).statusCode == 204)
+  }
+
+  test("Route.normalizePath enforces RFC 3986 authority delimiters and underHub guards scrape suffix") {
+    assert(Route.normalizePath("http://127.0.0.1?x=/v1/hubs") == "/")
+    assert(Route.normalizePath("http://127.0.0.1#/v1/hubs") == "/")
+    assert(Route.normalizePath("https://127.0.0.1") == "/")
+    assert(Route.normalizePath("http://127.0.0.1/v1/hubs?hub_id=hall") == "/v1/hubs")
+    assert(Route.normalizePath("http://127.0.0.1/v1/hubs#section") == "/v1/hubs")
+    assert(Route.normalizePath("http://127.0.0.1/v1/hubs/hall%3Ascrape?a=1#b") == "/v1/hubs/hall:scrape")
+    assert(Route.normalizePath("/v1/hubs/hall%3ascrape") == "/v1/hubs/hall:scrape")
+
+    assert(Route.of("http://127.0.0.1?x=/v1/hubs").isEmpty)
+    assert(Route.of("http://127.0.0.1#/v1/hubs").isEmpty)
+    assert(Route.of("http://127.0.0.1").isEmpty)
+    assert(Route.of("http://127.0.0.1/v1/hubs?hub_id=hall") == Some(Route.Hubs))
+    assert(Route.of("http://127.0.0.1/v1/hubs#frag") == Some(Route.Hubs))
+    assert(Route.of("http://127.0.0.1/v1/hubs/a") == Some(Route.Hub("a")))
+    assert(Route.of("/v1/hubs/hall/sensors/foo:scrape") == Some(Route.Sensor("hall", "foo:scrape")))
+
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
+    ApiFixture.assertProblem(server.route(Request.get("http://127.0.0.1?x=/v1/hubs")), NotFound)
+    ApiFixture.assertProblem(server.route(Request.get("http://127.0.0.1#/v1/hubs")), NotFound)
+
+    assert(Route.Hubs.allow == "GET, POST")
+    assert(Route.Hub("hall").allow == "GET, PATCH, DELETE")
+    assert(Route.Scrape("hall").allow == "POST")
+    assert(Route.Sensors("hall").allow == "GET")
   }

@@ -10,20 +10,9 @@ import com.worxbend.chillmate.platform.config.ServerConfig
 import com.worxbend.chillmate.platform.domain.DeletePolicy
 import com.worxbend.chillmate.platform.domain.DeleteResult
 import com.worxbend.chillmate.platform.domain.HubId
-import com.worxbend.chillmate.platform.domain.HubInsertError
-import com.worxbend.chillmate.platform.domain.HubRecord
 import com.worxbend.chillmate.platform.domain.IdempotencyClaim
 import com.worxbend.chillmate.platform.domain.IdempotencyRequest
 import com.worxbend.chillmate.platform.domain.IdempotencyWrite
-import com.worxbend.chillmate.platform.domain.PageCursor
-import com.worxbend.chillmate.platform.domain.ResourceId
-import com.worxbend.chillmate.platform.domain.SampleQuery
-import com.worxbend.chillmate.platform.domain.SampleRecord
-import com.worxbend.chillmate.platform.domain.ScrapeCommit
-import com.worxbend.chillmate.platform.domain.ScrapeKey
-import com.worxbend.chillmate.platform.domain.ScrapeRecord
-import com.worxbend.chillmate.platform.domain.SensorId
-import com.worxbend.chillmate.platform.domain.SensorRecord
 import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.parse.ExpositionParser
 import com.worxbend.chillmate.platform.parse.ParseOutcome
@@ -35,11 +24,13 @@ import com.worxbend.chillmate.platform.scrape.MetricsFetcher
 import com.worxbend.chillmate.platform.scrape.ReadBody
 import com.worxbend.chillmate.platform.scrape.RetriableHubError
 import com.worxbend.chillmate.platform.scrape.ScrapeService
+import com.worxbend.chillmate.platform.store.IdempotencyStore
 import com.worxbend.chillmate.platform.store.MemoryReadingStore
-import com.worxbend.chillmate.platform.store.ReadingStore
 
+import java.io.ByteArrayInputStream
+import java.io.FilterInputStream
+import java.nio.charset.StandardCharsets
 import java.time.Duration
-import java.time.Instant
 import java.util.Arrays
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -702,6 +693,164 @@ class IdempotencyTest extends UniTest:
     assert(scrapes.lastExposition(hall).isEmpty)
   }
 
+  test("Idempotency normalizes %3A and absolute-form paths in fingerprint so canonical retries replay") {
+    val calls = new AtomicInteger(0)
+    val fetcher = new MetricsFetcher:
+      def fetch(url: String): ReadBody =
+        calls.incrementAndGet()
+        ReadBody.Text(ApiFixture.TemperatureLine)
+    val ids = new SequenceIds
+    val store = new MemoryReadingStore(ids)
+    val server = ApiFixture.platform(store, ids, new PrometheusTextParser(), fetcher)
+    assert(server.route(createHub("hall", None)).statusCode == 201)
+
+    val first = server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape").setHeader("Idempotency-Key", FirstKey))
+    assert(first.statusCode == 201)
+    assert(calls.get() == 1)
+
+    val variants = Vector(
+      Request.post("http://127.0.0.1/v1/hubs/hall%3Ascrape").setHeader("Idempotency-Key", FirstKey),
+      Request.post("/v1/hubs/hall%3ascrape").setHeader("Idempotency-Key", FirstKey),
+      Request.post("HTTP://127.0.0.1:8080/v1/hubs/hall:scrape").setHeader("Idempotency-Key", FirstKey),
+    )
+    variants.foreach { retry =>
+      val replayed = server.route(retry)
+      assert(replayed.statusCode == 201)
+      assert(replayed.header("Location") == first.header("Location"))
+      assert(sameBytes(first, replayed))
+    }
+    assert(calls.get() == 1)
+
+    // Reverse direction: initial %3A-encoded scrape replays when retried with canonical :scrape path.
+    val encodedFirst = server.route(Request.post("http://127.0.0.1/v1/hubs/hall%3Ascrape").setHeader("Idempotency-Key", SecondKey))
+    assert(encodedFirst.statusCode == 201)
+    assert(calls.get() == 2)
+    val canonicalReplay = server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape").setHeader("Idempotency-Key", SecondKey))
+    assert(canonicalReplay.statusCode == 201)
+    assert(canonicalReplay.header("Location") == encodedFirst.header("Location"))
+    assert(sameBytes(encodedFirst, canonicalReplay))
+    assert(calls.get() == 2)
+  }
+
+  test("Idempotency checks key syntax before body size, rejects >4096 bytes before claiming, and buffers StreamContent") {
+    final class CountingStream(bytes: Array[Byte]) extends FilterInputStream(new ByteArrayInputStream(bytes)):
+      val bytesRead = new AtomicInteger(0)
+      val closed = new AtomicBoolean(false)
+
+      override def read(): Int =
+        val next = super.read()
+        if next >= 0 then
+          val _ = bytesRead.incrementAndGet()
+        next
+
+      override def read(buffer: Array[Byte], off: Int, len: Int): Int =
+        val count = super.read(buffer, off, len)
+        if count > 0 then
+          val _ = bytesRead.addAndGet(count)
+        count
+
+      override def close(): Unit =
+        closed.set(true)
+        super.close()
+
+    val ids = new SequenceIds
+    val store = new MemoryReadingStore(ids)
+    val claims = new AtomicInteger(0)
+    val observingStore = new IdempotencyStore:
+      def claimIdempotency(request: IdempotencyRequest): IdempotencyClaim =
+        val _ = claims.incrementAndGet()
+        store.claimIdempotency(request)
+      def abandonIdempotency(key: String): Unit = store.abandonIdempotency(key)
+      def completeIdempotency(write: IdempotencyWrite): Unit = store.completeIdempotency(write)
+    val idempotency = new Idempotency(observingStore, ApiFixture.clock)
+
+    // Invalid key returns 400 before reading the stream or claiming.
+    val unreadStream = new CountingStream(Array.fill[Byte](8192)('z'.toByte))
+    val badKeyReq = Request
+      .post("http://127.0.0.1/v1/hubs?hub_id=hall")
+      .setHeader("Idempotency-Key", "NOT-A-UUID")
+      .withContent(HttpContent.stream(unreadStream, -1L, Some(ContentType.ApplicationJson)))
+    assert(idempotency.withKeyOutcome(badKeyReq, "req-bad-key")((_, _) => fail("should not run")).statusCode == 400)
+    assert(unreadStream.bytesRead.get() == 0)
+    assert(claims.get() == 0)
+
+    // Valid key with oversized StreamContent returns 413 after reading at most MaxRequestBodyBytes + 1, closes stream, and does not claim.
+    val overStream = new CountingStream(Array.fill[Byte](16_384)('a'.toByte))
+    val overReq = Request
+      .post("http://127.0.0.1/v1/hubs?hub_id=hall")
+      .setHeader("Idempotency-Key", FirstKey)
+      .withContent(HttpContent.stream(overStream, -1L, Some(ContentType.ApplicationJson)))
+    val payloadResp = idempotency.withKeyOutcome(overReq, "req-over")((_, _) => fail("should not run"))
+    ApiFixture.assertProblem(
+      payloadResp,
+      ProblemShape(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        "payload-too-large",
+        "Payload too large",
+        "The request body must be at most 4096 bytes.",
+      ),
+      requireNoStore = false,
+    )
+    assert(overStream.bytesRead.get() == JsonBodyReader.MaxRequestBodyBytes + 1)
+    assert(overStream.closed.get())
+    assert(claims.get() == 0)
+
+    // Valid key with single-use StreamContent on createHub and scrapeHub works cleanly and replays.
+    val server = ApiFixture.platform(store, ids, new PrometheusTextParser(), TemperatureHub)
+    val createBytes = """{"metrics_url":"http://127.0.0.1/metrics"}""".getBytes(StandardCharsets.UTF_8)
+    val createStream = new CountingStream(createBytes)
+    val createStreamReq = Request
+      .post("http://127.0.0.1/v1/hubs?hub_id=hall")
+      .setHeader("Idempotency-Key", FirstKey)
+      .withContent(HttpContent.stream(createStream, -1L, Some(ContentType.ApplicationJson)))
+    val created = server.route(createStreamReq)
+    assert(created.statusCode == 201)
+    assert(createStream.closed.get())
+    assert(createStream.bytesRead.get() == createBytes.length)
+    val replayedCreate = server.route(createHub("hall", Some(FirstKey)))
+    assert(replayedCreate.statusCode == 201)
+    assert(sameBytes(created, replayedCreate))
+
+    val scrapeStream = new CountingStream("{}".getBytes(StandardCharsets.UTF_8))
+    val scrapeStreamReq = Request
+      .post("http://127.0.0.1/v1/hubs/hall:scrape")
+      .setHeader("Idempotency-Key", SecondKey)
+      .withContent(HttpContent.stream(scrapeStream, -1L, Some(ContentType.ApplicationJson)))
+    val scraped = server.route(scrapeStreamReq)
+    assert(scraped.statusCode == 201)
+    assert(scrapeStream.closed.get())
+    assert(scrapeStream.bytesRead.get() == 2)
+  }
+
+  test("Idempotency.withKeyOutcome settles Cache, Release, and Persisted outcomes deterministically") {
+    val ids = new SequenceIds
+    val store = new MemoryReadingStore(ids)
+    val idempotency = new Idempotency(store, ApiFixture.clock)
+
+    // Release abandons key so the next call runs again.
+    val releaseReq = createHub("rel", Some(FirstKey))
+    val releaseRuns = new AtomicInteger(0)
+    val released = idempotency.withKeyOutcome(releaseReq, "req-rel-1") { (_, _) =>
+      val _ = releaseRuns.incrementAndGet()
+      KeyOutcome.Release(Problems.shed("req-rel-1"))
+    }
+    assert(released.statusCode == 429)
+    val cached = idempotency.withKeyOutcome(releaseReq, "req-rel-2") { (_, _) =>
+      val _ = releaseRuns.incrementAndGet()
+      KeyOutcome.Cache(Problems.notFound("req-rel-2"))
+    }
+    assert(cached.statusCode == 404)
+    assert(releaseRuns.get() == 2)
+
+    // Cache completes key so the next call replays without running effect.
+    val replayed = idempotency.withKeyOutcome(releaseReq, "req-rel-3") { (_, _) =>
+      fail("Cached outcome should replay without invoking effect.")
+    }
+    assert(replayed.statusCode == 404)
+    assert(sameBytes(cached, replayed))
+  }
+
   @scala.annotation.nowarn("cat=deprecation")
   private def deprecatedWrite(idempotency: Idempotency, key: String, response: Response): IdempotencyWrite =
     idempotency.write(key, response)
@@ -736,28 +885,7 @@ class IdempotencyTest extends UniTest:
   private object TemperatureHub extends MetricsFetcher:
     def fetch(url: String): ReadBody = ReadBody.Text(ApiFixture.TemperatureLine)
 
-  private final class FailingAbandonStore(delegate: ReadingStore, failure: Throwable) extends ReadingStore:
-    def insertHub(hub: HubRecord, record: Option[HubRecord => IdempotencyWrite]): Either[HubInsertError, HubRecord] =
-      delegate.insertHub(hub, record)
-    def findHub(id: HubId): Option[HubRecord] = delegate.findHub(id)
-    def listHubs(after: Option[HubId], limit: Int): Vector[HubRecord] = delegate.listHubs(after, limit)
-    def updateMetricsUrl(id: HubId, metricsUrl: String, updateTime: Instant): Option[HubRecord] =
-      delegate.updateMetricsUrl(id, metricsUrl, updateTime)
-    def deleteHub(id: HubId, policy: DeletePolicy): DeleteResult = delegate.deleteHub(id, policy)
-    def findSensor(hubId: HubId, sensorId: SensorId): Option[SensorRecord] = delegate.findSensor(hubId, sensorId)
-    def listSensors(hubId: HubId, after: Option[SensorId], limit: Int): Vector[SensorRecord] =
-      delegate.listSensors(hubId, after, limit)
-    def latestSamples(hubId: HubId, sensorId: SensorId): Vector[SampleRecord] = delegate.latestSamples(hubId, sensorId)
-    def findSample(hubId: HubId, sensorId: SensorId, sampleId: ResourceId): Option[SampleRecord] =
-      delegate.findSample(hubId, sensorId, sampleId)
-    def listSamples(query: SampleQuery): Vector[SampleRecord] = delegate.listSamples(query)
-    def findScrape(hubId: HubId, scrapeId: ResourceId): Option[ScrapeRecord] = delegate.findScrape(hubId, scrapeId)
-    def listScrapes(hubId: HubId, after: Option[ScrapeKey], limit: Int): Vector[ScrapeRecord] =
-      delegate.listScrapes(hubId, after, limit)
-    def commitScrape(commit: ScrapeCommit, record: Option[ScrapeRecord => IdempotencyWrite]): ScrapeRecord =
-      delegate.commitScrape(commit, record)
+  private final class FailingAbandonStore(delegate: IdempotencyStore, failure: Throwable) extends IdempotencyStore:
     def claimIdempotency(request: IdempotencyRequest): IdempotencyClaim = delegate.claimIdempotency(request)
     def abandonIdempotency(key: String): Unit = throw failure
     def completeIdempotency(write: IdempotencyWrite): Unit = delegate.completeIdempotency(write)
-    def putCursor(token: String, cursor: PageCursor, createdAt: Instant): Unit = delegate.putCursor(token, cursor, createdAt)
-    def findCursor(token: String): Option[PageCursor] = delegate.findCursor(token)

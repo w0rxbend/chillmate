@@ -33,11 +33,11 @@ private[panel] object DetailView:
       title,
       Html.append(
         Html.el("p", s"fresh ${Freshness.of(silent).css}"),
-        Html.el("span", "fresh-dot"),
-        dom.document.createTextNode(s"${Freshness.text(silent)}, sensor ${room.mac}"),
+        Html.span("fresh-dot"),
+        Html.textNode(s"${Freshness.text(silent)}, sensor ${room.mac}"),
       ),
     )
-    val badge = Html.append(Html.el("span", "badge"), Svg.icon("badge-icon", Icons.Thermometer*))
+    val badge = Html.append(Html.span("badge"), Svg.icon("badge-icon", Icons.Thermometer*))
     Html.append(Html.el("header", "sheet-header"), badge, words, close)
 
   private def rings(room: Room): dom.Element =
@@ -77,8 +77,8 @@ private[panel] object DetailView:
       case LoadStatus.Failed(failure) =>
         note(s"The history did not load${PageText.httpSuffix(failure)}.")
       case LoadStatus.Loading if snapshot.points.isEmpty => note("Loading the history.")
-      case _ if snapshot.points.isEmpty                  => note("No samples in this window yet.")
-      case _ =>
+      case LoadStatus.Ready if snapshot.points.isEmpty   => note("No samples in this window yet.")
+      case LoadStatus.Loading | LoadStatus.Ready =>
         val chart = ChartData(snapshot.points, snapshot.selection.gauge, snapshot.selection.window, nowMillis)
         Html.append(card, stats(snapshot.points, snapshot.selection.gauge), Chart.render(chart), table(chart))
 

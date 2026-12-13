@@ -210,16 +210,51 @@ class ProblemBodyTest extends UniTest:
     )
   }
 
-  test("FieldError enforces non-empty detail/code and exactly one of pointer or parameter") {
+  test("FieldError enforces non-empty detail/code and exactly one non-empty pointer or parameter") {
     val byPointer = FieldError.forPointer("bad url", "#/metrics_url", ProblemKind.InvalidArgument)
     assert(byPointer == FieldError("bad url", Some("#/metrics_url"), None, "INVALID_ARGUMENT"))
     val byParam = FieldError.forParameter("bad id", "hub_id", ProblemKind.AlreadyExists)
     assert(byParam == FieldError("bad id", None, Some("hub_id"), "ALREADY_EXISTS"))
 
-    val _ = intercept[IllegalArgumentException](FieldError("", Some("#/a"), None, "INVALID_ARGUMENT"))
-    val _ = intercept[IllegalArgumentException](FieldError("detail", Some("#/a"), None, ""))
+    val pointer = Some("#/a")
+    val parameter = Some("param")
+    val emptyValue = Some("")
+    val _ = intercept[IllegalArgumentException](FieldError("", pointer, None, "INVALID_ARGUMENT"))
+    val _ = intercept[IllegalArgumentException](FieldError("detail", pointer, None, ""))
     val _ = intercept[IllegalArgumentException](FieldError("detail", None, None, "INVALID_ARGUMENT"))
-    val _ = intercept[IllegalArgumentException](FieldError("detail", Some("#/a"), Some("param"), "INVALID_ARGUMENT"))
+    val _ = intercept[IllegalArgumentException](FieldError("detail", pointer, parameter, "INVALID_ARGUMENT"))
+    val _ = intercept[IllegalArgumentException](FieldError("detail", emptyValue, None, "INVALID_ARGUMENT"))
+    val _ = intercept[IllegalArgumentException](FieldError("detail", None, emptyValue, "INVALID_ARGUMENT"))
+    val _ = intercept[IllegalArgumentException](FieldError.forPointer("detail", "", ProblemKind.InvalidArgument))
+    val _ = intercept[IllegalArgumentException](FieldError.forParameter("detail", "", ProblemKind.InvalidArgument))
+  }
+
+  test("ContentTypes.mediaType and Problems.isProblem enforce RFC 9110 exact media-type matching") {
+    assert(ContentTypes.mediaType("application/problem+json") == "application/problem+json")
+    assert(ContentTypes.mediaType("APPLICATION/PROBLEM+JSON; charset=utf-8") == "application/problem+json")
+    assert(ContentTypes.mediaType("  Application/Problem+JSON ; charset=utf-8 ") == "application/problem+json")
+    assert(ContentTypes.mediaType("application/problem+json-extra") == "application/problem+json-extra")
+
+    assert(Problems.isProblem(wvlet.uni.http.Response.ok.setHeader("Content-Type", "APPLICATION/PROBLEM+JSON; charset=utf-8")))
+    assert(Problems.isProblem(wvlet.uni.http.Response.ok.setHeader("Content-Type", " application/problem+json ; lang=en ")))
+    assert(!Problems.isProblem(wvlet.uni.http.Response.ok.setHeader("Content-Type", "application/problem+json-extra")))
+    assert(!Problems.isProblem(wvlet.uni.http.Response.ok.setHeader("Content-Type", "application/problem+json2; charset=utf-8")))
+  }
+
+  test("Problems.invalidParameter and invalidPointer emit exact RFC 9457 error objects") {
+    val paramResp = Problems.invalidParameter("req-p", "hub_id", "hub_id is required.")
+    val paramBody = ApiFixture.expectProblem(paramResp, invalidArgument("hub_id is required."), requireNoStore = false)
+    val paramErr = ApiFixture.firstFieldError(paramBody)
+    assert(ApiFixture.stringField(paramErr, "parameter") == "hub_id")
+    assert(ApiFixture.stringField(paramErr, "detail") == "hub_id is required.")
+    assert(ApiFixture.stringField(paramErr, "code") == "INVALID_ARGUMENT")
+
+    val ptrResp = Problems.invalidPointer("req-ptr", "#/metrics_url", "metrics_url is required.")
+    val ptrBody = ApiFixture.expectProblem(ptrResp, invalidArgument("metrics_url is required."), requireNoStore = false)
+    val ptrErr = ApiFixture.firstFieldError(ptrBody)
+    assert(ApiFixture.stringField(ptrErr, "pointer") == "#/metrics_url")
+    assert(ApiFixture.stringField(ptrErr, "detail") == "metrics_url is required.")
+    assert(ApiFixture.stringField(ptrErr, "code") == "INVALID_ARGUMENT")
   }
 
   private def server(): PlatformServer = open().server

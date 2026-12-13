@@ -16,4 +16,10 @@ object GaugeLabel:
     metric != null && metric.nonEmpty && metric.forall(isAsciiMetricChar)
 
   private def isAsciiMetricChar(ch: Char): Boolean =
-    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+    isAsciiLetter(ch) || isAsciiDigit(ch) || ch == '_'
+
+  private def isAsciiLetter(ch: Char): Boolean =
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+
+  private def isAsciiDigit(ch: Char): Boolean =
+    ch >= '0' && ch <= '9'

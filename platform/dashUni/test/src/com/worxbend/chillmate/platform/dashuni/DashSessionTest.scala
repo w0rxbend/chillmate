@@ -185,6 +185,12 @@ class DashSessionTest extends UniTest:
     val shown = term.screen.text
     assert(shown.contains("hall-2"))
     assert(!shown.contains(expected))
+
+    val anonymous = new RuntimeException("anon boom") {}
+    assert(anonymous.getClass.getSimpleName.isEmpty)
+    val anonIo = TerminalIO.inMemory(Seq.empty, TerminalSize(80, 24), false)
+    DashSession.run(anonIo, () => throw anonymous, identity)
+    assert(anonIo.output.contains(s"The dashboard failed with ${anonymous.getClass.getName}."))
   }
 
   test("ShowCursor and exitRawMode are restored when load throws a NonFatal or fatal error") {
@@ -289,7 +295,21 @@ class DashSessionTest extends UniTest:
     assert(showCursorErr.getSuppressed.toVector == Vector(exitErr, flushErr))
   }
 
-  test("UniDash.runCommand skips opening HttpSyncClient on BadOrigin and reuses parsed Origin when valid") {
+  test("a multi-key chunk containing both reload and quit skips reloading and exits cleanly") {
+    Seq("rq", "qr", "R\u0003").foreach { chunk =>
+      val loads = new AtomicInteger
+      val io = TerminalIO.inMemory(
+        Seq(chunk.getBytes(StandardCharsets.UTF_8), "r".getBytes(StandardCharsets.UTF_8)),
+        TerminalSize(80, 24),
+        true
+      )
+      DashSession.run(io, () => DashSessionTest.view(loads.incrementAndGet()), DashSessionTest.boldTitle)
+      assert(loads.get() == 1)
+      assert(io.output.contains("\u001b[?25h"))
+    }
+  }
+
+  test("UniDash.runCommand skips opening HttpSyncClient on BadOrigin, reuses parsed Origin, and closes client") {
     val openedBad = new AtomicBoolean(false)
     val badIo = TerminalIO.inMemory(Seq.empty, TerminalSize(80, 24), false)
     UniDash.runCommand(
@@ -305,6 +325,7 @@ class DashSessionTest extends UniTest:
     assert(badIo.output.contains("The platform origin must be an http URL."))
 
     val openedGood = new AtomicInteger(0)
+    val closedGood = new AtomicInteger(0)
     val seenUrls = new CopyOnWriteArrayList[String]()
     val goodIo = TerminalIO.inMemory(Seq.empty, TerminalSize(80, 24), false)
     val stub = new HttpSyncClient:
@@ -315,6 +336,8 @@ class DashSessionTest extends UniTest:
       override def noRetry: HttpSyncClient = this
       override def withMaxRetry(maxRetry: Int): HttpSyncClient = this
       override def withConfig(newConfig: HttpClientConfig): HttpSyncClient = this
+      override def close(): Unit =
+        val _ = closedGood.incrementAndGet()
 
     UniDash.runCommand(
       goodIo,
@@ -326,6 +349,7 @@ class DashSessionTest extends UniTest:
       identity
     )
     assert(openedGood.get() == 1)
+    assert(closedGood.get() == 1)
     assert(seenUrls.asScala.toVector == Vector("http://127.0.0.1:8080/v1/hubs?page_size=100"))
     assert(goodIo.output.contains("no hubs stored"))
   }

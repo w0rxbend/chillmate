@@ -4,6 +4,7 @@ import com.worxbend.chillmate.platform.domain.DeleteResult
 import com.worxbend.chillmate.platform.domain.HubId
 import com.worxbend.chillmate.platform.domain.HubInsertError
 import com.worxbend.chillmate.platform.domain.HubRecord
+import com.worxbend.chillmate.platform.domain.MetricsUrl
 import com.worxbend.chillmate.platform.store.ReadingStore
 
 import java.time.Clock
@@ -21,28 +22,25 @@ private[http] final class HubHandlers(
     val listed = for
       query <- QueryParams.read(request, Paging.Params, requestId)
       page <- Paging.pageRequest(query, requestId)
-      rawKey <- paging.resolveCursor(page.token, Paging.hubs, requestId)
-      after <- Paging.hubKey(rawKey, requestId)
+      after <- paging.resolveKey(page.token, Paging.hubs, requestId)(Paging.hubKey)
     yield
       val rows = store.listHubs(after, page.size + 1)
       paging.issuePageResponse(rows, page.size, Paging.hubs)(_.id.value, WireJson.hub)
     listed.merge
 
   def createHub(request: Request, requestId: String): Response =
-    idempotency.withKey(request, requestId) { key =>
+    idempotency.withKeyOutcome(request, requestId) { (key, buffered) =>
       val created = for
-        query <- QueryParams.read(request, Set(WireParams.HubId), requestId)
+        query <- QueryParams.read(buffered, Set(WireParams.HubId), requestId)
         id <- RequestArguments.hubId(query.get(WireParams.HubId), requestId)
-        fields <- JsonBodyReader.jsonObject(request, requestId)
+        fields <- JsonBodyReader.jsonObject(buffered, requestId)
         _ <- JsonBodyReader.rejectUnknown(fields, Set(WireParams.MetricsUrl), requestId)
         url <- RequestArguments.requiredMetricsUrl(fields, requestId)
         saved <- insertHub(id, url, key, requestId)
       yield createdHub(saved)
       created match
-        case Right(response) => response
-        case Left(problem) =>
-          idempotency.complete(key, problem)
-          problem
+        case Right(response) => KeyOutcome.Persisted(response)
+        case Left(problem)   => KeyOutcome.Cache(problem)
     }
 
   def getHub(id: HubId, request: Request, requestId: String): Response =
@@ -70,17 +68,17 @@ private[http] final class HubHandlers(
     deleted.merge
 
   /** The key is completed in the same transaction as the insert. */
-  private def insertHub(id: HubId, url: String, key: Option[String], requestId: String): Either[Response, HubRecord] =
+  private def insertHub(id: HubId, url: MetricsUrl, key: Option[String], requestId: String): Either[Response, HubRecord] =
     val now = clock.instant()
     val writer = key.map(value => (saved: HubRecord) => Idempotency.snapshot(value, createdHub(saved)))
-    store.insertHub(HubRecord(id, url, now, now), writer).left.map { case HubInsertError.AlreadyExists =>
+    store.insertHub(HubRecord(id, url.value, now, now), writer).left.map { case HubInsertError.AlreadyExists =>
       Problems.alreadyExists(requestId)
     }
 
-  private def applyPatch(id: HubId, url: Option[String]): Option[HubRecord] =
+  private def applyPatch(id: HubId, url: Option[MetricsUrl]): Option[HubRecord] =
     url match
-      case None        => store.findHub(id)
-      case Some(value) => store.updateMetricsUrl(id, value, clock.instant())
+      case None          => store.findHub(id)
+      case Some(nextUrl) => store.updateMetricsUrl(id, nextUrl.value, clock.instant())
 
   private def deleteResponse(outcome: DeleteResult, requestId: String): Response =
     outcome match

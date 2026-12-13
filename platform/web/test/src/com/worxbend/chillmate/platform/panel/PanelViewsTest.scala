@@ -1,0 +1,282 @@
+package com.worxbend.chillmate.platform.panel
+
+import PanelTestSupport.*
+import scala.concurrent.ExecutionContext
+import scala.concurrent.Future
+import scala.scalajs.concurrent.JSExecutionContext
+import scala.scalajs.js
+import utest.*
+
+object PanelViewsTest extends TestSuite:
+  private given ExecutionContext = JSExecutionContext.queue
+
+  private val HallRoom: Room = roomWithReadings(
+    "living-room",
+    Vector(
+      Reading(Gauge.Temperature, 21.5, Now),
+      Reading(Gauge.Humidity, 48d, Now),
+      Reading(Gauge.Battery, 85d, Now),
+      Reading(Gauge.Signal, -62d, Now),
+      Reading(Gauge.Age, 10d, Now),
+    ),
+    mac = "AA:BB:CC:DD:EE:FF",
+  )
+
+  private def makeTrend(count: Int, overrides: Map[Int, Double]): Vector[Point] =
+    val start = Now - Window.Day.spanMillis
+    val step = Window.Day.spanMillis / count.toDouble
+    (0 until count).iterator.map { i =>
+      Point(start + i * step, overrides.getOrElse(i, 21.0))
+    }.toVector
+
+  val tests: Tests = Tests {
+    test("RoomCard renders raw 24h extrema on >96 samples and fallback text when empty") {
+      withFakeDom() {
+        val rawTrend = makeTrend(count = 192, overrides = Map(20 -> 11.5, 80 -> 31.2))
+        val downsampled = Series.stats(Series.downsample(rawTrend, 96))
+        assert(downsampled.exists(s => s.low > 11.5 && s.high < 31.2))
+
+        val card = RoomCard.button(CardData(HallRoom, "#338ced", rawTrend, Now), () => ()).asInstanceOf[FakeNode]
+        val range = card.findAll(_.attrs.get("class").contains("trend-range")).headOption.map(_.textContent)
+        assert(range == Some("24 h low 11.5°, high 31.2°"))
+
+        val emptyCard = RoomCard.panel(CardData(HallRoom, "#338ced", Vector.empty, Now)).asInstanceOf[FakeNode]
+        val emptyRange = emptyCard.findAll(_.attrs.get("class").contains("trend-range")).headOption.map(_.textContent)
+        assert(emptyRange == Some("Collecting the last 24 h"))
+      }
+    }
+
+    test("RoomCard marks battery <= 20% with low class and handles missing battery") {
+      withFakeDom() {
+        def batteryNode(level: Option[Double]): FakeNode =
+          val readings = level.map(v => Reading(Gauge.Battery, v, Now)).toVector :+ Reading(Gauge.Age, 5d, Now)
+          val r = roomWithReadings("hall", readings)
+          val card = RoomCard.panel(CardData(r, "#338ced", Vector.empty, Now)).asInstanceOf[FakeNode]
+          card.findAll(_.attrs.get("title").contains("Battery")).head
+
+        val at20 = batteryNode(Some(20.0))
+        val below20 = batteryNode(Some(19.9))
+        val above20 = batteryNode(Some(20.1))
+        val missing = batteryNode(None)
+
+        assert(at20.attrs.get("class") == Some("battery low"))
+        assert(at20.allText == "20%")
+        assert(below20.attrs.get("class") == Some("battery low"))
+        assert(above20.attrs.get("class") == Some("battery"))
+        assert(missing.attrs.get("class") == Some("battery"))
+        assert(missing.allText == "–")
+      }
+    }
+
+    test("RoomCard.button sets spoken aria-label, data-key, freshness class, and click handler; panel is view-only") {
+      withFakeDom() {
+        var picked = 0
+        val buttonCard =
+          RoomCard.button(CardData(HallRoom, "#338ced", Vector.empty, Now), () => picked += 1).asInstanceOf[FakeNode]
+        assert(buttonCard.tag == "button")
+        assert(buttonCard.attrs.get("aria-label") == Some("Living room, 21.5 °C, humidity 48%, Live. Open details."))
+        assert(buttonCard.attrs.get(Html.KeyAttribute) == Some(s"room:${HallRoom.id.value}"))
+        assert(buttonCard.attrs.get("style") == Some("--accent: #338ced"))
+        assert(buttonCard.classList.contains("live"))
+        buttonCard.dispatch("click")
+        assert(picked == 1)
+
+        val sparse = roomWithReadings("cellar", Vector(Reading(Gauge.Age, 600d, Now)))
+        val sparseCard =
+          RoomCard.button(CardData(sparse, "#e76624", Vector.empty, Now), () => ()).asInstanceOf[FakeNode]
+        assert(
+          sparseCard.attrs.get("aria-label") == Some("Cellar, no temperature, no humidity, 10 min ago. Open details.")
+        )
+        assert(sparseCard.classList.contains("late"))
+
+        val panelCard = RoomCard.panel(CardData(HallRoom, "#338ced", Vector.empty, Now)).asInstanceOf[FakeNode]
+        assert(panelCard.tag == "article")
+        assert(!panelCard.attrs.contains("aria-label"))
+        assert(panelCard.listenerCount("click") == 0)
+      }
+    }
+
+    test("DetailView.live renders title id, freshness with mac, four rings, and close button") {
+      withFakeDom() {
+        var closed = 0
+        val nodes = DetailView.live(HallRoom, Now, () => closed += 1).map(_.asInstanceOf[FakeNode])
+        assert(nodes.length == 2)
+        val header = nodes(0)
+        val rings = nodes(1)
+
+        val title = header.findAll(_.tag == "h2").head
+        assert(title.id == DetailView.TitleId)
+        assert(title.textContent == "Living room")
+        assert(header.allText.contains("Live, sensor AA:BB:CC:DD:EE:FF"))
+
+        val closeBtn = header.findAll(_.attrs.get(Html.KeyAttribute).contains("close")).head
+        assert(closeBtn.attrs.get("aria-label") == Some("Close"))
+        closeBtn.dispatch("click")
+        assert(closed == 1)
+
+        assert(rings.findAll(_.attrs.get("class").contains("ring ring-large")).length == 4)
+      }
+    }
+
+    test("DetailView.chart handles Loading, Failed, Empty, and Ready states with aria-busy and 48-row newest-first cap") {
+      withFakeDom() {
+        val sel = DashSelection(Some(HallRoom.id), Gauge.Temperature, Window.Day)
+        var pickedGauge = Option.empty[Gauge]
+        var pickedWindow = Option.empty[Window]
+        val actions = ChartActions(g => pickedGauge = Some(g), w => pickedWindow = Some(w))
+
+        def chartCard(snapshot: ChartSnapshot): FakeNode =
+          val nodes = DetailView.chart(snapshot, Now, actions).map(_.asInstanceOf[FakeNode])
+          assert(nodes.length == 2)
+          nodes(1)
+
+        // Loading (empty)
+        val loadingEmpty = chartCard(ChartSnapshot(sel, Vector.empty, LoadStatus.Loading))
+        assert(loadingEmpty.attrs.get("aria-busy") == Some("true"))
+        assert(loadingEmpty.findAll(_.attrs.get("class").contains("chart-note")).map(_.textContent) == Vector("Loading the history."))
+        assert(loadingEmpty.findAll(_.tag == "table").isEmpty)
+
+        // Failed with HTTP status and without HTTP status
+        val failedHttp = chartCard(ChartSnapshot(sel, Vector.empty, LoadStatus.Failed(LoadFailure(Some(502)))))
+        assert(failedHttp.attrs.get("aria-busy") == Some("false"))
+        assert(
+          failedHttp.findAll(_.attrs.get("class").contains("chart-note")).map(_.textContent) ==
+            Vector("The history did not load, HTTP 502.")
+        )
+
+        val failedNet = chartCard(ChartSnapshot(sel, Vector.empty, LoadStatus.Failed(LoadFailure(None))))
+        assert(failedNet.attrs.get("aria-busy") == Some("false"))
+        assert(
+          failedNet.findAll(_.attrs.get("class").contains("chart-note")).map(_.textContent) ==
+            Vector("The history did not load.")
+        )
+
+        // Ready (empty)
+        val readyEmpty = chartCard(ChartSnapshot(sel, Vector.empty, LoadStatus.Ready))
+        assert(readyEmpty.attrs.get("aria-busy") == Some("false"))
+        assert(
+          readyEmpty.findAll(_.attrs.get("class").contains("chart-note")).map(_.textContent) ==
+            Vector("No samples in this window yet.")
+        )
+
+        // Ready with 96 points (> 48 table row cap): newest first, capped at 48 rows
+        val start = Now - Window.Day.spanMillis
+        val step = Window.Day.spanMillis / 96d
+        val points = (0 until 96).iterator.map(i => Point(start + i * step, 10d + i * 0.25)).toVector
+        val readyNodes = DetailView.chart(ChartSnapshot(sel, points, LoadStatus.Ready), Now, actions).map(_.asInstanceOf[FakeNode])
+        val controls = readyNodes(0)
+        val readyCard = readyNodes(1)
+        assert(readyCard.attrs.get("aria-busy") == Some("false"))
+        assert(readyCard.findAll(_.attrs.get("class").contains("stat")).length == 3)
+        assert(readyCard.findAll(_.tag == "svg").nonEmpty)
+
+        val table = readyCard.findAll(_.tag == "table").head
+        val caption = table.findAll(_.tag == "caption").head.textContent
+        assert(caption == "Temperature, newest first, averaged into 48 rows")
+        val rows = table.findAll(_.tag == "tr")
+        // 1 header row + 48 data rows
+        assert(rows.length == 49)
+        val dataValues = rows.tail.map(tr => tr.findAll(_.tag == "td")(1).textContent.toDouble)
+        assert(dataValues.head > dataValues.last)
+
+        // Loading with existing points keeps aria-busy="true" while rendering chart & table
+        val loadingWithPoints = chartCard(ChartSnapshot(sel, points.take(4), LoadStatus.Loading))
+        assert(loadingWithPoints.attrs.get("aria-busy") == Some("true"))
+        assert(loadingWithPoints.findAll(_.tag == "table").length == 1)
+
+        // Segmented controls reflect aria-pressed and dispatch callbacks
+        val tempBtn = controls.findAll(_.attrs.get(Html.KeyAttribute).contains("gauge:temperature")).head
+        val humBtn = controls.findAll(_.attrs.get(Html.KeyAttribute).contains("gauge:humidity")).head
+        val weekBtn = controls.findAll(_.attrs.get(Html.KeyAttribute).contains("window:7d")).head
+        assert(tempBtn.attrs.get("aria-pressed") == Some("true"))
+        assert(humBtn.attrs.get("aria-pressed") == Some("false"))
+        humBtn.dispatch("click")
+        weekBtn.dispatch("click")
+        assert(pickedGauge == Some(Gauge.Humidity))
+        assert(pickedWindow == Some(Window.Week))
+      }
+    }
+
+    test("SummaryView renders populated and empty home summaries") {
+      withFakeDom() {
+        val warm = roomWithReadings(
+          "sun-room",
+          Vector(Reading(Gauge.Temperature, 24.5, Now), Reading(Gauge.Humidity, 40d, Now), Reading(Gauge.Age, 5d, Now)),
+        )
+        val cool = roomWithReadings(
+          "cellar",
+          Vector(Reading(Gauge.Temperature, 17.5, Now), Reading(Gauge.Humidity, 60d, Now), Reading(Gauge.Age, 5d, Now)),
+        )
+        val silent = room("attic", temperature = 35d, ageSeconds = 5000d)
+        val populated = SummaryView.render(HomeSummary.of(Vector(warm, cool, silent), Now)).asInstanceOf[FakeNode]
+        assert(populated.findAll(_.attrs.get("class").contains("summary-number")).head.textContent == "21.0")
+        val facts = populated.findAll(_.attrs.get("class").contains("fact-value")).map(_.textContent)
+        assert(facts == Vector("50%", "Sun room 24.5°", "Cellar 17.5°", "2 of 3"))
+
+        val empty = SummaryView.render(HomeSummary.of(Vector.empty, Now)).asInstanceOf[FakeNode]
+        assert(empty.findAll(_.attrs.get("class").contains("summary-number")).head.textContent == "–")
+        val emptyFacts = empty.findAll(_.attrs.get("class").contains("fact-value")).map(_.textContent)
+        assert(emptyFacts == Vector("–", "–", "–", "0 of 0"))
+      }
+    }
+
+    test("PageShell.find requires all five slots and paintFrame updates clock, day, summary, and status") {
+      val slotIds = Vector("clock", "day", "summary", "status", "rooms")
+      val allSlots = slotIds.map(id => id -> new FakeNode("div")).toMap
+
+      withFakeDom(elementsById = allSlots) {
+        val found = PageShell.find()
+        assert(found.isDefined)
+        val fixedNow = new js.Date(2026, 11, 4, 9, 5, 0, 0).getTime()
+        val state = FeedState(Vector(HallRoom), Map.empty, LoadStatus.Ready, Some(fixedNow), fixedNow)
+        found.foreach(_.paintFrame(state))
+        assert(allSlots("clock").textContent == "09:05")
+        assert(allSlots("day").textContent == "Friday 4 December")
+        assert(allSlots("summary").findAll(_.attrs.get("class").contains("summary")).length == 1)
+        assert(allSlots("status").textContent == "")
+      }
+
+      slotIds.foreach { missingId =>
+        withFakeDom(elementsById = allSlots - missingId) {
+          assert(PageShell.find().isEmpty)
+        }
+      }
+    }
+
+    test("TvPage sets data-count and renders view-only article room cards without click listeners") {
+      val hall = room("hall", temperature = 21d)
+      val loft = room("loft", temperature = 19.5)
+      var currentRooms = Vector.empty[Room]
+      var refreshFn: () => Unit = () => ()
+      val env = new FakePageEnv()
+      env.onSetInterval = (fn, idx) => if idx == 1 then refreshFn = fn
+
+      env.withGlobals {
+        val tv = TvPage(
+          env.shell,
+          rooms = Some(() => Future.successful(Right(currentRooms))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+        )
+        tv.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(env.roomsEl.attrs.get("data-count") == Some("0"))
+            assert(env.roomsEl.children.isEmpty)
+
+            currentRooms = Vector(hall, loft)
+            refreshFn()
+            flushMicrotasks()
+          }
+          .map { _ =>
+            assert(env.roomsEl.attrs.get("data-count") == Some("2"))
+            val cards = env.roomsEl.children.toVector
+            assert(cards.length == 2)
+            assert(cards.forall(_.tag == "article"))
+            assert(cards.forall(_.attrs.get("class").contains("card")))
+            assert(cards.forall(_.listenerCount("click") == 0))
+            assert(env.roomsEl.findAll(_.tag == "button").isEmpty)
+            tv.stop()
+          }
+      }
+    }
+  }

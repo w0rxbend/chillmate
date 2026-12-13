@@ -5,6 +5,7 @@ import wvlet.uni.json.JSONParseException
 import JSON.*
 
 import scala.annotation.tailrec
+import scala.collection.mutable.Builder
 
 object DashJson:
   private val MaxDetailChars: Int = 256
@@ -21,82 +22,85 @@ object DashJson:
   private def root(text: String): Either[DashFailure, JSONObject] =
     try
       JSON.parse(text) match
-        case obj: JSONObject => Right(obj)
-        case _               => Left(DashFailure.Rejected)
+        case envelope: JSONObject => Right(envelope)
+        case _                    => Left(DashFailure.Rejected)
     catch case _: JSONParseException => Left(DashFailure.Rejected)
 
-  private def page[A](obj: JSONObject, field: String)(
+  private def page[A](envelope: JSONObject, field: String)(
       decode: JSONObject => Either[DashFailure, A]
   ): Either[DashFailure, Page[A]] =
-    array(obj, field).flatMap(rows(_)(decode)).map(Page(_, hasMore(obj)))
+    array(envelope, field).flatMap(rows(_)(decode)).map(Page(_, hasMore(envelope)))
 
   /** Stops at the first row that does not decode. */
-  private def rows[A](items: IndexedSeq[JSONValue])(
+  private def rows[A](elements: IndexedSeq[JSONValue])(
       decode: JSONObject => Either[DashFailure, A]
   ): Either[DashFailure, Vector[A]] =
-    val out = Vector.newBuilder[A]
+    decodeRowAt(elements, 0, Vector.newBuilder[A], decode)
 
-    @tailrec
-    def loop(index: Int): Either[DashFailure, Vector[A]] =
-      if index >= items.length then Right(out.result())
-      else
-        objectOf(items(index)).flatMap(decode) match
-          case Left(failure) => Left(failure)
-          case Right(value) =>
-            out += value
-            loop(index + 1)
+  @tailrec
+  private def decodeRowAt[A](
+      elements: IndexedSeq[JSONValue],
+      index: Int,
+      out: Builder[A, Vector[A]],
+      decode: JSONObject => Either[DashFailure, A]
+  ): Either[DashFailure, Vector[A]] =
+    if index >= elements.length then Right(out.result())
+    else
+      objectOf(elements(index)).flatMap(decode) match
+        case Left(failure) => Left(failure)
+        case Right(row) =>
+          out += row
+          decodeRowAt(elements, index + 1, out, decode)
 
-    loop(0)
+  private def objectOf(element: JSONValue): Either[DashFailure, JSONObject] =
+    element match
+      case jsonObject: JSONObject => Right(jsonObject)
+      case _                      => Left(DashFailure.Rejected)
 
-  private def objectOf(item: JSONValue): Either[DashFailure, JSONObject] =
-    item match
-      case obj: JSONObject => Right(obj)
-      case _               => Left(DashFailure.Rejected)
-
-  private def hubRef(obj: JSONObject): Either[DashFailure, HubRef] =
-    (string(obj, "name").flatMap(HubName.from), string(obj, "metrics_url")) match
+  private def hubRef(hubJson: JSONObject): Either[DashFailure, HubRef] =
+    (string(hubJson, "name").flatMap(HubName.from), string(hubJson, "metrics_url")) match
       case (Some(name), Some(url)) => Right(HubRef(name, url))
       case _                       => Left(DashFailure.Rejected)
 
-  private def sensorCard(obj: JSONObject): Either[DashFailure, SensorCard] =
-    (string(obj, "display_name"), string(obj, "mac"), obj.get("latest_samples")) match
-      case (Some(display), Some(mac), Some(JSONArray(items))) =>
-        Right(SensorCard(display, mac, gauges(items)))
+  private def sensorCard(sensorJson: JSONObject): Either[DashFailure, SensorCard] =
+    (string(sensorJson, "display_name"), string(sensorJson, "mac"), sensorJson.get("latest_samples")) match
+      case (Some(display), Some(mac), Some(JSONArray(elements))) =>
+        Right(SensorCard(display, mac, gauges(elements)))
       case _ => Left(DashFailure.Rejected)
 
-  private def gauges(items: IndexedSeq[JSONValue]): Vector[GaugeReading] =
-    items.iterator.flatMap(gauge).toVector
+  private def gauges(elements: IndexedSeq[JSONValue]): Vector[GaugeReading] =
+    elements.iterator.flatMap(gauge).toVector
 
-  private def gauge(item: JSONValue): Option[GaugeReading] =
-    item match
-      case obj: JSONObject =>
-        (string(obj, "metric"), obj.get("value").flatMap(shownValue)) match
-          case (Some(metric), Some(value)) => Some(GaugeReading(metric, value))
-          case _                           => None
+  private def gauge(sampleValue: JSONValue): Option[GaugeReading] =
+    sampleValue match
+      case sampleJson: JSONObject =>
+        (string(sampleJson, "metric"), sampleJson.get("value").flatMap(shownValue)) match
+          case (Some(metric), Some(reading)) => Some(GaugeReading(metric, reading))
+          case _                             => None
       case _ => None
 
-  private def array(obj: JSONObject, name: String): Either[DashFailure, IndexedSeq[JSONValue]] =
-    obj.get(name) match
-      case Some(JSONArray(items)) => Right(items)
-      case _                      => Left(DashFailure.Rejected)
+  private def array(envelope: JSONObject, name: String): Either[DashFailure, IndexedSeq[JSONValue]] =
+    envelope.get(name) match
+      case Some(JSONArray(elements)) => Right(elements)
+      case _                         => Left(DashFailure.Rejected)
 
-  private def string(obj: JSONObject, name: String): Option[String] =
-    obj.get(name) match
+  private def string(jsonObject: JSONObject, name: String): Option[String] =
+    jsonObject.get(name) match
       case Some(JSONString(text)) => Some(text)
       case _                      => None
 
-  private def shownValue(value: JSONValue): Option[String] =
-    value match
+  private def shownValue(jsonValue: JSONValue): Option[String] =
+    jsonValue match
       case JSONLong(n)                 => Some(n.toString)
       case JSONDouble(n) if n.isFinite => Some(GaugeValue.show(n))
       case _                           => None
 
-  private def hasMore(obj: JSONObject): Boolean =
-    obj.get("next_page_token") match
+  private def hasMore(envelope: JSONObject): Boolean =
+    envelope.get("next_page_token") match
       case Some(JSONString(token)) => token.nonEmpty
       case _                       => false
 
   private def detail(body: String): Option[String] =
     root(body).toOption
-      .flatMap(obj => string(obj, "detail"))
+      .flatMap(envelope => string(envelope, "detail"))
       .filter(text => text.nonEmpty && text.length <= MaxDetailChars)

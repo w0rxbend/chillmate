@@ -25,13 +25,13 @@ object RequestArguments:
   def hubId(raw: Option[String], requestId: String): Either[Response, HubId] =
     raw match
       case None =>
-        val detail = "hub_id is required."
-        Left(Problems.invalid(requestId, detail, Problems.field(detail, WireParams.HubId)))
+        Left(Problems.invalidParameter(requestId, WireParams.HubId, "hub_id is required."))
       case Some(text) =>
-        val detail = "hub_id must match the hub id pattern."
-        HubId.from(text).toRight(Problems.invalid(requestId, detail, Problems.field(detail, WireParams.HubId)))
+        HubId
+          .from(text)
+          .toRight(Problems.invalidParameter(requestId, WireParams.HubId, "hub_id must match the hub id pattern."))
 
-  def requiredMetricsUrl(fields: Seq[(String, JSONValue)], requestId: String): Either[Response, String] =
+  def requiredMetricsUrl(fields: Seq[(String, JSONValue)], requestId: String): Either[Response, MetricsUrl] =
     JsonBodyReader.stringFieldValue(fields, WireParams.MetricsUrl) match
       case FieldValue.Missing   => Left(missingMetricsUrl(requestId))
       case FieldValue.Invalid   => Left(invalidMetricsUrl(requestId))
@@ -42,7 +42,7 @@ object RequestArguments:
       mask: Option[String],
       fields: Seq[(String, JSONValue)],
       requestId: String,
-  ): Either[Response, Option[String]] =
+  ): Either[Response, Option[MetricsUrl]] =
     parseUpdateMask(mask, requestId).flatMap { parsedMask =>
       (parsedMask, JsonBodyReader.stringFieldValue(fields, WireParams.MetricsUrl)) match
         case (UpdateMask.Omitted | UpdateMask.Empty, FieldValue.Missing) => Right(None)
@@ -59,8 +59,7 @@ object RequestArguments:
       case None | Some("false") => Right(DeletePolicy.KeepChildren)
       case Some("true")         => Right(DeletePolicy.Cascade)
       case Some(_) =>
-        val detail = "force must be true or false."
-        Left(Problems.invalid(requestId, detail, Problems.field(detail, WireParams.Force)))
+        Left(Problems.invalidParameter(requestId, WireParams.Force, "force must be true or false."))
 
   def sampleWindow(query: Map[String, String], requestId: String): Either[Response, SampleWindow] =
     for
@@ -83,37 +82,38 @@ object RequestArguments:
       case Some("")                                => Right(UpdateMask.Empty)
       case Some("*") | Some(WireParams.MetricsUrl) => Right(UpdateMask.MetricsUrl)
       case Some(_) =>
-        val detail = "update_mask must be empty, *, or metrics_url."
-        Left(Problems.invalid(requestId, detail, Problems.field(detail, WireParams.UpdateMask)))
+        Left(
+          Problems.invalidParameter(requestId, WireParams.UpdateMask, "update_mask must be empty, *, or metrics_url.")
+        )
 
-  private def acceptMetricsUrl(url: String, requestId: String): Either[Response, String] =
+  private def acceptMetricsUrl(url: String, requestId: String): Either[Response, MetricsUrl] =
     MetricsUrl.accept(url).toRight(invalidMetricsUrl(requestId))
 
   private def invalidMetricsUrl(requestId: String): Response =
-    val detail = Problems.MetricsUrlDetail
-    Problems.invalid(requestId, detail, Problems.pointer(detail, WireParams.MetricsUrlPointer))
+    Problems.invalidPointer(requestId, WireParams.MetricsUrlPointer, Problems.MetricsUrlDetail)
 
   private def missingMetricsUrl(requestId: String): Response =
-    val detail = "metrics_url is required."
-    Problems.invalid(requestId, detail, Problems.pointer(detail, WireParams.MetricsUrlPointer))
+    Problems.invalidPointer(requestId, WireParams.MetricsUrlPointer, "metrics_url is required.")
 
   private def metricFilter(raw: Option[String], requestId: String): Either[Response, Option[String]] =
     raw match
       case Some(value) if value.indexOf('\u0000') >= 0 =>
-        val detail = "metric must not contain NUL characters."
-        Left(Problems.invalid(requestId, detail, Problems.field(detail, WireParams.Metric)))
+        Left(Problems.invalidParameter(requestId, WireParams.Metric, "metric must not contain NUL characters."))
       case other => Right(other)
 
   private def bound(raw: Option[String], name: String, requestId: String): Either[Response, Option[Instant]] =
     raw match
       case None => Right(None)
       case Some(text) =>
-        val detail = s"$name must be an RFC 3339 timestamp."
-        TimeText.read(text).map(Some(_)).toRight(Problems.invalid(requestId, detail, Problems.field(detail, name)))
+        TimeText
+          .read(text)
+          .map(Some(_))
+          .toRight(Problems.invalidParameter(requestId, name, s"$name must be an RFC 3339 timestamp."))
 
   private def ordered(start: Option[Instant], end: Option[Instant], requestId: String): Either[Response, Unit] =
     (start, end) match
       case (Some(opened), Some(closed)) if closed.isBefore(opened) =>
-        val detail = "interval_end must be later than interval_start."
-        Left(Problems.invalid(requestId, detail, Problems.field(detail, WireParams.IntervalEnd)))
+        Left(
+          Problems.invalidParameter(requestId, WireParams.IntervalEnd, "interval_end must be later than interval_start.")
+        )
       case _ => Right(())

@@ -91,12 +91,25 @@ class MetricsUrlTest extends UniTest:
     rejected.foreach(url => assert(MetricsUrl.accept(url).isEmpty))
   }
 
-  test("MetricsUrl.trusted validates inputs and widens to String") {
+  test("MetricsUrl.trusted validates inputs, redacts raw URLs, widens to String, and provides value and Ordering") {
     val trusted: MetricsUrl = MetricsUrl.trusted("http://127.0.0.1:8080/metrics")
     val asString: String = trusted
     assert(asString == "http://127.0.0.1:8080/metrics")
+    assert(trusted.value == "http://127.0.0.1:8080/metrics")
     val acceptedAsString: Option[String] = MetricsUrl.accept(asString)
     assert(acceptedAsString == Some(asString))
-    val _ = intercept[IllegalArgumentException](MetricsUrl.trusted("https://127.0.0.1/metrics"))
-    val _ = intercept[IllegalArgumentException](MetricsUrl.trusted("http://user:pass@127.0.0.1/metrics"))
+    assert(MetricsUrl.accept(null).isEmpty)
+
+    val first = MetricsUrl.trusted("http://127.0.0.1/metrics")
+    val second = MetricsUrl.trusted("http://127.0.0.2/metrics")
+    assert(summon[Ordering[MetricsUrl]].compare(first, second) < 0)
+    assert(Vector(second, first).sorted[MetricsUrl] == Vector(first, second))
+
+    val httpsErr = intercept[IllegalArgumentException](MetricsUrl.trusted("https://127.0.0.1/metrics"))
+    assert(httpsErr.getMessage == "Invalid MetricsUrl.")
+    val credErr = intercept[IllegalArgumentException](MetricsUrl.trusted("http://user:secret-pass@127.0.0.1/metrics"))
+    assert(credErr.getMessage == "Invalid MetricsUrl.")
+    assert(!credErr.getMessage.contains("secret-pass"))
+    val nullErr = intercept[IllegalArgumentException](MetricsUrl.trusted(null))
+    assert(nullErr.getMessage == "Invalid MetricsUrl.")
   }

@@ -1,13 +1,13 @@
 package com.worxbend.chillmate.platform.dashglyphora
 
 import com.worxbend.chillmate.platform.dash.ApiClient
-import com.worxbend.chillmate.platform.dash.DashFailure
 import com.worxbend.chillmate.platform.dash.DashText
 import com.worxbend.chillmate.platform.dash.DashView
 import com.worxbend.chillmate.platform.dash.OriginChoice
 
 import io.worxbend.tui.dsl.*
 import io.worxbend.tui.runtime.Async
+import io.worxbend.tui.runtime.Cancelable
 import io.worxbend.tui.runtime.Signal
 import io.worxbend.tui.runtime.SignalEquality
 import io.worxbend.tui.runtime.TaskScope
@@ -15,7 +15,6 @@ import wvlet.uni.http.HttpSyncClient
 
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import scala.util.Using
 
 /** Full-screen dashboard. q quits. r reloads off the render thread.
   * https://worxbend.github.io/glyphora/getting-started/
@@ -51,14 +50,15 @@ final class GlyphDash(load: () => DashView) extends TuiApp:
   private def reload(): Unit =
     tasks.get().foreach { scope =>
       val token = generation.incrementAndGet()
-      scope.runCatching(loadIfCurrent(token)) { outcome =>
-        if generation.get() == token then
-          outcome match
-            case Right(Some(next)) => shown.set(next)
-            case Right(None)       => ()
-            case Left(defect)      => shown.set(DashView.Failed(DashFailure.Defect(defect.getClass.getSimpleName)))
-      }
+      val _: Cancelable = scope.latest("reload")(loadIfCurrent(token))(applyLoadOutcome(token, _))
     }
+
+  private def applyLoadOutcome(token: Long, outcome: Either[Throwable, Option[DashView]]): Unit =
+    if generation.get() == token then
+      outcome match
+        case Right(Some(next)) => shown.set(next)
+        case Right(None)       => ()
+        case Left(defect)      => shown.set(DashView.fromDefect(defect))
 
   private def loadIfCurrent(token: Long): Option[DashView] =
     if generation.get() == token then Some(load()) else None
@@ -75,10 +75,6 @@ object GlyphDash:
   private[dashglyphora] def runForOrigin[A](rawOrigin: String, openClient: () => HttpSyncClient)(
       runApp: GlyphDash => A
   ): A =
-    OriginChoice.parse(rawOrigin) match
-      case Left(failure) =>
-        runApp(GlyphDash(() => DashView.Failed(failure)))
-      case Right(origin) =>
-        Using.resource(openClient()) { client =>
-          runApp(GlyphDash(() => ApiClient.load(client, origin)))
-        }
+    ApiClient.withLoader(rawOrigin, openClient) { load =>
+      runApp(GlyphDash(load))
+    }

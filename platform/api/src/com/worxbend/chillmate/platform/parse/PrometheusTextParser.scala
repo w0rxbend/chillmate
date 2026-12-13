@@ -23,15 +23,16 @@ final class PrometheusTextParser extends ExpositionParser:
     val contentEnd =
       if lineEnd > lineStart && body.charAt(lineEnd - 1) == '\r' then lineEnd - 1
       else lineEnd
-    parseLine(body, lineStart, contentEnd) match
-      case LineOutcome.Invalid => ParseOutcome.Rejected
-      case LineOutcome.Ignored =>
-        if newline < 0 then ParseOutcome.Accepted(samples.result())
-        else parseLines(body, newline + 1, samples)
-      case LineOutcome.Sample(gauge) =>
-        val _ = samples.addOne(gauge)
-        if newline < 0 then ParseOutcome.Accepted(samples.result())
-        else parseLines(body, newline + 1, samples)
+    val lineValid =
+      parseLine(body, lineStart, contentEnd) match
+        case LineOutcome.Invalid => false
+        case LineOutcome.Ignored => true
+        case LineOutcome.Sample(gauge) =>
+          val _ = samples.addOne(gauge)
+          true
+    if !lineValid then ParseOutcome.Rejected
+    else if newline < 0 then ParseOutcome.Accepted(samples.result())
+    else parseLines(body, newline + 1, samples)
 
   private def parseLine(body: String, start: Int, end: Int): LineOutcome =
     val trimmedStart = skipAsciiSpaces(body, start, end)

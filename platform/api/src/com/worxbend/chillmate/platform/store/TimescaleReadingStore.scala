@@ -146,10 +146,10 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
     session.queryOne(SqlText.findCursor, _.setString(1, token), StoreCodecs.readCursor)
 
   private def findHubOn(tx: JdbcSession.Tx, id: HubId): Option[HubRecord] =
-    session.selectAll(tx, SqlText.findHub, _.setString(1, id.value), StoreCodecs.readHub).headOption
+    session.selectOne(tx, SqlText.findHub, _.setString(1, id.value), StoreCodecs.readHub)
 
   private def lockHubOn(tx: JdbcSession.Tx, id: HubId): Option[HubRecord] =
-    session.selectAll(tx, SqlText.lockHub, _.setString(1, id.value), StoreCodecs.readHub).headOption
+    session.selectOne(tx, SqlText.lockHub, _.setString(1, id.value), StoreCodecs.readHub)
 
   private def queryLatestSamplesForHub(hubId: HubId, sensorIds: Vector[SensorId]): Vector[SampleRecord] =
     session.readOnly { tx =>
@@ -165,8 +165,7 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
 
   private def hasChildren(tx: JdbcSession.Tx, id: HubId): Boolean =
     session
-      .selectAll(tx, SqlText.hasChildren, StoreCodecs.bindHasChildren(id), _.getBoolean(1))
-      .headOption
+      .selectOne(tx, SqlText.hasChildren, StoreCodecs.bindHasChildren(id), _.getBoolean(1))
       .contains(true)
 
   private def sensorsOn(tx: JdbcSession.Tx, hubId: HubId): Vector[SensorRecord] =
@@ -201,7 +200,7 @@ final class TimescaleReadingStore(dataSource: DataSource, ids: IdSource) extends
     session.execute(tx, SqlText.completeKey)(StoreCodecs.bindCompleteKey(write))
 
   private def loadKey(tx: JdbcSession.Tx, key: String): Option[StoredKey] =
-    session.selectAll(tx, SqlText.findKey, _.setString(1, key), StoreCodecs.readKey).headOption
+    session.selectOne(tx, SqlText.findKey, _.setString(1, key), StoreCodecs.readKey)
 end TimescaleReadingStore
 
 object TimescaleReadingStore:

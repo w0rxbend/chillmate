@@ -1,6 +1,7 @@
 package com.worxbend.chillmate.platform.panel
 
 import java.io.IOException
+import java.util.concurrent.TimeoutException
 import scala.annotation.tailrec
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
@@ -12,6 +13,8 @@ import wvlet.uni.http.HttpException
 import wvlet.uni.http.HttpMaxRetryException
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
+import wvlet.uni.json.JSON
+import wvlet.uni.json.JSON.JSONValue
 import wvlet.uni.rx.OnCompletion
 import wvlet.uni.rx.OnFailure
 import wvlet.uni.rx.OnNext
@@ -64,42 +67,70 @@ private[panel] object PanelClient:
   ): Future[Either[LoadFailure, Vector[A]]] =
     allWith[A, P](token => get[P](url(token)))
 
+  private final case class PageLimits(maxRows: Int, maxPages: Int)
+
+  private final case class PageAcc[A](rows: Vector[A], seenTokens: Set[String], pagesRead: Int):
+    def append(pageRows: Vector[A]): PageAcc[A] =
+      PageAcc(rows ++ pageRows, seenTokens, pagesRead + 1)
+
+    def withToken(token: String): PageAcc[A] =
+      copy(seenTokens = seenTokens + token)
+
   private[panel] def allWith[A, P <: WirePage[A]](
       fetch: Option[String] => Future[Either[LoadFailure, P]],
       maxRows: Int = MaxRows,
       maxPages: Int = MaxPages,
   )(using ExecutionContext): Future[Either[LoadFailure, Vector[A]]] =
-    def shouldContinue(page: P, seen: Set[String], totalRows: Int, pagesRead: Int): Boolean =
-      page.next_page_token.exists { pageToken =>
-        pageToken.nonEmpty && page.rowsOnPage.nonEmpty && !seen.contains(pageToken) &&
-          totalRows < maxRows && pagesRead < maxPages
-      }
+    fetchPage(fetch, PageLimits(maxRows, maxPages), None, PageAcc(Vector.empty, Set.empty, 0))
 
-    def from(
-        token: Option[String],
-        rows: Vector[A],
-        seen: Set[String],
-        pages: Int,
-    ): Future[Either[LoadFailure, Vector[A]]] =
-      fetch(token).flatMap {
-        case Left(failure) => Future.successful(Left(failure))
-        case Right(page) =>
-          val next = rows ++ page.rowsOnPage
-          val nextPages = pages + 1
-          if shouldContinue(page, seen, next.length, nextPages) then
-            val nextToken = page.next_page_token
-            from(nextToken, next, seen ++ nextToken, nextPages)
-          else Future.successful(Right(next))
-      }
-    from(None, Vector.empty, Set.empty, 0)
+  private def fetchPage[A, P <: WirePage[A]](
+      fetch: Option[String] => Future[Either[LoadFailure, P]],
+      limits: PageLimits,
+      token: Option[String],
+      acc: PageAcc[A],
+  )(using ExecutionContext): Future[Either[LoadFailure, Vector[A]]] =
+    fetch(token).flatMap {
+      case Left(failure) => Future.successful(Left(failure))
+      case Right(page)   => advancePage(fetch, limits, page, acc)
+    }
+
+  private def advancePage[A, P <: WirePage[A]](
+      fetch: Option[String] => Future[Either[LoadFailure, P]],
+      limits: PageLimits,
+      page: P,
+      acc: PageAcc[A],
+  )(using ExecutionContext): Future[Either[LoadFailure, Vector[A]]] =
+    val next = acc.append(page.rowsOnPage)
+    nextPageToken(page, next, limits) match
+      case Some(nextToken) => fetchPage(fetch, limits, Some(nextToken), next.withToken(nextToken))
+      case None            => Future.successful(Right(next.rows))
+
+  private def nextPageToken[A](page: WirePage[A], acc: PageAcc[A], limits: PageLimits): Option[String] =
+    page.next_page_token.filter { token =>
+      isFreshToken(token, page.rowsOnPage, acc.seenTokens) && withinLimits(acc, limits)
+    }
+
+  private def isFreshToken[A](token: String, pageRows: Vector[A], seenTokens: Set[String]): Boolean =
+    token.nonEmpty && pageRows.nonEmpty && !seenTokens.contains(token)
+
+  private def withinLimits[A](acc: PageAcc[A], limits: PageLimits): Boolean =
+    acc.rows.length < limits.maxRows && acc.pagesRead < limits.maxPages
 
   private def decodeResponse[A](response: Response)(using Weaver[A]): Either[LoadFailure, A] =
-    if response.statusCode != 200 then Left(LoadFailure(Some(response.statusCode)))
+    if response.statusCode != 200 then Left(LoadFailure(Option.when(response.statusCode > 0)(response.statusCode)))
     else response.contentAsString.flatMap(decode[A]).toRight(LoadFailure(None))
 
-  private def decode[A](text: String)(using Weaver[A]): Option[A] =
-    try Some(Weaver.fromJson[A](text))
+  private def decode[A](text: String)(using weaver: Weaver[A]): Option[A] =
+    try
+      val parsed = JSON.parse(text)
+      val decoded = weaver.fromJSONValue(parsed)
+      Option.when(isValidDecoded(decoded, parsed))(decoded)
     catch case NonFatal(_) => None
+
+  private def isValidDecoded[A](decoded: A, parsed: JSONValue): Boolean =
+    decoded match
+      case page: WirePage[?] => WirePage.isValidDocument(page, parsed)
+      case _                 => decoded != null
 
   @tailrec
   private def statusOf(error: Throwable): Option[Int] =
@@ -107,8 +138,8 @@ private[panel] object PanelClient:
       case http: HttpException => http.statusCode.filter(_ > 0)
       case http: HttpMaxRetryException =>
         http.getCause match
-          case _: js.JavaScriptException | _: IOException    => None
-          case inner: HttpException                          => statusOf(inner)
-          case inner: HttpMaxRetryException if inner ne http => statusOf(inner)
-          case _                                             => Option(http.response).map(_.statusCode).filter(_ > 0)
+          case _: js.JavaScriptException | _: IOException | _: TimeoutException => None
+          case inner: HttpException                                             => statusOf(inner)
+          case inner: HttpMaxRetryException if inner ne http                    => statusOf(inner)
+          case _ => Option(http.response).map(_.statusCode).filter(_ > 0)
       case _ => None

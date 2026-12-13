@@ -10,7 +10,7 @@ object SensorId:
 
   def fromToken(token: String): SensorId =
     val candidate = "s" + token
-    require(IdPattern.isSensor(candidate), s"Invalid SensorId token: $token")
+    require(IdPattern.isSensorToken(candidate), s"Invalid SensorId token: $token")
     candidate
 
   /** For an id this service wrote before, such as a stored row or a page cursor key. */

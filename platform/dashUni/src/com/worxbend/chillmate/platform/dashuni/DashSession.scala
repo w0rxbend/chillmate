@@ -1,6 +1,5 @@
 package com.worxbend.chillmate.platform.dashuni
 
-import com.worxbend.chillmate.platform.dash.DashFailure
 import com.worxbend.chillmate.platform.dash.DashText
 import com.worxbend.chillmate.platform.dash.DashView
 
@@ -25,8 +24,7 @@ object DashSession:
 
   private def safeLoad(load: () => DashView): DashView =
     try load()
-    catch
-      case NonFatal(defect) => DashView.Failed(DashFailure.Defect(defect.getClass.getSimpleName))
+    catch case NonFatal(defect) => DashView.fromDefect(defect)
 
   private def write(io: TerminalIO, prefix: String, body: String, tintTitle: String => String): Unit =
     io.write(prefix + tintFirst(body, tintTitle))
@@ -74,13 +72,14 @@ object DashSession:
       try
         step()
         failure
-      catch
-        case NonFatal(cleanupError) =>
-          failure match
-            case Some(first) =>
-              first.addSuppressed(cleanupError)
-              failure
-            case None => Some(cleanupError)
+      catch case NonFatal(cleanupError) => recordCleanupError(failure, cleanupError)
+
+    private def recordCleanupError(failure: Option[Throwable], cleanupError: Throwable): Option[Throwable] =
+      failure match
+        case Some(first) =>
+          first.addSuppressed(cleanupError)
+          failure
+        case None => Some(cleanupError)
 
     private def onKey(bytes: Array[Byte]): Boolean =
       if bytes.isEmpty then false

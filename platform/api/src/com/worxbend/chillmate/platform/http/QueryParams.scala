@@ -19,24 +19,21 @@ object QueryParams:
       allowed: Set[String],
       requestId: String,
   ): Either[Response, Map[String, String]] =
-    validateAt(parsed, 0, Map.empty, None, allowed, requestId)
-
-  @tailrec
-  private def validateAt(
-      parsed: Vector[(String, String)],
-      index: Int,
-      values: Map[String, String],
-      unknown: Option[String],
-      allowed: Set[String],
-      requestId: String,
-  ): Either[Response, Map[String, String]] =
-    if index >= parsed.length then finishValidation(values, unknown, requestId)
-    else
-      val (name, value) = parsed(index)
-      if values.contains(name) then Left(repeatedParam(name, requestId))
+    @tailrec
+    def validateAt(
+        index: Int,
+        values: Map[String, String],
+        unknown: Option[String],
+    ): Either[Response, Map[String, String]] =
+      if index >= parsed.length then finishValidation(values, unknown, requestId)
       else
-        val nextUnknown = unknown.orElse(Option.when(!allowed.contains(name))(name))
-        validateAt(parsed, index + 1, values.updated(name, value), nextUnknown, allowed, requestId)
+        val (name, value) = parsed(index)
+        if values.contains(name) then Left(repeatedParam(name, requestId))
+        else
+          val nextUnknown = unknown.orElse(Option.when(!allowed.contains(name))(name))
+          validateAt(index + 1, values.updated(name, value), nextUnknown)
+
+    validateAt(0, Map.empty, None)
 
   private def finishValidation(
       values: Map[String, String],
@@ -44,14 +41,11 @@ object QueryParams:
       requestId: String,
   ): Either[Response, Map[String, String]] =
     unknown match
-      case None => Right(values)
-      case Some(name) =>
-        val detail = s"Unknown query parameter $name."
-        Left(Problems.invalid(requestId, detail, Problems.field(detail, name)))
+      case None       => Right(values)
+      case Some(name) => Left(Problems.invalidParameter(requestId, name, s"Unknown query parameter $name."))
 
   private def repeatedParam(name: String, requestId: String): Response =
-    val detail = "A query parameter is repeated."
-    Problems.invalid(requestId, detail, Problems.field(detail, name))
+    Problems.invalidParameter(requestId, name, "A query parameter is repeated.")
 
   private def pairs(raw: Option[String], requestId: String): Either[Response, Vector[(String, String)]] =
     raw match
@@ -77,7 +71,7 @@ object QueryParams:
     val cut = raw.indexOf('=')
     val (name, value) = if cut < 0 then (raw, "") else (raw.substring(0, cut), raw.substring(cut + 1))
     for
-      decodedName <- decodeComponent(name)
+      decodedName <- decodeComponent(name).filter(_.nonEmpty)
       decodedValue <- decodeComponent(value)
     yield (decodedName, decodedValue)
 
@@ -90,16 +84,21 @@ object QueryParams:
   @tailrec
   private def decodeFrom(raw: String, index: Int, out: ByteArrayOutputStream): Option[Array[Byte]] =
     if index >= raw.length then Some(out.toByteArray)
-    else if raw.charAt(index) == '%' then
-      escapedByte(raw, index) match
-        case None => None
-        case Some(byte) =>
-          out.write(byte)
-          decodeFrom(raw, index + 3, out)
     else
-      val width = Character.charCount(raw.codePointAt(index))
-      out.write(raw.substring(index, index + width).getBytes(StandardCharsets.UTF_8))
-      decodeFrom(raw, index + width, out)
+      raw.charAt(index) match
+        case '%' =>
+          escapedByte(raw, index) match
+            case None => None
+            case Some(byte) =>
+              out.write(byte)
+              decodeFrom(raw, index + 3, out)
+        case ch if ch < 0x80 =>
+          out.write(ch.toInt)
+          decodeFrom(raw, index + 1, out)
+        case _ =>
+          val width = Character.charCount(raw.codePointAt(index))
+          out.write(raw.substring(index, index + width).getBytes(StandardCharsets.UTF_8))
+          decodeFrom(raw, index + width, out)
 
   /** Integer.parseInt also takes a sign, so "%+1" reads as 0x01. That quirk is kept on purpose. */
   private def escapedByte(raw: String, index: Int): Option[Int] =

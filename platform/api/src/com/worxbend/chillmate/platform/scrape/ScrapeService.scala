@@ -29,21 +29,22 @@ final class ScrapeService(
   def scrape(hub: HubRecord, record: Option[ScrapeRecord => IdempotencyWrite]): ScrapeAttempt =
     val started = clock.instant()
     val fetched = gate.fetch(hub.id.value, hub.metricsUrl)
-    val finished = clock.instant()
+    val end = clock.instant()
+    val finished = if end.isBefore(started) then started else end
     val times = ScrapeTimes(started, finished, finished)
-    def store(capture: Either[ScrapeOutcome.Failed, Vector[GaugeSample]]): ScrapeAttempt =
+    def store(capture: Either[ScrapeOutcome.Failed, Vector[GaugeSample]], rawBody: Option[String]): ScrapeAttempt =
       commit(hub, times, capture, record) match
         case Some(saved) =>
-          remember(hub.id, fetched)
+          rawBody.foreach(body => latest.remember(hub.id.value, body))
           ScrapeAttempt.Stored(saved)
         case None => ScrapeAttempt.MissingHub
     fetched match
       case HubFetch.Shed         => ScrapeAttempt.Shed
       case HubFetch.Open         => ScrapeAttempt.Open
-      case HubFetch.Text(text)   => store(parsed(text))
-      case HubFetch.Invalid      => store(Left(ScrapeOutcome.expositionInvalid))
-      case HubFetch.Status(code) => store(Left(ScrapeOutcome.upstreamStatus(code)))
-      case HubFetch.Unavailable  => store(Left(ScrapeOutcome.upstreamUnavailable))
+      case HubFetch.Text(text)   => store(parsed(text), Some(text))
+      case HubFetch.Invalid      => store(Left(ScrapeOutcome.expositionInvalid), None)
+      case HubFetch.Status(code) => store(Left(ScrapeOutcome.upstreamStatus(code)), None)
+      case HubFetch.Unavailable  => store(Left(ScrapeOutcome.upstreamUnavailable), None)
 
   private def parsed(text: String): Either[ScrapeOutcome.Failed, Vector[GaugeSample]] =
     parser.parse(text) match
@@ -57,8 +58,3 @@ final class ScrapeService(
       record: Option[ScrapeRecord => IdempotencyWrite],
   ): Option[ScrapeRecord] =
     store.commitScrapeIfPresent(ScrapeCommit(hub.id, ids.resourceId(), times, hub.metricsUrl, capture), record)
-
-  private def remember(hubId: HubId, fetched: HubFetch): Unit =
-    fetched match
-      case HubFetch.Text(body) => latest.remember(hubId.value, body)
-      case _                   => ()

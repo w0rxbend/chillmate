@@ -118,7 +118,19 @@ object ApiFixture:
 
   def requestFingerprint(request: Request): RequestFingerprint =
     val digest = MessageDigest.getInstance("SHA-256").digest(request.content.toContentBytes)
-    RequestFingerprint(request.method.name, request.path, request.query.getOrElse(""), digest)
+    RequestFingerprint(request.method.name, normalizedPath(request.path), request.query.getOrElse(""), digest)
+
+  private def normalizedPath(raw: String): String =
+    val stripped =
+      if raw.regionMatches(true, 0, "http://", 0, 7) || raw.regionMatches(true, 0, "https://", 0, 8) then
+        val rest = raw.substring(raw.indexOf("://") + 3)
+        val delim = rest.indexWhere(ch => ch == '/' || ch == '?' || ch == '#')
+        if delim >= 0 && rest.charAt(delim) == '/' then
+          val end = rest.indexWhere(ch => ch == '?' || ch == '#', delim + 1)
+          if end < 0 then rest.substring(delim) else rest.substring(delim, end)
+        else "/"
+      else raw
+    stripped.replace("%3A", ":").replace("%3a", ":")
 
   def call(client: HttpSyncClient, request: Request): Response =
     try client.send(request)

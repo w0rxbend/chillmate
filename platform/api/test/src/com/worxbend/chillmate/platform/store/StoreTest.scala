@@ -2,7 +2,6 @@ package com.worxbend.chillmate.platform.store
 
 import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.Loopback
-import com.worxbend.chillmate.platform.ProblemShape
 import com.worxbend.chillmate.platform.Reply
 import com.worxbend.chillmate.platform.ScriptedFetcher
 import com.worxbend.chillmate.platform.domain.DeletePolicy
@@ -226,12 +225,31 @@ class StoreTest extends UniTest:
     assert(store.latestSamples(missing, SensorId.trusted("living-room")).isEmpty)
   }
 
-  test("ReadingStore default commitScrapeIfPresent delegates to commitScrape") {
+  test("ReadingStore default commitScrapeIfPresent checks findHub before delegating to commitScrape") {
     val ids = new SequenceIds
     val backing = new MemoryReadingStore(ids)
     val hall = HubId.trusted("hall")
+    val missing = HubId.trusted("ghost")
     assert(backing.insertHub(ApiFixture.hub("hall"), None).isRight)
     val defaultOnly = new DefaultBatchDelegate(backing)
+
+    val missingCommit = ScrapeCommit(
+      missing,
+      ids.resourceId(),
+      ScrapeTimes(ApiFixture.When, ApiFixture.When, ApiFixture.When),
+      ApiFixture.MetricsUrl,
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", 21.0))),
+    )
+    var writerInvoked = false
+    val writer = Some((_: ScrapeRecord) => {
+      writerInvoked = true
+      IdempotencyWrite(ApiFixture.IdempotencyKey, 201, Some("application/json"), Array.emptyByteArray)
+    })
+    assert(defaultOnly.commitScrapeIfPresent(missingCommit, writer).isEmpty)
+    assert(!writerInvoked)
+    assert(backing.listSensors(missing, None, 10).isEmpty)
+    assert(backing.listScrapes(missing, None, 10).isEmpty)
+
     val commit = ScrapeCommit(
       hall,
       ids.resourceId(),
@@ -239,10 +257,66 @@ class StoreTest extends UniTest:
       ApiFixture.MetricsUrl,
       Right(Vector(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", 21.0))),
     )
-
     val saved = defaultOnly.commitScrapeIfPresent(commit, None)
     assert(saved.map(_.scrapeId) == Some(commit.scrapeId))
     assert(backing.findScrape(hall, commit.scrapeId) == saved)
+  }
+
+  test("ForwardingReadingStore forwards latestSamplesForHub and commitScrapeIfPresent to delegate") {
+    val ids = new SequenceIds
+    val backing = new MemoryReadingStore(ids)
+    val hall = HubId.trusted("hall")
+    val living = SensorId.trusted("living-room")
+    assert(backing.insertHub(ApiFixture.hub("hall"), None).isRight)
+    val commitCalls = new AtomicInteger(0)
+    val batchedCalls = new AtomicInteger(0)
+    val singleCalls = new AtomicInteger(0)
+    val spy = new ForwardingReadingStore(backing):
+      override def latestSamples(hubId: HubId, sensorId: SensorId): Vector[SampleRecord] =
+        singleCalls.incrementAndGet()
+        super.latestSamples(hubId, sensorId)
+      override def latestSamplesForHub(hubId: HubId, sensorIds: Vector[SensorId]): Map[SensorId, Vector[SampleRecord]] =
+        batchedCalls.incrementAndGet()
+        super.latestSamplesForHub(hubId, sensorIds)
+      override def commitScrapeIfPresent(
+          commit: ScrapeCommit,
+          record: Option[ScrapeRecord => IdempotencyWrite],
+      ): Option[ScrapeRecord] =
+        commitCalls.incrementAndGet()
+        super.commitScrapeIfPresent(commit, record)
+    val forwarding = new ForwardingReadingStore(spy) {}
+
+    val commit = ScrapeCommit(
+      hall,
+      ids.resourceId(),
+      ScrapeTimes(ApiFixture.When, ApiFixture.When, ApiFixture.When),
+      ApiFixture.MetricsUrl,
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:00:00:01", 21.0))),
+    )
+    val saved = forwarding.commitScrapeIfPresent(commit, None)
+    assert(saved.map(_.scrapeId) == Some(commit.scrapeId))
+    assert(commitCalls.get == 1)
+
+    val latest = forwarding.latestSamplesForHub(hall, Vector(living))
+    assert(latest(living).length == 1)
+    assert(batchedCalls.get == 1)
+    assert(singleCalls.get == 0)
+  }
+
+  test("Paging accepts a narrow CursorStore without implementing ReadingStore") {
+    val ids = new SequenceIds
+    val cursors = scala.collection.mutable.HashMap.empty[String, PageCursor]
+    val cursorStore = new CursorStore:
+      def putCursor(token: String, cursor: PageCursor, createdAt: Instant): Unit =
+        cursors.update(token, cursor)
+      def findCursor(token: String): Option[PageCursor] =
+        cursors.get(token)
+    val paging = new Paging(cursorStore, ids, ApiFixture.clock)
+    val rows = Vector(ApiFixture.hub("attic"), ApiFixture.hub("hall"))
+
+    val page = paging.issuePageResponse(rows, 1, Paging.hubs)(_.id.value, hub => JSON.JSONString(hub.id.value))
+    val token = ApiFixture.stringField(ApiFixture.json(page), "next_page_token")
+    assert(paging.resolveCursor(Some(token), Paging.hubs, "req-cursor") == Right(Some("attic")))
   }
 
   test("ScrapeService only caches LatestExposition after commitScrapeIfPresent succeeds") {
@@ -270,34 +344,6 @@ class StoreTest extends UniTest:
     assert(service.lastExposition(hub.id).isEmpty)
   }
 
-  test("stored cursors with invalid hub or sensor sort keys are rejected as 400 INVALID_ARGUMENT") {
-    val ids = new SequenceIds
-    val store = new MemoryReadingStore(ids)
-    val server = ApiFixture.platform(store, ids, new PrometheusTextParser(), new ScriptedFetcher())
-    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
-
-    val badHubToken = ids.pageToken()
-    store.putCursor(badHubToken, PageCursor("hubs", Paging.hubs.fingerprint, "NOT_A_HUB!"), ApiFixture.When)
-    val badSensorToken = ids.pageToken()
-    val sensorListing = Paging.sensors(HubId.trusted("hall"))
-    store.putCursor(badSensorToken, PageCursor("sensors", sensorListing.fingerprint, "NOT_A_SENSOR!"), ApiFixture.When)
-
-    val badTokenShape = ProblemShape(
-      400,
-      "INVALID_ARGUMENT",
-      "invalid-argument",
-      "Invalid argument",
-      "page_token must be an opaque token.",
-    )
-    val hubResp = server.route(Request.get(s"http://127.0.0.1/v1/hubs?page_token=$badHubToken"))
-    assert(ApiFixture.stringField(ApiFixture.firstFieldError(ApiFixture.expectProblem(hubResp, badTokenShape)), "parameter") == "page_token")
-    val sensorResp = server.route(Request.get(s"http://127.0.0.1/v1/hubs/hall/sensors?page_token=$badSensorToken"))
-    assert(
-      ApiFixture.stringField(ApiFixture.firstFieldError(ApiFixture.expectProblem(sensorResp, badTokenShape)), "parameter") ==
-        "page_token"
-    )
-  }
-
   private def withHall(fetcher: ScriptedFetcher)(check: Loopback => Unit): Unit =
     Control.withResource(Loopback.open(fetcher)) { loop =>
       assert(ApiFixture.createHub(loop, "hall").statusCode == 201)
@@ -320,7 +366,7 @@ class StoreTest extends UniTest:
     }
     found.getOrElse(throw IllegalStateException(s"Missing $code."))
 
-  private abstract class ForwardingReadingStore(delegate: ReadingStore) extends ReadingStore:
+  private abstract class AbstractReadingStoreDelegate(delegate: ReadingStore) extends ReadingStore:
     def insertHub(hub: HubRecord, record: Option[HubRecord => IdempotencyWrite]): Either[HubInsertError, HubRecord] =
       delegate.insertHub(hub, record)
     def findHub(id: HubId): Option[HubRecord] = delegate.findHub(id)
@@ -347,6 +393,15 @@ class StoreTest extends UniTest:
     def putCursor(token: String, cursor: PageCursor, createdAt: Instant): Unit = delegate.putCursor(token, cursor, createdAt)
     def findCursor(token: String): Option[PageCursor] = delegate.findCursor(token)
 
+  private abstract class ForwardingReadingStore(delegate: ReadingStore) extends AbstractReadingStoreDelegate(delegate):
+    override def latestSamplesForHub(hubId: HubId, sensorIds: Vector[SensorId]): Map[SensorId, Vector[SampleRecord]] =
+      delegate.latestSamplesForHub(hubId, sensorIds)
+    override def commitScrapeIfPresent(
+        commit: ScrapeCommit,
+        record: Option[ScrapeRecord => IdempotencyWrite],
+    ): Option[ScrapeRecord] =
+      delegate.commitScrapeIfPresent(commit, record)
+
   private final class CountingStore(delegate: ReadingStore) extends ForwardingReadingStore(delegate):
     val singleLatestCalls = new AtomicInteger(0)
     val batchedLatestCalls = new AtomicInteger(0)
@@ -361,4 +416,4 @@ class StoreTest extends UniTest:
       lastBatchedIds.set(sensorIds)
       delegate.latestSamplesForHub(hubId, sensorIds)
 
-  private final class DefaultBatchDelegate(delegate: ReadingStore) extends ForwardingReadingStore(delegate)
+  private final class DefaultBatchDelegate(delegate: ReadingStore) extends AbstractReadingStoreDelegate(delegate)

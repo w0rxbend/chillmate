@@ -11,62 +11,50 @@ private[panel] object Chart:
   private val Height: Double = 220d
   private val Buckets: Int = 300
   private val PointRadius: String = "3"
+  private val ChartSeriesStyle: SeriesStyle = SeriesStyle("chart", Width, Height, PointRadius)
   private val GridFractions: Vector[Double] = Vector(0.25, 0.5, 0.75)
 
-  def render(data: ChartData): dom.Element =
-    val points = Series.downsample(data.points, Buckets)
-    val domain = domainFor(points, data)
-    val plotted = Plotted(points, domain, data)
+  def render(chart: ChartData): dom.Element =
+    val points = Series.downsample(chart.points, Buckets)
+    val domain = domainFor(points, chart)
+    val plotted = Plotted(points, domain, chart)
     val plot = Html.append(Html.el("div", "chart-plot"), shape(plotted))
     val pointer = Pointer(Html.el("div", "chart-cross"), Html.el("div", "chart-dot"), Html.el("div", "chart-tip"))
     Html.add(plot, pointer.all*)
     follow(plot, pointer, plotted)
-    Html.append(Html.el("div", "chart"), yLabels(domain, data.gauge), plot, xLabels(domain, data.window))
+    Html.append(Html.el("div", "chart"), yLabels(domain, chart.gauge), plot, xLabels(domain, chart.window))
 
   /** Keeps samples past the client clock inside the window instead of skewing off the right edge. */
-  private[panel] def domainFor(points: Vector[Point], data: ChartData): PlotDomain =
-    Plot.windowDomain(points, data.nowMillis, data.window.spanMillis, data.gauge.scale.minSpan)
+  private[panel] def domainFor(points: Vector[Point], chart: ChartData): PlotDomain =
+    Plot.windowDomain(points, chart.nowMillis, chart.window.spanMillis, chart.gauge.scale.minSpan)
 
   /** The downsampled points, the range they map onto, and what they show. */
-  private final case class Plotted(points: Vector[Point], domain: PlotDomain, data: ChartData)
+  private final case class Plotted(points: Vector[Point], domain: PlotDomain, chart: ChartData)
 
   private final case class Pointer(cross: dom.Element, dot: dom.Element, tip: dom.Element):
     def all: Vector[dom.Element] = Vector(cross, dot, tip)
 
-  private def path(css: String, d: String): dom.Element =
-    Svg.el("path", "class" -> css, "d" -> d, "vector-effect" -> "non-scaling-stroke")
-
-  private def pointMarker(point: Point, domain: PlotDomain): dom.Element =
-    Svg.el(
-      "circle",
-      "class" -> "chart-point",
-      "cx" -> Plot.round(domain.x(point.atMillis, Width)),
-      "cy" -> Plot.round(domain.y(point.value, Height)),
-      "r" -> PointRadius,
-      "fill" -> "var(--accent)",
-    )
+  private def addGridLines(root: dom.Element): Unit =
+    GridFractions.foreach { fraction =>
+      val y = Plot.round(Height * fraction)
+      Html.add(
+        root,
+        Svg.el("path", "class" -> "chart-grid", "d" -> s"M0 $y L$Width $y", "vector-effect" -> "non-scaling-stroke"),
+      )
+    }
 
   private def shape(plotted: Plotted): dom.Element =
-    val Plotted(points, domain, data) = plotted
+    val Plotted(points, domain, chart) = plotted
     val root = Svg.el(
       "svg",
       "class" -> "chart-shape",
       "viewBox" -> s"0 0 $Width $Height",
       "preserveAspectRatio" -> "none",
       "role" -> "img",
-      "aria-label" -> s"${data.gauge.label} over the last ${data.window.label}",
+      "aria-label" -> s"${chart.gauge.label} over the last ${chart.window.label}",
     )
-    GridFractions.foreach { fraction =>
-      val y = Plot.round(Height * fraction)
-      Html.add(root, path("chart-grid", s"M0 $y L$Width $y"))
-    }
-    val computed = Plot.paths(points, domain, Width, Height)
-    Html.add(
-      root,
-      Svg.el("path", "class" -> "chart-area", "d" -> computed.area),
-      path("chart-line", computed.line),
-    )
-    computed.singles.foreach(point => Html.add(root, pointMarker(point, domain)))
+    addGridLines(root)
+    Svg.appendSeries(root, points, domain, ChartSeriesStyle)
     root
 
   private def follow(plot: dom.Element, pointer: Pointer, plotted: Plotted): Unit =
@@ -82,14 +70,14 @@ private[panel] object Chart:
     plot.addEventListener("pointercancel", onHide)
 
   private def show(pointer: Pointer, point: Point, plotted: Plotted): Unit =
-    val Plotted(_, domain, data) = plotted
+    val Plotted(_, domain, chart) = plotted
     val left = s"${Plot.round(domain.x(point.atMillis, Width) / Width * 100)}%"
     val top = s"${Plot.round(domain.y(point.value, Height) / Height * 100)}%"
     pointer.cross.setAttribute("style", s"left: $left")
     pointer.dot.setAttribute("style", s"left: $left; top: $top")
     pointer.tip.setAttribute("style", s"left: $left")
-    val reading = s"${GaugeText.value(data.gauge, point.value)} ${data.gauge.unit}"
-    pointer.tip.textContent = s"$reading, ${moment(point.atMillis, data.window)}"
+    val reading = s"${GaugeText.value(chart.gauge, point.value)} ${chart.gauge.unit}"
+    pointer.tip.textContent = s"$reading, ${moment(point.atMillis, chart.window)}"
     pointer.all.foreach(_.classList.add("shown"))
 
   private def hide(pointer: Pointer): Unit = pointer.all.foreach(_.classList.remove("shown"))
@@ -97,16 +85,18 @@ private[panel] object Chart:
   private def yLabels(domain: PlotDomain, gauge: Gauge): dom.Element =
     Html.append(
       Html.el("div", "chart-y"),
-      Html.text("span", "chart-label", s"${GaugeText.value(gauge, domain.high)} ${gauge.unit}"),
-      Html.text("span", "chart-label", s"${GaugeText.value(gauge, domain.low)} ${gauge.unit}"),
+      label(s"${GaugeText.value(gauge, domain.high)} ${gauge.unit}"),
+      label(s"${GaugeText.value(gauge, domain.low)} ${gauge.unit}"),
     )
 
   private def xLabels(domain: PlotDomain, window: Window): dom.Element =
     Html.append(
       Html.el("div", "chart-x"),
-      Html.text("span", "chart-label", moment(domain.startMillis, window)),
-      Html.text("span", "chart-label", "now"),
+      label(moment(domain.startMillis, window)),
+      label("now"),
     )
+
+  private def label(text: String): dom.Element = Html.spanText("chart-label", text)
 
   /** A clock time for a short window, a day and a time for a week. */
   def moment(atMillis: Double, window: Window): String = DisplayText.moment(atMillis, window)

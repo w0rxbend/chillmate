@@ -1,6 +1,6 @@
 package com.worxbend.chillmate.platform.panel
 
-import org.scalajs.dom
+import PanelTestSupport.*
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
@@ -11,22 +11,6 @@ import utest.*
 object DashPageTest extends TestSuite:
   private given ExecutionContext = JSExecutionContext.queue
 
-  private val Now: Double = 1_800_000_000_000d
-
-  private def room(name: String): Room =
-    Room(
-      RoomId(s"hubs/home/sensors/$name"),
-      "hubs/home",
-      name,
-      "A4:C1:38:00:00:01",
-      Vector(Reading(Gauge.Temperature, 21d, Now), Reading(Gauge.Age, 5d, Now)),
-    )
-
-  private def flushMicrotasks(): Future[Unit] =
-    val done = Promise[Unit]()
-    val _ = js.timers.setTimeout(0)(done.success(()))
-    done.future
-
   val tests: Tests = Tests {
     test("initial hash selection triggers history load only when the selected room first appears in feed") {
       val hall = room("hall")
@@ -34,7 +18,7 @@ object DashPageTest extends TestSuite:
       var repaints = 0
       val initial = DashSelection(Some(hall.id), Gauge.Temperature, Window.Day)
 
-      val tracker = DashPage.SheetTracker(
+      val tracker = SheetTracker(
         initial,
         () => repaints += 1,
         history = Some { (_, _, _, _) =>
@@ -70,7 +54,7 @@ object DashPageTest extends TestSuite:
       val req3 = Promise[Either[LoadFailure, Vector[Point]]]()
       var calls = 0
 
-      val tracker = DashPage.SheetTracker(
+      val tracker = SheetTracker(
         DashSelection(None, Gauge.Temperature, Window.Day),
         () => (),
         history = Some { (_, _, _, _) =>
@@ -119,7 +103,7 @@ object DashPageTest extends TestSuite:
       val rooms = Vector(hall)
       var calls = 0
 
-      val tracker = DashPage.SheetTracker(
+      val tracker = SheetTracker(
         DashSelection(None, Gauge.Temperature, Window.Day),
         () => (),
         history = Some { (_, _, _, _) =>
@@ -161,7 +145,7 @@ object DashPageTest extends TestSuite:
       val pending = Promise[Either[LoadFailure, Vector[Point]]]()
       var repaints = 0
 
-      val tracker = DashPage.SheetTracker(
+      val tracker = SheetTracker(
         DashSelection(None, Gauge.Temperature, Window.Day),
         () => repaints += 1,
         history = Some((_, _, _, _) => pending.future),
@@ -204,7 +188,7 @@ object DashPageTest extends TestSuite:
       val req3 = Promise[Either[LoadFailure, Vector[Point]]]()
       var calls = 0
 
-      val tracker = DashPage.SheetTracker(
+      val tracker = SheetTracker(
         DashSelection(None, Gauge.Temperature, Window.Day),
         () => (),
         history = Some { (_, _, _, _) =>
@@ -243,7 +227,7 @@ object DashPageTest extends TestSuite:
       val sel = DashSelection(Some(hall.id), Gauge.Temperature, Window.Day)
       var calls = 0
 
-      val tracker = DashPage.SheetTracker(
+      val tracker = SheetTracker(
         DashSelection(None, Gauge.Temperature, Window.Day),
         () => (),
         history = Some { (_, _, _, _) =>
@@ -254,23 +238,21 @@ object DashPageTest extends TestSuite:
         clock = () => Now,
       )
 
-      assert(tracker.select(sel, rooms) == DashPage.SelectOutcome(selectionChanged = true, stateChanged = true))
+      assert(tracker.select(sel, rooms) == SelectOutcome.SelectionChanged)
       flushMicrotasks()
         .flatMap { _ =>
           assert(tracker.snapshot.status == LoadStatus.Failed(LoadFailure(Some(503))))
           // Same selection when room is absent cannot retry
-          assert(
-            tracker.select(sel, Vector.empty) == DashPage.SelectOutcome(selectionChanged = false, stateChanged = false)
-          )
+          assert(tracker.select(sel, Vector.empty) == SelectOutcome.Unchanged)
           // Same selection when failed and room is present retries
-          assert(tracker.select(sel, rooms) == DashPage.SelectOutcome(selectionChanged = false, stateChanged = true))
+          assert(tracker.select(sel, rooms) == SelectOutcome.Retried)
           flushMicrotasks()
         }
         .map { _ =>
           assert(calls == 2)
           assert(tracker.snapshot.status == LoadStatus.Ready)
           // Same selection when ready is a no-op
-          assert(tracker.select(sel, rooms) == DashPage.SelectOutcome(selectionChanged = false, stateChanged = false))
+          assert(tracker.select(sel, rooms) == SelectOutcome.Unchanged)
           assert(calls == 2)
         }
     }
@@ -284,7 +266,7 @@ object DashPageTest extends TestSuite:
       var calls = 0
       var repaints = 0
 
-      val tracker = DashPage.SheetTracker(
+      val tracker = SheetTracker(
         DashSelection(None, Gauge.Temperature, Window.Day),
         () => repaints += 1,
         history = Some { (_, _, _, _) =>
@@ -437,13 +419,14 @@ object DashPageTest extends TestSuite:
       }
     }
 
-    test("SelectOutcome enum cases expose expected flags and SheetTracker works directly") {
-      assert(!SelectOutcome.Unchanged.selectionChanged && !SelectOutcome.Unchanged.stateChanged)
-      assert(!SelectOutcome.Retried.selectionChanged && SelectOutcome.Retried.stateChanged)
-      assert(SelectOutcome.SelectionChanged.selectionChanged && SelectOutcome.SelectionChanged.stateChanged)
-      assert(DashPage.SelectOutcome(selectionChanged = false, stateChanged = false) == SelectOutcome.Unchanged)
-      assert(DashPage.SelectOutcome(selectionChanged = false, stateChanged = true) == SelectOutcome.Retried)
-      assert(DashPage.SelectOutcome(selectionChanged = true, stateChanged = true) == SelectOutcome.SelectionChanged)
+    test("SelectOutcome enum cases are exhaustive and SheetTracker works directly") {
+      assert(
+        SelectOutcome.values.toVector == Vector(
+          SelectOutcome.Unchanged,
+          SelectOutcome.Retried,
+          SelectOutcome.SelectionChanged,
+        )
+      )
 
       val hall = room("hall")
       val tracker = SheetTracker(
@@ -452,175 +435,399 @@ object DashPageTest extends TestSuite:
         history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
         clock = () => Now,
       )
-      assert(tracker.select(DashSelection(Some(hall.id), Gauge.Temperature, Window.Day), Vector(hall)) == SelectOutcome.SelectionChanged)
+      assert(
+        tracker.select(
+          DashSelection(Some(hall.id), Gauge.Temperature, Window.Day),
+          Vector(hall),
+        ) == SelectOutcome.SelectionChanged
+      )
+    }
+
+    test("SheetTracker.stop drops in-flight replies and reset clears load state and lastFeedLoadedAt") {
+      val hall = room("hall")
+      val loft = room("loft")
+      val pending1 = Promise[Either[LoadFailure, Vector[Point]]]()
+      var calls = 0
+      var repaints = 0
+
+      val tracker = SheetTracker(
+        DashSelection(None, Gauge.Temperature, Window.Day),
+        () => repaints += 1,
+        history = Some { (_, _, _, _) =>
+          calls += 1
+          if calls == 1 then pending1.future
+          else Future.successful(Right(Vector(Point(Now, 23d))))
+        },
+        clock = () => Now,
+      )
+
+      val hallSel = DashSelection(Some(hall.id), Gauge.Temperature, Window.Day)
+      val loftSel = DashSelection(Some(loft.id), Gauge.Humidity, Window.Week)
+      tracker.onFeed(FeedState(Vector(hall, loft), Map.empty, LoadStatus.Ready, Some(Now), Now))
+      val _ = tracker.select(hallSel, Vector(hall, loft))
+      assert(calls == 1)
+
+      tracker.stop()
+      pending1.success(Right(Vector(Point(Now, 19d))))
+      flushMicrotasks()
+        .flatMap { _ =>
+          assert(repaints == 0)
+          assert(tracker.snapshot.status == LoadStatus.Loading)
+          assert(tracker.snapshot.points.isEmpty)
+
+          // Reset replaces selection, resets load state to Pending, and clears lastFeedLoadedAt
+          tracker.reset(loftSel)
+          assert(tracker.selection == loftSel)
+          assert(tracker.snapshot.status == LoadStatus.Loading)
+
+          // Same loadedAtMillis still triggers a fresh load after reset
+          tracker.onFeed(FeedState(Vector(hall, loft), Map.empty, LoadStatus.Ready, Some(Now), Now))
+          flushMicrotasks()
+        }
+        .map { _ =>
+          assert(calls == 2)
+          assert(repaints == 1)
+          assert(tracker.snapshot.status == LoadStatus.Ready)
+          assert(tracker.snapshot.points == Vector(Point(Now, 23d)))
+        }
+    }
+
+    test("DashPage.stop closes open dialog without clobbering hash, drops late chart replies, and start resets from hash") {
+      val hall = room("hall")
+      val loft = room("loft")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Humidity, Window.Week))
+      val loftHash = PanelHash.write(DashSelection(Some(loft.id), Gauge.Battery, Window.Hour))
+      val inFlightHistory = Promise[Either[LoadFailure, Vector[Point]]]()
+      var sheetRequests = Vector.empty[(RoomId, Gauge, Window)]
+
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = true)
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall, loft)))),
+          history = Some { (targetRoom, gauge, window, _) =>
+            if gauge == Gauge.Temperature && window == Window.Day then
+              Future.successful(Right(Vector(Point(Now, 21d))))
+            else
+              sheetRequests = sheetRequests :+ (targetRoom.id, gauge, window)
+              if sheetRequests.length == 1 then inFlightHistory.future
+              else Future.successful(Right(Vector(Point(Now, 88d))))
+          },
+        )
+
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(env.dialog.open)
+            assert(sheetRequests == Vector((hall.id, Gauge.Humidity, Window.Week)))
+
+            // Stop closes the open dialog without changing the hash
+            page.stop()
+            val showModalsAtStop = env.dialog.showModalCalls
+            val livePaintsAtStop = env.liveEl.replaceChildrenCalls
+            val chartPaintsAtStop = env.chartEl.replaceChildrenCalls
+            assert(!env.dialog.open)
+            assert(env.hash == hallHash)
+            assert(env.replaceStateUrls.isEmpty)
+
+            // Late history reply resolving while stopped must not repaint or call showModal
+            inFlightHistory.success(Right(Vector(Point(Now, 45d))))
+            flushMicrotasks().map(_ => (showModalsAtStop, livePaintsAtStop, chartPaintsAtStop))
+          }
+          .flatMap { (showModalsAtStop, livePaintsAtStop, chartPaintsAtStop) =>
+            assert(!env.dialog.open)
+            assert(env.dialog.showModalCalls == showModalsAtStop)
+            assert(env.liveEl.replaceChildrenCalls == livePaintsAtStop)
+            assert(env.chartEl.replaceChildrenCalls == chartPaintsAtStop)
+            assert(env.hash == hallHash)
+
+            // Hash changes while stopped; restarting resets tracker to the new hash
+            env.hash = loftHash
+            page.start()
+            flushMicrotasks()
+          }
+          .map { _ =>
+            assert(env.dialog.open)
+            assert(env.hash == loftHash)
+            assert(env.replaceStateUrls.isEmpty)
+            assert(
+              sheetRequests == Vector(
+                (hall.id, Gauge.Humidity, Window.Week),
+                (loft.id, Gauge.Battery, Window.Hour),
+              )
+            )
+            page.stop()
+          }
+      }
+    }
+
+    test("DashPage user close button and backdrop click close synchronously so microtasks cannot reopen dialog") {
+      val hall = room("hall")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Temperature, Window.Day))
+      val closedHash = PanelHash.write(DashSelection(None, Gauge.Temperature, Window.Day))
+
+      def runCloseTrigger(trigger: FakePageEnv => Unit): Future[Unit] =
+        val env = new FakePageEnv(initialHash = hallHash, asyncClose = true)
+        var refreshFn: () => Unit = () => ()
+        env.onSetInterval = (fn, idx) => if idx == 1 then refreshFn = fn
+        env.withGlobals {
+          val page = DashPage(
+            env.shell,
+            env.sheet,
+            rooms = Some(() => Future.successful(Right(Vector(hall)))),
+            history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+          )
+          page.start()
+          flushMicrotasks()
+            .flatMap { _ =>
+              assert(env.dialog.open)
+              val showModalsBeforeClose = env.dialog.showModalCalls
+              // Trigger user close (button or backdrop)
+              trigger(env)
+              // Selection, hash, and dialog are updated synchronously before the async 'close' macrotask
+              assert(!env.dialog.open)
+              assert(env.hash == closedHash)
+              assert(env.replaceStateUrls.lastOption == Some(closedHash))
+
+              // Trigger a refresh immediately in the same turn (microtask runs before setTimeout(0) 'close' macrotask)
+              refreshFn()
+              flushMicrotasks().map(_ => showModalsBeforeClose)
+            }
+            .map { showModalsBeforeClose =>
+              assert(!env.dialog.open)
+              assert(env.dialog.showModalCalls == showModalsBeforeClose)
+              assert(env.hash == closedHash)
+              page.stop()
+            }
+        }
+
+      runCloseTrigger { env =>
+        val closeButton = env.liveEl.findAll(_.attrs.get(Html.KeyAttribute).contains("close")).headOption
+        assert(closeButton.isDefined)
+        closeButton.foreach(_.dispatch("click", js.Dynamic.literal()))
+      }.flatMap { _ =>
+        runCloseTrigger { env =>
+          env.dialog.dispatch(
+            "click",
+            js.Dynamic.literal(target = env.dialog, detail = 1d, clientX = 10d, clientY = 10d),
+          )
+        }
+      }
+    }
+
+    test("DashPage stop and start with unchanged hash reloads rooms and chart cleanly") {
+      val hall = room("hall", temperature = 21d)
+      val hallUpdated = room("hall", temperature = 23.5)
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Humidity, Window.Day))
+      var roomCalls = 0
+      var sheetHistoryCalls = 0
+
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = true)
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some { () =>
+            roomCalls += 1
+            Future.successful(Right(Vector(if roomCalls == 1 then hall else hallUpdated)))
+          },
+          history = Some { (_, gauge, _, _) =>
+            if gauge == Gauge.Humidity then
+              sheetHistoryCalls += 1
+              Future.successful(Right(Vector(Point(Now, 40d + sheetHistoryCalls))))
+            else Future.successful(Right(Vector(Point(Now, 21d))))
+          },
+        )
+
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(env.dialog.open)
+            assert(roomCalls == 1)
+            assert(sheetHistoryCalls == 1)
+            page.stop()
+            assert(!env.dialog.open)
+            page.start()
+            flushMicrotasks()
+          }
+          .map { _ =>
+            assert(env.dialog.open)
+            assert(roomCalls == 2)
+            assert(sheetHistoryCalls == 2)
+            assert(env.liveEl.allText.contains("23.5"))
+            page.stop()
+          }
+      }
+    }
+
+    test("DashPage preserves paintedChart across live room refreshes until snapshot changes") {
+      val hall1 = room("hall", temperature = 21d)
+      val hall2 = room("hall", temperature = 22.5)
+      var currentRooms = Vector(hall1)
+      var refreshFn: () => Unit = () => ()
+      var tickFn: () => Unit = () => ()
+      val env = new FakePageEnv(
+        initialHash = PanelHash.write(DashSelection(Some(hall1.id), Gauge.Temperature, Window.Day)),
+        asyncClose = false,
+      )
+      env.onSetInterval = (fn, idx) =>
+        if idx == 1 then refreshFn = fn
+        else if idx == 2 then tickFn = fn
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(currentRooms))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+        )
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(env.dialog.open)
+            val liveAfterOpen = env.liveEl.replaceChildrenCalls
+            val chartAfterOpen = env.chartEl.replaceChildrenCalls
+
+            // Live room refresh and clock tick repaint liveEl, not chartEl
+            currentRooms = Vector(hall2)
+            refreshFn()
+            flushMicrotasks().map(_ => (liveAfterOpen, chartAfterOpen))
+          }
+          .flatMap { (liveAfterOpen, chartAfterOpen) =>
+            tickFn()
+            assert(env.liveEl.replaceChildrenCalls > liveAfterOpen)
+            assert(env.chartEl.replaceChildrenCalls == chartAfterOpen)
+            assert(env.liveEl.allText.contains("22.5"))
+
+            // Changing gauge repaints chartEl
+            val humSegment = env.chartEl.findAll(_.attrs.get(Html.KeyAttribute).contains("gauge:humidity")).head
+            humSegment.dispatch("click")
+            flushMicrotasks().map(_ => chartAfterOpen)
+          }
+          .map { chartAfterOpen =>
+            assert(env.chartEl.replaceChildrenCalls > chartAfterOpen)
+            page.stop()
+          }
+      }
+    }
+
+    test("DashPage handles card click, gauge/window segment clicks, and ignores interior or keyboard backdrop clicks") {
+      val hall = room("hall", temperature = 21d)
+      val loft = room("loft", temperature = 19d)
+      var historyCalls = Vector.empty[(RoomId, Gauge, Window)]
+      val env = new FakePageEnv(initialHash = "", asyncClose = false)
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall, loft)))),
+          history = Some { (target, gauge, window, _) =>
+            if !(gauge == Gauge.Temperature && window == Window.Day && historyCalls.isEmpty && !env.dialog.open) then
+              historyCalls = historyCalls :+ (target.id, gauge, window)
+            Future.successful(Right(Vector(Point(Now, 21d))))
+          },
+        )
+
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(!env.dialog.open)
+            val loftCard = env.roomsEl.findAll(_.attrs.get(Html.KeyAttribute).contains(s"room:${loft.id.value}")).head
+            loftCard.dispatch("click")
+            flushMicrotasks()
+          }
+          .flatMap { _ =>
+            assert(env.dialog.open)
+            assert(env.dialog.attrs.get("style") == Some("--accent: #e76624"))
+            assert(env.hash == PanelHash.write(DashSelection(Some(loft.id), Gauge.Temperature, Window.Day)))
+
+            // Switch gauge and window via segment buttons
+            val humBtn = env.chartEl.findAll(_.attrs.get(Html.KeyAttribute).contains("gauge:humidity")).head
+            humBtn.dispatch("click")
+            flushMicrotasks()
+          }
+          .flatMap { _ =>
+            assert(env.hash == PanelHash.write(DashSelection(Some(loft.id), Gauge.Humidity, Window.Day)))
+            val weekBtn = env.chartEl.findAll(_.attrs.get(Html.KeyAttribute).contains("window:7d")).head
+            weekBtn.dispatch("click")
+            flushMicrotasks()
+          }
+          .flatMap { _ =>
+            assert(env.hash == PanelHash.write(DashSelection(Some(loft.id), Gauge.Humidity, Window.Week)))
+            assert(historyCalls.contains((loft.id, Gauge.Humidity, Window.Day)))
+            assert(historyCalls.contains((loft.id, Gauge.Humidity, Window.Week)))
+
+            // Interior click, child-target click, and keyboard zero-detail click must NOT close dialog
+            env.dialog.dispatch(
+              "click",
+              js.Dynamic.literal(target = env.dialog, detail = 1d, clientX = 120d, clientY = 120d),
+            )
+            env.dialog.dispatch(
+              "click",
+              js.Dynamic.literal(target = env.liveEl, detail = 1d, clientX = 10d, clientY = 10d),
+            )
+            env.dialog.dispatch(
+              "click",
+              js.Dynamic.literal(target = env.dialog, detail = 0d, clientX = 0d, clientY = 0d),
+            )
+            assert(env.dialog.open)
+
+            // Outside backdrop pointer click closes dialog and clears room from hash
+            env.dialog.dispatch(
+              "click",
+              js.Dynamic.literal(target = env.dialog, detail = 1d, clientX = 50d, clientY = 50d),
+            )
+            flushMicrotasks()
+          }
+          .map { _ =>
+            assert(!env.dialog.open)
+            assert(env.hash == PanelHash.write(DashSelection(None, Gauge.Humidity, Window.Week)))
+            page.stop()
+          }
+      }
+    }
+
+    test("DashPage resets closingProgrammatically when dialog.close throws so later user close still clears room") {
+      val hall = room("hall")
+      val loft = room("loft")
+      val hallHash = PanelHash.write(DashSelection(Some(hall.id), Gauge.Temperature, Window.Day))
+      val loftHash = PanelHash.write(DashSelection(Some(loft.id), Gauge.Temperature, Window.Day))
+      val closedHash = PanelHash.write(DashSelection(None, Gauge.Temperature, Window.Day))
+      val env = new FakePageEnv(initialHash = hallHash, asyncClose = false)
+
+      env.withGlobals {
+        val page = DashPage(
+          env.shell,
+          env.sheet,
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector(Point(Now, 21d))))),
+        )
+        page.start()
+        flushMicrotasks()
+          .flatMap { _ =>
+            assert(env.dialog.open)
+            env.dialog.failNextClose = Some(new RuntimeException("close boom"))
+            env.hash = loftHash
+            val thrown =
+              try
+                env.dispatchWindow("hashchange")
+                None
+              catch case err: RuntimeException => Some(err.getMessage)
+            assert(thrown == Some("close boom"))
+            assert(env.dialog.open)
+
+            // Because closingProgrammatically was reset in catch, a subsequent user close clears selection and hash
+            env.dialog.close()
+            flushMicrotasks()
+          }
+          .map { _ =>
+            assert(!env.dialog.open)
+            assert(env.hash == closedHash)
+            assert(env.replaceStateUrls.lastOption == Some(closedHash))
+            page.stop()
+          }
+      }
     }
   }
-
-  private class FakeClassList extends js.Object:
-    val classes = js.Array[String]()
-    def add(name: String): Unit =
-      if !classes.contains(name) then
-        val _ = classes.push(name)
-    def remove(name: String): Unit =
-      val idx = classes.indexOf(name)
-      if idx >= 0 then
-        val _ = classes.splice(idx, 1)
-
-  private class FakeNode(val tag: String) extends js.Object:
-    val attrs = js.Dictionary.empty[String]
-    var children: js.Array[FakeNode] = js.Array()
-    val listeners = js.Dictionary.empty[js.Array[js.Function1[js.Any, Unit]]]
-    val classList = new FakeClassList()
-    var textContent: String = ""
-    var id: String = ""
-    var `type`: String = ""
-
-    def setAttribute(name: String, value: String): Unit = attrs(name) = value
-    def getAttribute(name: String): String = attrs.getOrElse(name, null)
-    def contains(other: js.Any): Boolean = (other.asInstanceOf[AnyRef] eq this) || children.exists(_.contains(other))
-    def appendChild(child: FakeNode): FakeNode =
-      val _ = children.push(child)
-      child
-    def replaceChildren(next: FakeNode*): Unit = children = js.Array(next*)
-    def querySelectorAll(@scala.annotation.unused selector: String): js.Dynamic =
-      js.Dynamic.literal(length = 0, item = (_: Int) => null)
-    def addEventListener(eventType: String, listener: js.Function1[js.Any, Unit]): Unit =
-      val _ = listeners.getOrElseUpdate(eventType, js.Array()).push(listener)
-    def removeEventListener(eventType: String, listener: js.Function1[js.Any, Unit]): Unit =
-      listeners.get(eventType).foreach { arr =>
-        val idx = arr.indexOf(listener)
-        if idx >= 0 then
-          val _ = arr.splice(idx, 1)
-      }
-    def listenerCount(eventType: String): Int = listeners.get(eventType).map(_.length).getOrElse(0)
-    def dispatch(eventType: String, event: js.Any): Unit =
-      listeners.get(eventType).foreach(_.toArray.foreach(fn => fn(event)))
-
-  private class FakeDialog(asyncClose: Boolean) extends FakeNode("dialog"):
-    var open: Boolean = false
-    def showModal(): Unit = open = true
-    def close(): Unit =
-      if open then
-        open = false
-        if asyncClose then
-          val _ = js.timers.setTimeout(0)(dispatch("close", js.Dynamic.literal()))
-        else dispatch("close", js.Dynamic.literal())
-    def getBoundingClientRect(): js.Dynamic =
-      js.Dynamic.literal(left = 100d, right = 500d, top = 80d, bottom = 480d)
-
-  private final class FakePageEnv(initialHash: String, asyncClose: Boolean):
-    var hash: String = initialHash
-    var replaceStateUrls: Vector[String] = Vector.empty
-    var registeredIntervals: Vector[Int] = Vector.empty
-    var clearedIntervals: Vector[Int] = Vector.empty
-    var onSetInterval: (() => Unit, Int) => Unit = (_, _) => ()
-    private val windowListeners = js.Dictionary.empty[js.Array[js.Function1[js.Any, Unit]]]
-    private var nextIntervalId = 0
-
-    val clockEl = new FakeNode("div")
-    val dayEl = new FakeNode("div")
-    val summaryEl = new FakeNode("div")
-    val statusEl = new FakeNode("div")
-    val roomsEl = new FakeNode("div")
-    val dialog = new FakeDialog(asyncClose)
-    val liveEl = new FakeNode("div")
-    val chartEl = new FakeNode("div")
-
-    val shell: PageShell = PageShell(
-      clockEl.asInstanceOf[dom.Element],
-      dayEl.asInstanceOf[dom.Element],
-      summaryEl.asInstanceOf[dom.Element],
-      statusEl.asInstanceOf[dom.Element],
-      roomsEl.asInstanceOf[dom.Element],
-    )
-    val sheet: SheetSlots = SheetSlots(
-      dialog.asInstanceOf[dom.html.Dialog],
-      liveEl.asInstanceOf[dom.Element],
-      chartEl.asInstanceOf[dom.Element],
-    )
-
-    def windowListenerCount(eventType: String): Int =
-      windowListeners.get(eventType).map(_.length).getOrElse(0)
-
-    def dispatchWindow(eventType: String, event: js.Any): Unit =
-      windowListeners.get(eventType).foreach(_.toArray.foreach(fn => fn(event)))
-
-    def withGlobals[A](body: => Future[A]): Future[A] =
-      val globalThis = js.Dynamic.global.globalThis
-      val prevDoc = globalThis.document
-      val prevWin = globalThis.window
-      val prevElement = globalThis.Element
-      val prevHtmlElement = globalThis.HTMLElement
-      val fakeCtor = js.constructorOf[FakeNode]
-      val env = this
-      val locationObj = js.Dynamic.literal()
-      val _ = js.Object.defineProperty(
-        locationObj.asInstanceOf[js.Object],
-        "hash",
-        new js.PropertyDescriptor {
-          get = js.defined(() => env.hash)
-          set = js.defined((v: Any) => env.hash = v.toString)
-          configurable = true
-        },
-      )
-      globalThis.Element = fakeCtor
-      globalThis.HTMLElement = fakeCtor
-      globalThis.document = js.Dynamic.literal(
-        activeElement = new FakeNode("body"),
-        createElement = (tag: String) => new FakeNode(tag),
-        createElementNS = (_: String, tag: String) => new FakeNode(tag),
-        createTextNode = (text: String) => {
-          val n = new FakeNode("#text")
-          n.textContent = text
-          n
-        },
-      )
-      globalThis.window = js.Dynamic.literal(
-        location = locationObj,
-        history = js.Dynamic.literal(
-          replaceState = (_: js.Any, _: String, url: String) => {
-            env.replaceStateUrls = env.replaceStateUrls :+ url
-            env.hash = url
-          }
-        ),
-        addEventListener = (eventType: String, listener: js.Function1[js.Any, Unit]) => {
-          windowListeners.getOrElseUpdate(eventType, js.Array()).push(listener)
-        },
-        removeEventListener = (eventType: String, listener: js.Function1[js.Any, Unit]) => {
-          windowListeners.get(eventType).foreach { arr =>
-            val idx = arr.indexOf(listener)
-            if idx >= 0 then
-              val _ = arr.splice(idx, 1)
-          }
-        },
-        setInterval = (fn: js.Function0[Unit], _: Double) => {
-          nextIntervalId += 1
-          registeredIntervals = registeredIntervals :+ nextIntervalId
-          onSetInterval(() => fn(), nextIntervalId)
-          nextIntervalId
-        },
-        clearInterval = (id: Int) => {
-          clearedIntervals = clearedIntervals :+ id
-        },
-      )
-      val result =
-        try body
-        catch
-          case err: Throwable =>
-            restore(globalThis, prevDoc, prevWin, prevElement, prevHtmlElement)
-            throw err
-      result.andThen { _ =>
-        restore(globalThis, prevDoc, prevWin, prevElement, prevHtmlElement)
-      }
-
-    private def restore(
-        globalThis: js.Dynamic,
-        prevDoc: js.Dynamic,
-        prevWin: js.Dynamic,
-        prevElement: js.Dynamic,
-        prevHtmlElement: js.Dynamic,
-    ): Unit =
-      globalThis.document = prevDoc
-      globalThis.window = prevWin
-      globalThis.Element = prevElement
-      globalThis.HTMLElement = prevHtmlElement

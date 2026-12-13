@@ -1,15 +1,14 @@
 package com.worxbend.chillmate.platform.panel
 
 import scala.concurrent.ExecutionContext
-import scala.concurrent.Future
 
 /** The view-only TV page: clock, home summary, and one panel per room. Nothing on it takes input. */
 private[panel] final class TvPage(
     shell: PageShell,
-    rooms: Option[() => Future[Either[LoadFailure, Vector[Room]]]] = None,
-    history: Option[(Room, Gauge, Window, Double) => Future[Either[LoadFailure, Vector[Point]]]] = None,
+    rooms: Option[RoomsLoader] = None,
+    history: Option[HistoryLoader] = None,
 )(using ExecutionContext):
-  private val feed = HomeFeed(paint, rooms = rooms, history = history)
+  private val feed = HomeFeed(paint, FeedRuntime(rooms = rooms, history = history))
 
   def start(): Unit = feed.start()
 

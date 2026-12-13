@@ -1,5 +1,10 @@
 package com.worxbend.chillmate.platform.scrape
 
+import com.worxbend.chillmate.platform.domain.ScrapeFailure
+import com.worxbend.chillmate.platform.domain.ScrapeOutcome
+import com.worxbend.chillmate.platform.text.StrictUtf8
+
+import wvlet.uni.http.ContentType
 import wvlet.uni.http.Http
 import wvlet.uni.http.HttpAsyncChannel
 import wvlet.uni.http.HttpChannel
@@ -12,16 +17,14 @@ import wvlet.uni.http.HttpSyncClient
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 
-import com.worxbend.chillmate.platform.text.StrictUtf8
-
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
+import java.util.IdentityHashMap
 import java.util.Locale
-import java.util.concurrent.TimeoutException
 import scala.annotation.tailrec
 import scala.util.Using
-import scala.util.control.NonFatal
 
 object MetricsRead:
   val ConnectTimeoutMillis: Long = 5000L
@@ -42,46 +45,67 @@ object MetricsRead:
 
   // wvlet.uni's HttpMaxRetryException.fromCause unwraps root cause and calls HttpContent.text(cause.getMessage),
   // which throws NPE when Java's HttpClient raises a ConnectException with a null message.
-  // Intentionally omit `io` as cause so the unwrapper does not reach the null-message ConnectException.
-  private def guardNullIoMessages(factory: HttpChannelFactory): HttpChannelFactory =
-    new HttpChannelFactory:
-      override def newChannel: HttpChannel =
-        val delegate = factory.newChannel
-        new HttpChannel:
-          override def send(request: Request, config: HttpClientConfig): Response =
-            try delegate.send(request, config)
-            catch
-              case io: IOException =>
-                val message = Option(io.getMessage).filter(_.nonEmpty).getOrElse(io.getClass.getSimpleName)
-                throw new IOException(message)
-          override def close(): Unit = delegate.close()
+  // Rewrite only when a null/empty message exists in the cause chain, omitting `io` as cause so the unwrapper
+  // does not reach it while preserving EOFException subtype and stack trace.
+  private[scrape] def guardNullIoMessages(factory: HttpChannelFactory): HttpChannelFactory =
+    new SafeIoChannelFactory(factory)
 
-      override def newAsyncChannel: HttpAsyncChannel = factory.newAsyncChannel
+  private final class SafeIoChannelFactory(delegate: HttpChannelFactory) extends HttpChannelFactory:
+    override def newChannel: HttpChannel = new SafeIoChannel(delegate.newChannel)
+    override def newAsyncChannel: HttpAsyncChannel = delegate.newAsyncChannel
+
+  private final class SafeIoChannel(delegate: HttpChannel) extends HttpChannel:
+    override def send(request: Request, config: HttpClientConfig): Response =
+      try delegate.send(request, config)
+      catch
+        case io: IOException if hasEmptyMessageInChain(io) =>
+          throw sanitizeIoException(io)
+
+    override def close(): Unit = delegate.close()
+
+  private def hasEmptyMessageInChain(root: Throwable): Boolean =
+    val seen = new IdentityHashMap[Throwable, java.lang.Boolean]()
+
+    @tailrec
+    def walk(current: Throwable): Boolean =
+      if current == null || seen.put(current, java.lang.Boolean.TRUE) != null then false
+      else if Option(current.getMessage).forall(_.isEmpty) then true
+      else walk(current.getCause)
+
+    walk(root)
+
+  private def sanitizeIoException(io: IOException): IOException =
+    val fallbackName = Option(io.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("IOException")
+    val message = Option(io.getMessage).filter(_.nonEmpty).getOrElse(fallbackName)
+    val replacement: IOException =
+      io match
+        case _: EOFException => new EOFException(message)
+        case _               => new IOException(message)
+    replacement.setStackTrace(io.getStackTrace)
+    replacement
 
   def read(client: HttpSyncClient, metricsUrl: String): ReadBody =
     try
       val response = client.send(Request.get(metricsUrl))
-      if response.statusCode != 200 then
-        closeContent(response.content)
-        ReadBody.Status(response.statusCode)
+      if response.statusCode != ScrapeOutcome.UpstreamOk then
+        ScrapeHttpError.closeContent(response.content)
+        if ScrapeFailure.isUpstreamErrorStatus(response.statusCode) then
+          ReadBody.Status(response.statusCode)
+        else
+          throw new IOException(s"Invalid HTTP status code: ${response.statusCode}")
       else
-        val contentType = response.headerValues("Content-Type") match
-          case Seq(single) => Some(single)
-          case _           => None
-        fromContent(contentType, response.content)
+        fromContent(responseContentType(response), response.content)
     catch
-      case http: HttpMaxRetryException =>
-        Option(http.response).foreach(r => closeContent(r.content))
-        if RetriableHubError.isRetriable(http) then throw http
-        else maxRetryStatusOrRethrow(http)
-      case http: HttpException =>
-        http.response.foreach(r => closeContent(r.content))
-        if RetriableHubError.isRetriable(http) then throw http
-        else statusOrRethrow(http)
+      case interrupted: InterruptedException =>
+        Thread.currentThread().interrupt()
+        throw interrupted
+      case http @ (_: HttpMaxRetryException | _: HttpException) =>
+        ScrapeHttpError.closeErrorResponses(http)
+        handleHttpError(http)
 
   def fromContent(contentType: Option[String], content: HttpContent): ReadBody =
     if !isPlainText(contentType) then
-      closeContent(content)
+      ScrapeHttpError.closeContent(content)
       ReadBody.Invalid
     else textOf(bytesOf(content))
 
@@ -89,6 +113,27 @@ object MetricsRead:
     val buffer = new Array[Byte](ChunkBytes)
     val accepted = new ByteArrayOutputStream()
     pull(input, buffer, accepted)
+
+  private def responseContentType(response: Response): Option[String] =
+    response.headerValues("Content-Type") match
+      case Seq()       => response.contentType.map(ContentType.value)
+      case Seq(single) => Some(single)
+      case _           => None
+
+  private def handleHttpError(http: Throwable): ReadBody =
+    val cause = ScrapeHttpError.classify(http)
+    cause match
+      case ScrapeHttpError.Cause.Interrupted(interrupted) =>
+        Thread.currentThread().interrupt()
+        throw interrupted
+      case _ if RetriableHubError.isRetriableCause(cause) =>
+        throw http
+      case ScrapeHttpError.Cause.Status(code, _) =>
+        ReadBody.Status(code)
+      case ScrapeHttpError.Cause.Other(Some(inner: HttpException)) =>
+        throw inner
+      case ScrapeHttpError.Cause.Transport(_) | ScrapeHttpError.Cause.Other(_) =>
+        throw http
 
   private def textOf(bytes: Either[MetricsReject, Array[Byte]]): ReadBody =
     bytes match
@@ -105,16 +150,6 @@ object MetricsRead:
       case other =>
         val bytes = other.toContentBytes
         if bytes.length > MaxBodyBytes then Left(MetricsReject.TooLarge) else Right(bytes)
-
-  private def closeContent(content: HttpContent): Unit =
-    content match
-      case stream: HttpContent.StreamContent =>
-        try
-          val input = stream.openStream
-          if input != null then input.close()
-        catch
-          case NonFatal(_) => () // Discard close errors on an already-rejected response stream.
-      case _ => ()
 
   @tailrec
   private def pull(
@@ -136,27 +171,3 @@ object MetricsRead:
       val mediaType = if semicolon >= 0 then header.substring(0, semicolon) else header
       mediaType.trim.toLowerCase(Locale.ROOT) == "text/plain"
     }
-
-  @tailrec
-  private def maxRetryStatusOrRethrow(http: HttpMaxRetryException): ReadBody =
-    http.getCause match
-      case _: IOException | _: TimeoutException =>
-        throw http
-      case interrupted: InterruptedException =>
-        Thread.currentThread().interrupt()
-        throw interrupted
-      case inner: HttpException =>
-        inner.response.foreach(r => closeContent(r.content))
-        statusOrRethrow(inner)
-      case inner: HttpMaxRetryException if inner ne http =>
-        Option(inner.response).foreach(r => closeContent(r.content))
-        maxRetryStatusOrRethrow(inner)
-      case _ =>
-        Option(http.response).map(_.statusCode).filter(_ > 0) match
-          case Some(code) => ReadBody.Status(code)
-          case None       => throw http
-
-  private def statusOrRethrow(http: HttpException): ReadBody =
-    http.statusCode.filter(_ > 0) match
-      case Some(code) => ReadBody.Status(code)
-      case None       => throw http

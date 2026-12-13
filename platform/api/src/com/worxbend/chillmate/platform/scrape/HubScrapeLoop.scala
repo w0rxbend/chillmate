@@ -50,27 +50,23 @@ final class HubScrapeLoop(
         false
 
   private def loadTargets(hubs: () => Seq[HubTarget]): Option[List[HubTarget]] =
-    try Some(hubs().toList)
+    recoverNonFatal("Failed to list hubs for scrape pass.")(hubs().toList)
+
+  private def one(ctx: TaskContext[Int])(target: HubTarget): Unit =
+    if ctx.isCancelled then ()
+    else
+      val _ = recoverNonFatal(s"Scrape failed for hub ${target.hubId}.")(scrape(target))
+
+  private def recoverNonFatal[A](warning: => String)(body: => A): Option[A] =
+    try Some(body)
     catch
       case interrupted: InterruptedException =>
         throw interrupted
       case cancelled: FiberCancelledException =>
         throw cancelled
       case NonFatal(failure) =>
-        warn("Failed to list hubs for scrape pass.", failure)
+        warn(warning, failure)
         None
-
-  private def one(ctx: TaskContext[Int])(target: HubTarget): Unit =
-    if ctx.isCancelled then ()
-    else
-      try scrape(target)
-      catch
-        case interrupted: InterruptedException =>
-          throw interrupted
-        case cancelled: FiberCancelledException =>
-          throw cancelled
-        case NonFatal(failure) =>
-          warn(s"Scrape failed for hub ${target.hubId}.", failure)
 
   @tailrec
   private def waitPeriod(ctx: TaskContext[Int], left: Long): Boolean =

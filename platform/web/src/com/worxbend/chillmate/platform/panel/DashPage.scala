@@ -2,7 +2,6 @@ package com.worxbend.chillmate.platform.panel
 
 import org.scalajs.dom
 import scala.concurrent.ExecutionContext
-import scala.concurrent.Future
 import scala.scalajs.js
 import scala.util.control.NonFatal
 
@@ -16,17 +15,17 @@ private[panel] final case class SheetSlots(dialog: dom.html.Dialog, live: dom.El
 private[panel] final class DashPage(
     shell: PageShell,
     sheet: SheetSlots,
-    rooms: Option[() => Future[Either[LoadFailure, Vector[Room]]]] = None,
-    history: Option[(Room, Gauge, Window, Double) => Future[Either[LoadFailure, Vector[Point]]]] = None,
+    rooms: Option[RoomsLoader] = None,
+    history: Option[HistoryLoader] = None,
 )(using ExecutionContext):
-  private val tracker = SheetTracker(
-    PanelHash.read(dom.window.location.hash),
-    () => paint(),
-    history = history,
-  )
   private val paintedChart = Store(Option.empty[ChartSnapshot])
   private val started = Store(false)
   private val closingProgrammatically = Store(false)
+  private val tracker = SheetTracker(
+    PanelHash.read(dom.window.location.hash),
+    () => if started.state then paint(),
+    history = history,
+  )
   private val feed = HomeFeed(onFeedChange, FeedRuntime(rooms = rooms, history = history))
   private val chartActions = ChartActions(
     gauge => choose(tracker.selection.copy(gauge = gauge)),
@@ -34,13 +33,14 @@ private[panel] final class DashPage(
   )
   private val onClose: js.Function1[dom.Event, Unit] = _ =>
     if closingProgrammatically.state then closingProgrammatically.update(_ => false)
-    else if !sheet.dialog.open then choose(tracker.selection.copy(room = None))
+    else if !sheet.dialog.open then closeSheet()
   private val onBackdropClick: js.Function1[dom.MouseEvent, Unit] = event => closeOnBackdrop(event)
   private val onHash: js.Function1[dom.Event, Unit] = _ => onHashChange()
 
   def start(): Unit =
     if !started.state then
       started.update(_ => true)
+      tracker.reset(PanelHash.read(dom.window.location.hash))
       sheet.dialog.addEventListener("close", onClose)
       sheet.dialog.addEventListener("click", onBackdropClick)
       dom.window.addEventListener("hashchange", onHash)
@@ -53,39 +53,49 @@ private[panel] final class DashPage(
       sheet.dialog.removeEventListener("click", onBackdropClick)
       dom.window.removeEventListener("hashchange", onHash)
       paintedChart.update(_ => None)
-      closingProgrammatically.update(_ => false)
+      tracker.stop()
       feed.stop()
+      if sheet.dialog.open then closeDialogProgrammatically()
 
   /** A pointer click outside the dialog box landed on the backdrop; ignore dialog padding and keyboard clicks. */
   private def closeOnBackdrop(event: dom.MouseEvent): Unit =
     if event.target == sheet.dialog then
       val rect = sheet.dialog.getBoundingClientRect()
       val box = DashPage.DialogBox(rect.left, rect.right, rect.top, rect.bottom)
-      if DashPage.isOutsideDialog(event.detail, event.clientX, event.clientY, box) then sheet.dialog.close()
+      if DashPage.isOutsideDialog(event.detail, event.clientX, event.clientY, box) then closeSheet()
+
+  /** Synchronously clears selection and hash before closing so microtasks cannot snap the dialog back open. */
+  private def closeSheet(): Unit =
+    choose(tracker.selection.copy(room = None))
 
   private def onHashChange(): Unit =
-    val outcome = tracker.select(PanelHash.read(dom.window.location.hash), feed.state.rooms)
-    if outcome.stateChanged then paint()
+    tracker.select(PanelHash.read(dom.window.location.hash), feed.state.rooms) match
+      case SelectOutcome.Unchanged                                => ()
+      case SelectOutcome.Retried | SelectOutcome.SelectionChanged => paint()
 
   private def choose(selection: DashSelection): Unit =
-    val outcome = tracker.select(selection, feed.state.rooms)
-    if outcome.selectionChanged then
-      dom.window.history.replaceState(js.Object(), "", PanelHash.write(selection))
-    if outcome.stateChanged then paint()
+    tracker.select(selection, feed.state.rooms) match
+      case SelectOutcome.Unchanged => ()
+      case SelectOutcome.Retried   => paint()
+      case SelectOutcome.SelectionChanged =>
+        dom.window.history.replaceState(js.Object(), "", PanelHash.write(selection))
+        paint()
 
   private def onFeedChange(state: FeedState): Unit =
-    tracker.onFeed(state)
-    paint()
+    if started.state then
+      tracker.onFeed(state)
+      paint()
 
   private def paint(): Unit =
-    val state = feed.state
-    shell.paintFrame(state)
-    Html.replace(shell.rooms, state.cards.map(card => RoomCard.button(card, () => pick(card.room.id)))*)
-    tracker.openRoom(state.rooms) match
-      case Some(room) => paintSheet(state, room)
-      case None =>
-        paintedChart.update(_ => None)
-        if sheet.dialog.open then closeDialogProgrammatically()
+    if started.state then
+      val state = feed.state
+      shell.paintFrame(state)
+      Html.replace(shell.rooms, state.cards.map(card => RoomCard.button(card, () => pick(card.room.id)))*)
+      tracker.openRoom(state.rooms) match
+        case Some(room) => paintSheet(state, room)
+        case None =>
+          paintedChart.update(_ => None)
+          if sheet.dialog.open then closeDialogProgrammatically()
 
   private def closeDialogProgrammatically(): Unit =
     closingProgrammatically.update(_ => true)
@@ -101,7 +111,7 @@ private[panel] final class DashPage(
     val snapshot = tracker.snapshot
     val accent = state.accentOf(room.id)
     sheet.dialog.setAttribute("style", s"--accent: $accent")
-    Html.replace(sheet.live, DetailView.live(room, state.nowMillis, () => sheet.dialog.close())*)
+    Html.replace(sheet.live, DetailView.live(room, state.nowMillis, () => closeSheet())*)
     if !paintedChart.state.contains(snapshot) then
       Html.replace(sheet.chart, DetailView.chart(snapshot, state.nowMillis, chartActions)*)
       paintedChart.update(_ => Some(snapshot))
@@ -110,16 +120,6 @@ private[panel] final class DashPage(
       sheet.dialog.showModal()
 
 private[panel] object DashPage:
-  private[panel] type ChartSnapshot = com.worxbend.chillmate.platform.panel.ChartSnapshot
-  private[panel] val ChartSnapshot: com.worxbend.chillmate.platform.panel.ChartSnapshot.type =
-    com.worxbend.chillmate.platform.panel.ChartSnapshot
-  private[panel] type SelectOutcome = com.worxbend.chillmate.platform.panel.SelectOutcome
-  private[panel] val SelectOutcome: com.worxbend.chillmate.platform.panel.SelectOutcome.type =
-    com.worxbend.chillmate.platform.panel.SelectOutcome
-  private[panel] type SheetTracker = com.worxbend.chillmate.platform.panel.SheetTracker
-  private[panel] val SheetTracker: com.worxbend.chillmate.platform.panel.SheetTracker.type =
-    com.worxbend.chillmate.platform.panel.SheetTracker
-
   private[panel] final case class DialogBox(left: Double, right: Double, top: Double, bottom: Double):
     def contains(x: Double, y: Double): Boolean =
       x >= left && x <= right && y >= top && y <= bottom

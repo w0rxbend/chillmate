@@ -11,8 +11,11 @@ enum ScrapeFailure(val code: String, val detail: String):
   def isValidStatus(status: Option[Int]): Boolean =
     this match
       case UpstreamUnavailable => status.isEmpty
-      case UpstreamStatus      => status.exists(c => c >= 100 && c <= 599 && c != ScrapeOutcome.UpstreamOk)
+      case UpstreamStatus      => status.exists(ScrapeFailure.isUpstreamErrorStatus)
       case ExpositionInvalid | SensorConflict => status.contains(ScrapeOutcome.UpstreamOk)
 
 object ScrapeFailure:
+  def isUpstreamErrorStatus(code: Int): Boolean =
+    code >= 100 && code <= 599 && code != ScrapeOutcome.UpstreamOk
+
   def fromCode(code: String): Option[ScrapeFailure] = values.find(_.code == code)

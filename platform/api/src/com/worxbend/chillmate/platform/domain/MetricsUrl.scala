@@ -12,7 +12,7 @@ object MetricsUrl:
   private val dnsLabel = "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$".r
 
   def accept(raw: String): Option[MetricsUrl] =
-    if raw.length > MaxLength || !fast.matches(raw) then None
+    if raw == null || raw.length > MaxLength || !fast.matches(raw) then None
     else
       try
         val uri = new URI(raw)
@@ -21,18 +21,25 @@ object MetricsUrl:
 
   /** For a URL this service validated before, such as a stored hub row. */
   def trusted(raw: String): MetricsUrl =
-    accept(raw).getOrElse(throw IllegalArgumentException(s"Invalid MetricsUrl: $raw"))
+    accept(raw).getOrElse(throw IllegalArgumentException("Invalid MetricsUrl."))
+
+  given Ordering[MetricsUrl] = Ordering.String
+
+  extension (url: MetricsUrl) def value: String = url
 
   private def isValidUri(uri: URI): Boolean =
-    isHttpScheme(uri) &&
-      Option(uri.getRawUserInfo).isEmpty &&
-      uri.getPath == "/metrics" &&
-      Option(uri.getRawQuery).isEmpty &&
-      Option(uri.getRawFragment).isEmpty &&
-      isAllowedHost(uri) &&
-      isValidPort(uri.getPort)
+    hasMetricsLocation(uri) && hasNoExtras(uri) && hasValidEndpoint(uri)
 
-  private def isHttpScheme(uri: URI): Boolean = uri.getScheme == "http"
+  private def hasMetricsLocation(uri: URI): Boolean =
+    uri.getScheme == "http" && uri.getPath == "/metrics"
+
+  private def hasNoExtras(uri: URI): Boolean =
+    Option(uri.getRawUserInfo).isEmpty &&
+      Option(uri.getRawQuery).isEmpty &&
+      Option(uri.getRawFragment).isEmpty
+
+  private def hasValidEndpoint(uri: URI): Boolean =
+    isAllowedHost(uri) && isValidPort(uri.getPort)
 
   private def isValidPort(value: Int): Boolean = value == -1 || (value >= 1 && value <= 65535)
 
@@ -66,11 +73,11 @@ object MetricsUrl:
     parts.length == 4 && parts.forall(isIpv4Octet)
 
   private def isIpv4Octet(part: String): Boolean =
-    part.nonEmpty &&
-      part.length <= 3 &&
-      part.forall(isAsciiDigit) &&
-      (part.length == 1 || part.charAt(0) != '0') &&
-      part.toIntOption.exists(n => n >= 0 && n <= 255)
+    isDecimalOctetSyntax(part) && part.toIntOption.exists(_ <= 255)
+
+  private def isDecimalOctetSyntax(part: String): Boolean =
+    val hasDigits = part.nonEmpty && part.length <= 3 && part.forall(isAsciiDigit)
+    hasDigits && (part.length == 1 || part.charAt(0) != '0')
 
   private def isAsciiDigit(char: Char): Boolean = char >= '0' && char <= '9'
 

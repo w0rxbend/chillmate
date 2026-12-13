@@ -148,3 +148,29 @@ class DashTextTest extends UniTest:
       )
     )
   }
+
+  test("visible preserves surrogate pairs across the 128 code-point cap and drops unpaired surrogates") {
+    val thermometer = "\uD83C\uDF21"
+    val boundaryInput = ("a" * 127) + thermometer + "z"
+    val boundaryLine = DashText.lines(DashView.Failed(DashFailure.Problem(boundaryInput)))(1)
+    assert(boundaryLine == ("a" * 127) + thermometer)
+    assert(boundaryLine.codePointCount(0, boundaryLine.length) == 128)
+
+    val allEmoji = thermometer * 129
+    val emojiLine = DashText.lines(DashView.Failed(DashFailure.Problem(allEmoji)))(1)
+    assert(emojiLine == thermometer * 128)
+    assert(emojiLine.codePointCount(0, emojiLine.length) == 128)
+
+    val withUnpaired = "a\uD83Cb\uDF21c\uD83C"
+    assert(DashText.lines(DashView.Failed(DashFailure.Problem(withUnpaired))) == Vector("chillmate", "abc"))
+    assert(DashText.lines(DashView.Failed(DashFailure.Problem("\uD83C\uD83C\uDF21\uD83C"))) == Vector("chillmate", thermometer))
+    assert(DashText.lines(DashView.Failed(DashFailure.Problem("\uDF21\uD83C"))) == Vector("chillmate", "unknown"))
+  }
+
+  test("DashView.fromDefect uses getSimpleName when available and falls back to getName for anonymous subclasses") {
+    assert(DashView.fromDefect(new IllegalStateException("boom")) == DashView.Failed(DashFailure.Defect("IllegalStateException")))
+
+    val anonymous = new RuntimeException("anon") {}
+    assert(anonymous.getClass.getSimpleName.isEmpty)
+    assert(DashView.fromDefect(anonymous) == DashView.Failed(DashFailure.Defect(anonymous.getClass.getName)))
+  }

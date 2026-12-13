@@ -51,23 +51,28 @@ private[panel] object Plot:
   /** Line, area, and isolated single-point runs computed from one pass over the series. */
   def paths(points: Vector[Point], domain: PlotDomain, width: Double, height: Double): PlotPaths =
     val viewport = PlotViewport(domain, width, height)
-    val segments = runs(points, domain)
-    val segmentLines = segments.map(run => (run, runLine(run, viewport)))
-    val linePath = segmentLines.iterator.map(_._2).mkString(" ")
-    val areaPath = segmentLines.iterator.flatMap((run, line) => runArea(run, line, viewport)).mkString(" ")
-    PlotPaths(linePath, areaPath, segments.collect { case Vector(single) => single })
+    val lineBuilder = new StringBuilder
+    val areaBuilder = new StringBuilder
+    val singles = Vector.newBuilder[Point]
+    runs(points, domain).foreach { run =>
+      for
+        first <- run.headOption
+        last <- run.lastOption
+      do
+        val segment = runLine(run, viewport)
+        appendSegment(lineBuilder, segment)
+        appendSegment(areaBuilder, closeArea(segment, first, last, viewport))
+        if run.length == 1 then singles += first
+    }
+    PlotPaths(lineBuilder.result(), areaBuilder.result(), singles.result())
 
   /** The line, broken wherever samples are missing, so a gap is never drawn as data. */
   def line(points: Vector[Point], domain: PlotDomain, width: Double, height: Double): String =
-    val viewport = PlotViewport(domain, width, height)
-    runs(points, domain).iterator.map(runLine(_, viewport)).mkString(" ")
+    paths(points, domain, width, height).line
 
   /** Each run of the line closed down to the bottom edge, for a soft fill under it. */
   def area(points: Vector[Point], domain: PlotDomain, width: Double, height: Double): String =
-    val viewport = PlotViewport(domain, width, height)
-    runs(points, domain).iterator
-      .flatMap(run => runArea(run, runLine(run, viewport), viewport))
-      .mkString(" ")
+    paths(points, domain, width, height).area
 
   /** Splits the points where two neighbours are further apart than a gap. A gap is at least
     * MinGapMillis, and wider on long windows, so it stays wider than a downsampling slice.
@@ -78,20 +83,24 @@ private[panel] object Plot:
     val (completed, current) = points.foldLeft((List.empty[Vector[Point]], List.empty[Point])) {
       case ((done, Nil), point) => (done, point :: Nil)
       case ((done, prev :: rest), point) =>
-        if !(point.atMillis - prev.atMillis <= gap) then ((prev :: rest).reverse.toVector :: done, point :: Nil)
+        if isGap(prev, point, gap) then ((prev :: rest).reverse.toVector :: done, point :: Nil)
         else (done, point :: prev :: rest)
     }
     val all = if current.isEmpty then completed else current.reverse.toVector :: completed
     all.reverse.toVector
 
-  private def runArea(run: Vector[Point], linePath: String, viewport: PlotViewport): Option[String] =
-    for
-      first <- run.headOption
-      last <- run.lastOption
-    yield
-      val lastX = viewport.x(last.atMillis)
-      val firstX = viewport.x(first.atMillis)
-      s"$linePath L$lastX ${viewport.bottom} L$firstX ${viewport.bottom} Z"
+  /** Treats non-finite deltas (such as NaN) as gaps rather than silently connecting them. */
+  private def isGap(prev: Point, next: Point, gap: Double): Boolean =
+    !(next.atMillis - prev.atMillis <= gap)
+
+  private def appendSegment(builder: StringBuilder, segment: String): Unit =
+    if builder.nonEmpty then builder.append(' ')
+    val _ = builder.append(segment)
+
+  private def closeArea(linePath: String, first: Point, last: Point, viewport: PlotViewport): String =
+    val lastX = viewport.x(last.atMillis)
+    val firstX = viewport.x(first.atMillis)
+    s"$linePath L$lastX ${viewport.bottom} L$firstX ${viewport.bottom} Z"
 
   private def runLine(run: Vector[Point], viewport: PlotViewport): String =
     run.iterator.zipWithIndex

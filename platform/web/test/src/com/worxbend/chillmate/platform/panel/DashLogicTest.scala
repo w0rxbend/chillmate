@@ -1,19 +1,11 @@
 package com.worxbend.chillmate.platform.panel
 
+import PanelTestSupport.Now
+import PanelTestSupport.room
 import scala.scalajs.js
 import utest.*
 
 object DashLogicTest extends TestSuite:
-  private val Now: Double = 1_800_000_000_000d
-
-  private def room(id: String, temperature: Double, ageSeconds: Double): Room =
-    Room(
-      RoomId(s"hubs/home/sensors/$id"),
-      "hubs/home",
-      id,
-      "A4:C1:38:00:00:01",
-      Vector(Reading(Gauge.Temperature, temperature, Now), Reading(Gauge.Age, ageSeconds, Now)),
-    )
 
   val tests: Tests = Tests {
     test("freshness splits at five and thirty minutes") {

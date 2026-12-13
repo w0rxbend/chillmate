@@ -30,8 +30,8 @@ private[panel] final case class FeedState(
 
 /** Injectable I/O and timer callbacks for HomeFeed, defaulting to live API and browser timers. */
 private[panel] final case class FeedRuntime(
-    rooms: Option[() => Future[Either[LoadFailure, Vector[Room]]]] = None,
-    history: Option[(Room, Gauge, Window, Double) => Future[Either[LoadFailure, Vector[Point]]]] = None,
+    rooms: Option[RoomsLoader] = None,
+    history: Option[HistoryLoader] = None,
     clock: () => Double = () => js.Date.now(),
     setInterval: (() => Unit, Double) => Int = (fn, ms) => dom.window.setInterval(fn, ms),
     clearInterval: Int => Unit = id => dom.window.clearInterval(id),
@@ -46,113 +46,148 @@ private[panel] final class HomeFeed(
 )(using ExecutionContext):
   private final case class TimerIds(refresh: Int, tick: Int)
 
-  private val fetchRooms = runtime.rooms.getOrElse(() => HomeLoad.rooms())
-  private val fetchHistory =
+  private final case class FeedControl(
+      refreshes: Int = 0,
+      roomGeneration: Long = 0L,
+      nextTrendGen: Long = 0L,
+      roomTrendGen: Map[RoomId, Long] = Map.empty,
+      stopEpoch: Long = 0L,
+      timers: Option[TimerIds] = None,
+  )
+
+  private final case class FeedModel(feed: FeedState, control: FeedControl):
+    def withTimers(ids: TimerIds): FeedModel =
+      copy(control = control.copy(timers = Some(ids)))
+
+    def beginRefresh: FeedModel =
+      copy(control = control.copy(roomGeneration = control.roomGeneration + 1L))
+
+    def onStop: FeedModel =
+      copy(
+        control = control.copy(
+          timers = None,
+          roomGeneration = control.roomGeneration + 1L,
+          stopEpoch = control.stopEpoch + 1L,
+          roomTrendGen = Map.empty,
+        )
+      )
+
+    def onRoomsLoaded(loadedRooms: Vector[Room], nowMillis: Double): (FeedModel, Vector[Room]) =
+      val withTrends = control.refreshes % HomeFeed.TrendEvery == 0
+      val activeIds = loadedRooms.iterator.map(_.id).toSet
+      val retainedTrends = feed.trends.view.filterKeys(activeIds.contains).toMap
+      val nextFeed = feed.copy(
+        rooms = loadedRooms,
+        trends = retainedTrends,
+        status = LoadStatus.Ready,
+        loadedAtMillis = Some(nowMillis),
+        nowMillis = nowMillis,
+      )
+      val nextControl = control.copy(
+        refreshes = control.refreshes + 1,
+        roomTrendGen = control.roomTrendGen.view.filterKeys(activeIds.contains).toMap,
+      )
+      val due = if withTrends then loadedRooms else loadedRooms.filterNot(room => retainedTrends.contains(room.id))
+      (FeedModel(nextFeed, nextControl), due)
+
+    def beginTrendLoad(dueRooms: Vector[Room]): FeedModel =
+      val requestGen = control.nextTrendGen + 1L
+      val updatedGens = control.roomTrendGen ++ dueRooms.iterator.map(_.id -> requestGen)
+      copy(control = control.copy(nextTrendGen = requestGen, roomTrendGen = updatedGens))
+
+    def applyTrendUpdates(
+        requestEpoch: Long,
+        requestGen: Long,
+        found: Vector[Option[(RoomId, Vector[Point])]],
+    ): Option[FeedModel] =
+      if control.stopEpoch != requestEpoch then None
+      else
+        val activeIds = feed.rooms.iterator.map(_.id).toSet
+        val activeUpdates = found.iterator.flatten
+          .filter((id, _) => activeIds.contains(id) && control.roomTrendGen.get(id).contains(requestGen))
+          .toVector
+        Option.when(activeUpdates.nonEmpty)(copy(feed = feed.copy(trends = feed.trends ++ activeUpdates)))
+
+  private val fetchRooms: RoomsLoader = runtime.rooms.getOrElse(() => HomeLoad.rooms())
+  private val fetchHistory: HistoryLoader =
     runtime.history.getOrElse((room, gauge, window, now) => HomeLoad.history(room, gauge, window, now))
 
-  private val store = Store(FeedState(Vector.empty, Map.empty, LoadStatus.Loading, None, runtime.clock()))
-  private val refreshes = Store(0)
-  private val roomGeneration = Store(0L)
-  private val nextTrendGen = Store(0L)
-  private val roomTrendGen = Store(Map.empty[RoomId, Long])
-  private val stopEpoch = Store(0L)
-  private val timers = Store(Option.empty[TimerIds])
+  private val store = Store(
+    FeedModel(
+      FeedState(Vector.empty, Map.empty, LoadStatus.Loading, None, runtime.clock()),
+      FeedControl(),
+    )
+  )
 
-  def state: FeedState = store.state
+  def state: FeedState = store.state.feed
 
   def start(): Unit =
-    if timers.state.isEmpty then
+    if store.state.control.timers.isEmpty then
       val refreshId = runtime.setInterval(() => refresh(), HomeFeed.RefreshMillis)
       val tickId = runtime.setInterval(() => change(_.copy(nowMillis = runtime.clock())), HomeFeed.TickMillis)
-      timers.update(_ => Some(TimerIds(refreshId, tickId)))
+      store.update(_.withTimers(TimerIds(refreshId, tickId)))
       refresh()
 
   def stop(): Unit =
-    timers.state.foreach { ids =>
+    val activeTimers = store.state.control.timers
+    store.update(_.onStop)
+    activeTimers.foreach { ids =>
       runtime.clearInterval(ids.refresh)
       runtime.clearInterval(ids.tick)
-      timers.update(_ => None)
     }
-    roomGeneration.update(_ + 1L)
-    stopEpoch.update(_ + 1L)
-    roomTrendGen.update(_ => Map.empty)
 
   private[panel] def refresh(): Unit =
-    roomGeneration.update(_ + 1L)
-    val requestGen = roomGeneration.state
-    fetchRooms().onComplete {
-      case Success(result)      => finishRefresh(requestGen, result)
-      case Failure(NonFatal(_)) => finishRefresh(requestGen, Left(LoadFailure(None)))
-      case Failure(_)           => ()
-    }
+    store.update(_.beginRefresh)
+    val requestGen = store.state.control.roomGeneration
+    HomeLoad.onResult(fetchRooms())(finishRefresh(requestGen, _))
 
-  private def finishRefresh(requestGen: Long, result: Either[LoadFailure, Vector[Room]]): Unit =
-    if roomGeneration.state == requestGen then
-      result match
+  private def finishRefresh(requestGen: Long, outcome: Either[LoadFailure, Vector[Room]]): Unit =
+    if store.state.control.roomGeneration == requestGen then
+      outcome match
         case Left(failure)      => change(_.copy(status = LoadStatus.Failed(failure), nowMillis = runtime.clock()))
         case Right(loadedRooms) => applyLoadedRooms(requestGen, loadedRooms)
 
   private def applyLoadedRooms(requestGen: Long, loadedRooms: Vector[Room]): Unit =
-    val withTrends = refreshes.state % HomeFeed.TrendEvery == 0
-    refreshes.update(_ + 1)
-    val activeIds = loadedRooms.iterator.map(_.id).toSet
     val now = runtime.clock()
-    roomTrendGen.update(_.view.filterKeys(activeIds.contains).toMap)
-    change { feed =>
-      feed.copy(
-        rooms = loadedRooms,
-        trends = feed.trends.view.filterKeys(activeIds.contains).toMap,
-        status = LoadStatus.Ready,
-        loadedAtMillis = Some(now),
-        nowMillis = now,
-      )
-    }
-    val due = if withTrends then loadedRooms else loadedRooms.filterNot(room => state.trends.contains(room.id))
-    if due.nonEmpty && roomGeneration.state == requestGen then loadTrends(due, now)
+    val (nextModel, due) = store.state.onRoomsLoaded(loadedRooms, now)
+    store.update(_ => nextModel)
+    onChange(nextModel.feed)
+    if due.nonEmpty && store.state.control.roomGeneration == requestGen then loadTrends(due, now)
 
   /** A room whose trend fails keeps the trend it had. */
   private def loadTrends(dueRooms: Vector[Room], nowMillis: Double): Unit =
-    nextTrendGen.update(_ + 1L)
-    val requestGen = nextTrendGen.state
-    val requestEpoch = stopEpoch.state
-    roomTrendGen.update(_ ++ dueRooms.iterator.map(_.id -> requestGen))
-    val loads = dueRooms.map { room =>
-      fetchHistory(room, Gauge.Temperature, Window.Day, nowMillis)
-        .map(result => result.toOption.map(room.id -> _))
-        .recover { case NonFatal(_) => None }
-    }
+    store.update(_.beginTrendLoad(dueRooms))
+    val requestGen = store.state.control.nextTrendGen
+    val requestEpoch = store.state.control.stopEpoch
+    val loads = dueRooms.map(fetchRoomTrend(_, nowMillis))
     Future.sequence(loads).onComplete {
-      case Success(found) =>
-        if stopEpoch.state == requestEpoch then
-          val activeIds = state.rooms.iterator.map(_.id).toSet
-          val latestGens = roomTrendGen.state
-          val activeUpdates = found.iterator.flatten
-            .filter { (id, _) =>
-              activeIds.contains(id) && latestGens.get(id).contains(requestGen)
-            }
-            .toVector
-          if activeUpdates.nonEmpty then change(feed => feed.copy(trends = feed.trends ++ activeUpdates))
-      case Failure(_) => ()
+      case Success(found) => applyTrendUpdates(requestEpoch, requestGen, found)
+      case Failure(_)     => ()
+    }
+
+  private def fetchRoomTrend(room: Room, nowMillis: Double): Future[Option[(RoomId, Vector[Point])]] =
+    fetchHistory(room, Gauge.Temperature, Window.Day, nowMillis)
+      .map(_.toOption.map(room.id -> _))
+      .recover { case NonFatal(_) => None }
+
+  private def applyTrendUpdates(
+      requestEpoch: Long,
+      requestGen: Long,
+      found: Vector[Option[(RoomId, Vector[Point])]],
+  ): Unit =
+    store.state.applyTrendUpdates(requestEpoch, requestGen, found).foreach { nextModel =>
+      store.update(_ => nextModel)
+      onChange(nextModel.feed)
     }
 
   private def change(step: FeedState => FeedState): Unit =
-    store.update(step)
-    onChange(store.state)
+    store.update(model => model.copy(feed = step(model.feed)))
+    onChange(store.state.feed)
 
 private[panel] object HomeFeed:
   val RefreshMillis: Double = 60000d
   val TickMillis: Double = 15000d
   val TrendEvery: Int = 5
 
-  def apply(onChange: FeedState => Unit, runtime: FeedRuntime)(using ExecutionContext): HomeFeed =
+  def apply(onChange: FeedState => Unit, runtime: FeedRuntime = FeedRuntime())(using ExecutionContext): HomeFeed =
     new HomeFeed(onChange, runtime)
-
-  def apply(
-      onChange: FeedState => Unit,
-      rooms: Option[() => Future[Either[LoadFailure, Vector[Room]]]] = None,
-      history: Option[(Room, Gauge, Window, Double) => Future[Either[LoadFailure, Vector[Point]]]] = None,
-      clock: () => Double = () => js.Date.now(),
-      setInterval: (() => Unit, Double) => Int = (fn, ms) => dom.window.setInterval(fn, ms),
-      clearInterval: Int => Unit = id => dom.window.clearInterval(id),
-  )(using ExecutionContext): HomeFeed =
-    new HomeFeed(onChange, FeedRuntime(rooms, history, clock, setInterval, clearInterval))

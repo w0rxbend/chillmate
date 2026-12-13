@@ -24,6 +24,8 @@ class DomainInvariantsTest extends UniTest:
     assert(a != diffQuery)
     assert(!a.matches(diffQuery))
     assert(!a.equals("not-a-fingerprint"))
+
+    val _ = intercept[IllegalArgumentException](RequestFingerprint("POST", "/v1/hubs", "hub_id=hall", null))
   }
 
   test("IdempotencyWrite and IdempotencyClaim.Replay use value-based Array[Byte] equality and hashCode") {
@@ -46,6 +48,9 @@ class DomainInvariantsTest extends UniTest:
     assert(r1.hashCode == r2.hashCode)
     assert(r1 != rDiff)
     assert(r1 != IdempotencyClaim.InFlight)
+
+    val _ = intercept[IllegalArgumentException](IdempotencyWrite("key-1", 201, Some("application/json"), null))
+    val _ = intercept[IllegalArgumentException](IdempotencyClaim.Replay(201, Some("application/json"), null))
   }
 
   test("StoredKey enforces completion invariants, supports value equality, and validates via fromRow") {
@@ -55,6 +60,8 @@ class DomainInvariantsTest extends UniTest:
     val inFlight1 = StoredKey.inFlight(fp1)
     val inFlight2 = StoredKey(fp2, None, None, None)
     assert(inFlight1.isInFlight)
+    assert(inFlight1.state == StoredKey.State.InFlight)
+    assert(inFlight1.claimFor(fp2) == IdempotencyClaim.InFlight)
     assert(inFlight1 == inFlight2)
     assert(inFlight1.hashCode == inFlight2.hashCode)
     assert(StoredKey.fromRow(fp1, None, None, None) == Some(inFlight1))
@@ -62,9 +69,19 @@ class DomainInvariantsTest extends UniTest:
     val write = IdempotencyWrite("key-1", 201, Some("application/json"), utf8("body"))
     val done1 = inFlight1.completed(write)
     val done2 = StoredKey(fp2, Some(201), Some("application/json"), Some(utf8("body")))
+    val doneDiffBody = StoredKey(fp1, Some(201), Some("application/json"), Some(utf8("other")))
+    val fpDiffDigest = RequestFingerprint("POST", "/v1/hubs", "hub_id=hall", utf8("xyz"))
     assert(!done1.isInFlight)
+    assert(done1.state == StoredKey.State.Completed(201, Some("application/json"), utf8("body")))
+    assert(done1.state.hashCode == done2.state.hashCode)
+    assert(done1.claimFor(fp2) == IdempotencyClaim.Replay(201, Some("application/json"), utf8("body")))
+    assert(done1.claimFor(fp1.copy(rawQuery = "hub_id=other")) == IdempotencyClaim.Mismatch)
+    assert(done1.claimFor(fpDiffDigest) == IdempotencyClaim.Mismatch)
+    val jsonContentType = Some("application/json")
+    val _ = intercept[IllegalArgumentException](StoredKey.State.Completed(201, jsonContentType, null))
     assert(done1 == done2)
     assert(done1.hashCode == done2.hashCode)
+    assert(done1 != doneDiffBody)
     assert(done1 != inFlight1)
     assert(StoredKey.fromRow(fp1, Some(201), Some("application/json"), Some(utf8("body"))) == Some(done1))
 
@@ -73,17 +90,21 @@ class DomainInvariantsTest extends UniTest:
     assert(!noContentType.isInFlight)
     assert(StoredKey.fromRow(fp1, Some(204), None, Some(Array.emptyByteArray)) == Some(noContentType))
 
-    // Half-populated states are rejected both by constructor and by fromRow.
-    val invalidRows = Vector(
+    // Half-populated and null-body states are rejected both by constructor and by fromRow.
+    val invalidRows = Vector[(Option[Int], Option[String], Option[Array[Byte]])](
       (Some(201), None, None),
       (Some(201), Some("application/json"), None),
       (None, None, Some(utf8("body"))),
       (None, Some("application/json"), Some(utf8("body"))),
       (None, Some("application/json"), None),
+      (None, None, null),
+      (Some(201), Some("application/json"), null),
+      (Some(201), Some("application/json"), Some(null)),
+      (Some(201), None, Some(null)),
     )
     invalidRows.foreach { (status, contentType, body) =>
       assert(StoredKey.fromRow(fp1, status, contentType, body).isEmpty)
-      intercept[IllegalArgumentException](StoredKey(fp1, status, contentType, body))
+      val _ = intercept[IllegalArgumentException](StoredKey(fp1, status, contentType, body))
     }
   }
 
@@ -100,8 +121,8 @@ class DomainInvariantsTest extends UniTest:
     Vector("", "ab", "UPPER", "s12", "s0123456789ABCDEF0123", "bad_char").foreach { bad =>
       intercept[IllegalArgumentException](SensorId.trusted(bad))
     }
-    Vector("", "1", "0123456789ABCDEF0123", "not-valid-token!").foreach { bad =>
-      intercept[IllegalArgumentException](SensorId.fromToken(bad))
+    Vector("", "1", "abc", "living-room", "0123456789ABCDEF0123", "not-valid-token!").foreach { bad =>
+      val _ = intercept[IllegalArgumentException](SensorId.fromToken(bad))
     }
     Vector("", "short", "0123456789ABCDEFGHIJ", "0123456789abcdefghijk").foreach { bad =>
       intercept[IllegalArgumentException](ResourceId.trusted(bad))
@@ -124,4 +145,12 @@ class DomainInvariantsTest extends UniTest:
     assert(SampleQuery(hub, sensor, window, None, 1).limit == 1)
     val _ = intercept[IllegalArgumentException](SampleQuery(hub, sensor, window, None, 0))
     val _ = intercept[IllegalArgumentException](SampleQuery(hub, sensor, window, None, -5))
+  }
+
+  test("ScrapeTimes enforces finished not before started") {
+    val earlier = Now
+    val later = Now.plusSeconds(5)
+    assert(ScrapeTimes(earlier, earlier, earlier).finished == earlier)
+    assert(ScrapeTimes(earlier, later, later).finished == later)
+    val _ = intercept[IllegalArgumentException](ScrapeTimes(later, earlier, earlier))
   }

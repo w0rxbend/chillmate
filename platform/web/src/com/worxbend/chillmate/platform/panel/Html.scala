@@ -17,6 +17,12 @@ private[panel] object Html:
     node.textContent = value
     node
 
+  def span(css: String): dom.Element = el("span", css)
+
+  def spanText(css: String, value: String): dom.Element = text("span", css, value)
+
+  def textNode(value: String): dom.Text = dom.document.createTextNode(value)
+
   def add(parent: dom.Element, children: dom.Node*): Unit =
     children.foreach { child =>
       val _ = parent.appendChild(child)
@@ -52,6 +58,9 @@ private[panel] object Html:
       .map(candidates.item)
       .collectFirst { case element: dom.Element if element.getAttribute(KeyAttribute) == key => element }
 
+/** Styling parameters shared by sparkline and full chart SVG series. */
+private[panel] final case class SeriesStyle(prefix: String, width: Double, height: Double, pointRadius: String)
+
 /** SVG builders. Shapes are decoration unless a caller gives them a role. */
 private[panel] object Svg:
   private val Namespace: String = "http://www.w3.org/2000/svg"
@@ -60,6 +69,28 @@ private[panel] object Svg:
     val node = dom.document.createElementNS(Namespace, tag)
     attributes.foreach((name, value) => node.setAttribute(name, value))
     node
+
+  /** Appends the filled area, stroke line, and isolated single-point circle markers to an SVG root. */
+  def appendSeries(root: dom.Element, points: Vector[Point], domain: PlotDomain, style: SeriesStyle): Unit =
+    val computed = Plot.paths(points, domain, style.width, style.height)
+    Html.add(
+      root,
+      el("path", "class" -> s"${style.prefix}-area", "d" -> computed.area),
+      el("path", "class" -> s"${style.prefix}-line", "d" -> computed.line, "vector-effect" -> "non-scaling-stroke"),
+    )
+    computed.singles.foreach { point =>
+      Html.add(
+        root,
+        el(
+          "circle",
+          "class" -> s"${style.prefix}-point",
+          "cx" -> Plot.round(domain.x(point.atMillis, style.width)),
+          "cy" -> Plot.round(domain.y(point.value, style.height)),
+          "r" -> style.pointRadius,
+          "fill" -> "var(--accent)",
+        ),
+      )
+    }
 
   /** A stroke icon on a 24 unit grid, hidden from screen readers. */
   def icon(css: String, paths: String*): dom.Element =

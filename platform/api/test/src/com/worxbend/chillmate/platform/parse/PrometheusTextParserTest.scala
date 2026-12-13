@@ -166,6 +166,23 @@ class PrometheusTextParserTest extends UniTest:
     assert(samples == Vector(GaugeSample("mijia_temperature_celsius", "living-room", "A4:C1:38:02:83:F4", 23.4)))
   }
 
+  test("parsesManyLinesWithoutStackOverflowAndRejectsTrailingInvalidLine") {
+    val lineCount = 5000
+    val prefix = (1 to lineCount)
+      .map { idx =>
+        if idx % 3 == 0 then s"# comment $idx"
+        else if idx % 3 == 1 then s"other_metric $idx"
+        else s"""mijia_temperature_celsius{name="living-room",mac="A4:C1:38:02:83:F4"} $idx"""
+      }
+      .mkString("\n")
+    val samples = acceptedSamples(prefix)
+    val expectedCount = (1 to lineCount).count(_ % 3 == 2)
+    assert(samples.length == expectedCount)
+    assert(samples.head.value == 2.0)
+    assert(samples.last.value == 5000.0)
+    assert(parser.parse(prefix + "\ninvalid line") == ParseOutcome.Rejected)
+  }
+
   test("enforcesRequiredLabelsAndDisplayNameAndMacLengthBounds") {
     val maxName = "n" * 128
     val tooLongName = "n" * 129

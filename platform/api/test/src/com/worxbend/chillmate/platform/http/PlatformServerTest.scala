@@ -3,26 +3,49 @@ package com.worxbend.chillmate.platform.http
 import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.QuietFetcher
 import com.worxbend.chillmate.platform.config.ServerConfig
+import com.worxbend.chillmate.platform.domain.DeletePolicy
+import com.worxbend.chillmate.platform.domain.DeleteResult
+import com.worxbend.chillmate.platform.domain.HubId
+import com.worxbend.chillmate.platform.domain.HubInsertError
+import com.worxbend.chillmate.platform.domain.HubRecord
+import com.worxbend.chillmate.platform.domain.IdempotencyClaim
+import com.worxbend.chillmate.platform.domain.IdempotencyRequest
+import com.worxbend.chillmate.platform.domain.IdempotencyWrite
+import com.worxbend.chillmate.platform.domain.PageCursor
+import com.worxbend.chillmate.platform.domain.ResourceId
+import com.worxbend.chillmate.platform.domain.SampleQuery
+import com.worxbend.chillmate.platform.domain.SampleRecord
+import com.worxbend.chillmate.platform.domain.ScrapeCommit
+import com.worxbend.chillmate.platform.domain.ScrapeKey
+import com.worxbend.chillmate.platform.domain.ScrapeRecord
+import com.worxbend.chillmate.platform.domain.SensorId
+import com.worxbend.chillmate.platform.domain.SensorRecord
 import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.parse.PrometheusTextParser
 import com.worxbend.chillmate.platform.scrape.LatestExposition
 import com.worxbend.chillmate.platform.scrape.ScrapeService
 import com.worxbend.chillmate.platform.store.MemoryReadingStore
+import com.worxbend.chillmate.platform.store.ReadingStore
 
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import scala.util.Try
 import wvlet.uni.control.Control
 import wvlet.uni.http.Http
 import wvlet.uni.http.HttpServer
 import wvlet.uni.http.Request
+import wvlet.uni.rx.Cancelable
+import wvlet.uni.rx.OnFailure
+import wvlet.uni.rx.OnNext
 import wvlet.uni.rx.Rx
+import wvlet.uni.rx.RxEvent
+import wvlet.uni.rx.RxVar
 import wvlet.uni.test.UniTest
 
 class PlatformServerTest extends UniTest:
@@ -33,10 +56,8 @@ class PlatformServerTest extends UniTest:
   test("start after close fails and does not bind") {
     val server = newServer()
     server.close()
-    val failed = Try(server.start())
-    assert(failed.isFailure)
-    assert(failed.failed.get.isInstanceOf[IllegalStateException])
-    assert(Try(server.localPort).isFailure)
+    val _ = intercept[IllegalStateException](server.start())
+    val _ = intercept[IllegalStateException](server.localPort)
   }
 
   test("start cannot rebind after a running server is closed") {
@@ -45,11 +66,9 @@ class PlatformServerTest extends UniTest:
     try assert(server.localPort > 0)
     finally server.close()
     server.close()
-    assert(Try(server.localPort).isFailure)
-    val restarted = Try(server.start())
-    assert(restarted.isFailure)
-    assert(restarted.failed.get.isInstanceOf[IllegalStateException])
-    assert(Try(server.localPort).isFailure)
+    val _ = intercept[IllegalStateException](server.localPort)
+    val _ = intercept[IllegalStateException](server.start())
+    val _ = intercept[IllegalStateException](server.localPort)
   }
 
   test("concurrent start and close never leaves a bound server behind") {
@@ -79,16 +98,18 @@ class PlatformServerTest extends UniTest:
       assert(!closer.isAlive)
       assert(startError.get() == null)
       assert(closeError.get() == null)
-      assert(Try(server.localPort).isFailure)
+      val _ = intercept[IllegalStateException](server.localPort)
   }
 
-  test("awaitReady restores interrupt flag, stops the server, and suppresses secondary stop failures") {
+  test("awaitReady runs server.stop() before restoring interrupt flag and suppresses secondary stop failures") {
     val stopCalls = new AtomicInteger(0)
+    val interruptedDuringStop = new AtomicBoolean(true)
     val secondary = new RuntimeException("stop failed")
     val fake = new StubHttpServer(
       ready = Rx.empty,
       onStop = () => {
-        stopCalls.incrementAndGet()
+        val _ = stopCalls.incrementAndGet()
+        interruptedDuringStop.set(Thread.currentThread().isInterrupted)
         throw secondary
       },
     )
@@ -105,10 +126,41 @@ class PlatformServerTest extends UniTest:
     worker.start()
     worker.join(5_000L)
     assert(!worker.isAlive)
-    assert(caught.get().isInstanceOf[InterruptedException])
+    val caughtErr = caught.get() match
+      case interrupted: InterruptedException => interrupted
+      case other                             => fail(s"Expected InterruptedException, got $other.")
+    assert(!interruptedDuringStop.get())
     assert(interruptedAfter.get())
     assert(stopCalls.get() == 1)
-    assert(caught.get().getSuppressed.toSeq == Seq(secondary))
+    assert(caughtErr.getSuppressed.toSeq == Seq(secondary))
+  }
+
+  test("awaitReady still restores interrupt flag if server.stop() throws a fatal Error") {
+    val fatal = new LinkageError("fatal stop error")
+    val interruptedDuringStop = new AtomicBoolean(true)
+    val fake = new StubHttpServer(
+      ready = Rx.empty,
+      onStop = () => {
+        interruptedDuringStop.set(Thread.currentThread().isInterrupted)
+        throw fatal
+      },
+    )
+    val caught = new AtomicReference[Throwable]()
+    val interruptedAfter = new AtomicBoolean(false)
+    val worker = new Thread(() => {
+      Thread.currentThread().interrupt()
+      try PlatformServer.awaitReady(fake, 5L, TimeUnit.SECONDS)
+      catch
+        case failure: Throwable =>
+          interruptedAfter.set(Thread.currentThread().isInterrupted)
+          caught.set(failure)
+    })
+    worker.start()
+    worker.join(5_000L)
+    assert(!worker.isAlive)
+    assert(caught.get() eq fatal)
+    assert(!interruptedDuringStop.get())
+    assert(interruptedAfter.get())
   }
 
   test("awaitReady stops the server on bind timeout and suppresses secondary stop failures") {
@@ -303,7 +355,7 @@ class PlatformServerTest extends UniTest:
       assert(!closer.isAlive)
       starterErrors.foreach(err => assert(err.get() == null))
       assert(closeError.get() == null)
-      assert(Try(server.localPort).isFailure)
+      val _ = intercept[IllegalStateException](server.localPort)
   }
 
   test("start rolls back to Idle when binding an occupied loopback port fails") {
@@ -320,17 +372,359 @@ class PlatformServerTest extends UniTest:
     )
     val server = new PlatformServer(ServerConfig(occupant.getLocalPort), ApiFixture.clock, ids, store, scrapes)
     try
-      val firstAttempt = Try(server.start())
-      assert(firstAttempt.isFailure)
-      val portAttempt = Try(server.localPort)
-      assert(portAttempt.isFailure)
-      assert(portAttempt.failed.get.getMessage == "The server is not started.")
+      val _ = intercept[Exception](server.start())
+      val portErr = intercept[IllegalStateException](server.localPort)
+      assert(portErr.getMessage == "The server is not started.")
     finally occupant.close()
     try
       server.start()
       assert(server.localPort > 0)
     finally server.close()
   }
+
+  test("ServerLifecycle concurrent close awaits in-flight server.stop() before returning") {
+    val stopStarted = new CountDownLatch(1)
+    val releaseStop = new CountDownLatch(1)
+    val stopCalls = new AtomicInteger(0)
+    val stopFinished = new AtomicBoolean(false)
+    lazy val stub: StubHttpServer = new StubHttpServer(
+      ready = Rx.single(stub),
+      onStop = () => {
+        val _ = stopCalls.incrementAndGet()
+        stopStarted.countDown()
+        val _ = releaseStop.await(5L, TimeUnit.SECONDS)
+        stopFinished.set(true)
+      },
+    )
+    val lifecycle = ServerLifecycle.withBinder(() => stub, 5L, TimeUnit.SECONDS)
+    lifecycle.start()
+
+    val firstClose = new Thread(() => lifecycle.close())
+    val secondCloseReturned = new CountDownLatch(1)
+    val observedFinished = new AtomicBoolean(false)
+    val secondClose = new Thread(() => {
+      lifecycle.close()
+      observedFinished.set(stopFinished.get())
+      secondCloseReturned.countDown()
+    })
+
+    firstClose.start()
+    assert(stopStarted.await(5L, TimeUnit.SECONDS))
+    secondClose.start()
+    assert(!secondCloseReturned.await(50L, TimeUnit.MILLISECONDS))
+
+    val startDuringClose = intercept[IllegalStateException](lifecycle.start())
+    assert(startDuringClose.getMessage == "The server is closed.")
+    val portDuringClose = intercept[IllegalStateException](lifecycle.localPort)
+    assert(portDuringClose.getMessage == "The server is not started.")
+
+    releaseStop.countDown()
+    firstClose.join(5_000L)
+    secondClose.join(5_000L)
+    assert(!firstClose.isAlive)
+    assert(!secondClose.isAlive)
+    assert(stopCalls.get() == 1)
+    assert(observedFinished.get())
+  }
+
+  test("ServerLifecycle close awaits finishOwnedStart rollback stop on bind failure and attaches cause") {
+    val bindError = new IOException("address already in use")
+    val rollbackEntered = new CountDownLatch(1)
+    val releaseRollback = new CountDownLatch(1)
+    val stopCalls = new AtomicInteger(0)
+    val rollbackFinished = new AtomicBoolean(false)
+    val stub = new StubHttpServer(
+      ready = Rx.exception(bindError),
+      onStop = () => {
+        val _ = stopCalls.incrementAndGet()
+        rollbackEntered.countDown()
+        val _ = releaseRollback.await(5L, TimeUnit.SECONDS)
+        rollbackFinished.set(true)
+      },
+    )
+    val lifecycle = ServerLifecycle.withBinder(() => stub, 5L, TimeUnit.SECONDS)
+
+    val startFailure = new AtomicReference[Throwable]()
+    val starter = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => startFailure.set(failure)
+    })
+    val closeReturned = new CountDownLatch(1)
+    val observedFinished = new AtomicBoolean(false)
+    val closer = new Thread(() => {
+      lifecycle.close()
+      observedFinished.set(rollbackFinished.get())
+      closeReturned.countDown()
+    })
+
+    starter.start()
+    assert(rollbackEntered.await(5L, TimeUnit.SECONDS))
+    closer.start()
+    assert(!closeReturned.await(50L, TimeUnit.MILLISECONDS))
+
+    releaseRollback.countDown()
+    starter.join(5_000L)
+    closer.join(5_000L)
+    assert(!starter.isAlive)
+    assert(!closer.isAlive)
+    assert(stopCalls.get() == 1)
+    assert(observedFinished.get())
+    val thrown = startFailure.get() match
+      case closed: IllegalStateException => closed
+      case other                         => fail(s"Expected IllegalStateException, got $other.")
+    assert(thrown.getMessage == "The server is closed.")
+    assert(thrown.getCause eq bindError)
+    val restartError = intercept[IllegalStateException](lifecycle.start())
+    assert(restartError.getMessage == "The server is closed.")
+  }
+
+  test("ServerLifecycle close restores interrupt flag if interrupted while awaiting in-flight stop") {
+    val stopStarted = new CountDownLatch(1)
+    val releaseStop = new CountDownLatch(1)
+    lazy val stub: StubHttpServer = new StubHttpServer(
+      ready = Rx.single(stub),
+      onStop = () => {
+        stopStarted.countDown()
+        val _ = releaseStop.await(5L, TimeUnit.SECONDS)
+      },
+    )
+    val lifecycle = ServerLifecycle.withBinder(() => stub, 5L, TimeUnit.SECONDS)
+    lifecycle.start()
+
+    val firstClose = new Thread(() => lifecycle.close())
+    val interruptedAfter = new AtomicBoolean(false)
+    val secondError = new AtomicReference[Throwable]()
+    val secondClose = new Thread(() => {
+      Thread.currentThread().interrupt()
+      try
+        lifecycle.close()
+        interruptedAfter.set(Thread.currentThread().isInterrupted)
+      catch case failure: Throwable => secondError.set(failure)
+    })
+
+    firstClose.start()
+    assert(stopStarted.await(5L, TimeUnit.SECONDS))
+    secondClose.start()
+    secondClose.join(5_000L)
+    assert(!secondClose.isAlive)
+    assert(secondError.get() == null)
+    assert(interruptedAfter.get())
+
+    releaseStop.countDown()
+    firstClose.join(5_000L)
+    assert(!firstClose.isAlive)
+  }
+
+  test("ServerLifecycle preserves bind failure cause on concurrent close and keeps fatal Error unwrapped") {
+    val bindError = new IOException("closed during bind")
+    val subscribed = new CountDownLatch(1)
+    val source = Rx.variable[Option[Throwable]](None)
+    val stub = new StubHttpServer(
+      ready = source.flatMap {
+        case None =>
+          subscribed.countDown()
+          Rx.empty
+        case Some(err) => Rx.exception(err)
+      },
+      onStop = () => source.set(Some(bindError)),
+    )
+    val lifecycle = ServerLifecycle.withBinder(() => stub, 5L, TimeUnit.SECONDS)
+    val caught = new AtomicReference[Throwable]()
+    val starter = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => caught.set(failure)
+    })
+    starter.start()
+    assert(subscribed.await(5L, TimeUnit.SECONDS))
+    lifecycle.close()
+    starter.join(5_000L)
+    assert(!starter.isAlive)
+    val closedError = caught.get() match
+      case closed: IllegalStateException => closed
+      case other                         => fail(s"Expected IllegalStateException, got $other.")
+    assert(closedError.getMessage == "The server is closed.")
+    assert(closedError.getCause eq bindError)
+
+    val fatal = new LinkageError("fatal bind during close")
+    val fatalSubscribed = new CountDownLatch(1)
+    val fatalSource = Rx.variable[Option[Throwable]](None)
+    val fatalStub = new StubHttpServer(
+      ready = fatalSource.flatMap {
+        case None =>
+          fatalSubscribed.countDown()
+          Rx.empty
+        case Some(err) => Rx.exception(err)
+      },
+      onStop = () => fatalSource.set(Some(fatal)),
+    )
+    val fatalLifecycle = ServerLifecycle.withBinder(() => fatalStub, 5L, TimeUnit.SECONDS)
+    val fatalCaught = new AtomicReference[Throwable]()
+    val fatalStarter = new Thread(() => {
+      try fatalLifecycle.start()
+      catch case failure: Throwable => fatalCaught.set(failure)
+    })
+    fatalStarter.start()
+    assert(fatalSubscribed.await(5L, TimeUnit.SECONDS))
+    fatalLifecycle.close()
+    fatalStarter.join(5_000L)
+    assert(!fatalStarter.isAlive)
+    assert(fatalCaught.get() eq fatal)
+  }
+
+  test("ServerLifecycle start runs rollback stop before restoring interrupt flag on InterruptedException") {
+    val interruptedDuringStop = new AtomicBoolean(true)
+    val stopCalls = new AtomicInteger(0)
+    val stub = new StubHttpServer(
+      ready = Rx.empty,
+      onStop = () => {
+        val _ = stopCalls.incrementAndGet()
+        interruptedDuringStop.set(Thread.currentThread().isInterrupted)
+      },
+    )
+    val lifecycle = ServerLifecycle.withBinder(() => stub, 5L, TimeUnit.SECONDS)
+    val caught = new AtomicReference[Throwable]()
+    val interruptedAfter = new AtomicBoolean(false)
+    val worker = new Thread(() => {
+      Thread.currentThread().interrupt()
+      try lifecycle.start()
+      catch
+        case failure: Throwable =>
+          interruptedAfter.set(Thread.currentThread().isInterrupted)
+          caught.set(failure)
+    })
+    worker.start()
+    worker.join(5_000L)
+    assert(!worker.isAlive)
+    caught.get() match
+      case _: InterruptedException => ()
+      case other                   => fail(s"Expected InterruptedException, got $other.")
+    assert(!interruptedDuringStop.get())
+    assert(interruptedAfter.get())
+    assert(stopCalls.get() == 1)
+  }
+
+  test("awaitReady propagates subscription.cancel failure alone after stopping server, and suppresses it alongside primary bind failure") {
+    val cancelAloneError = new RuntimeException("cancel failed alone")
+    val stopCallsAlone = new AtomicInteger(0)
+    lazy val stubAlone: StubHttpServer = new StubHttpServer(
+      ready = new CancelFailingRxVar(OnNext(stubAlone), cancelAloneError),
+      onStop = () => { val _ = stopCallsAlone.incrementAndGet() },
+    )
+    val thrownAlone = intercept[RuntimeException](PlatformServer.awaitReady(stubAlone, 5L, TimeUnit.SECONDS))
+    assert(thrownAlone eq cancelAloneError)
+    assert(stopCallsAlone.get() == 1)
+
+    val primaryBindError = new IOException("bind failed")
+    val cancelSecondaryError = new RuntimeException("cancel failed after bind failure")
+    val stopCallsBoth = new AtomicInteger(0)
+    val stubBoth = new StubHttpServer(
+      ready = new CancelFailingRxVar(OnFailure(primaryBindError), cancelSecondaryError),
+      onStop = () => { val _ = stopCallsBoth.incrementAndGet() },
+    )
+    val thrownPrimary = intercept[IOException](PlatformServer.awaitReady(stubBoth, 5L, TimeUnit.SECONDS))
+    assert(thrownPrimary eq primaryBindError)
+    assert(thrownPrimary.getSuppressed.toSeq == Seq(cancelSecondaryError))
+    assert(stopCallsBoth.get() == 1)
+  }
+
+  test("ServerLifecycle concurrent start peer restores interrupt flag and throws without disrupting owning start") {
+    val subscribed = new CountDownLatch(1)
+    val readySource = Rx.variable[Option[HttpServer]](None)
+    val stopCalls = new AtomicInteger(0)
+    lazy val stub: StubHttpServer = new StubHttpServer(
+      ready = readySource.flatMap {
+        case None =>
+          subscribed.countDown()
+          Rx.empty
+        case Some(server) => Rx.single(server)
+      },
+      onStop = () => { val _ = stopCalls.incrementAndGet() },
+    )
+    val lifecycle = ServerLifecycle.withBinder(() => stub, 5L, TimeUnit.SECONDS)
+    val ownerError = new AtomicReference[Throwable]()
+    val owner = new Thread(() => {
+      try lifecycle.start()
+      catch case failure: Throwable => ownerError.set(failure)
+    })
+    owner.start()
+    assert(subscribed.await(5L, TimeUnit.SECONDS))
+
+    val peerCaught = new AtomicReference[Throwable]()
+    val peerInterruptedAfter = new AtomicBoolean(false)
+    val peer = new Thread(() => {
+      Thread.currentThread().interrupt()
+      try lifecycle.start()
+      catch
+        case failure: Throwable =>
+          peerInterruptedAfter.set(Thread.currentThread().isInterrupted)
+          peerCaught.set(failure)
+    })
+    peer.start()
+    peer.join(5_000L)
+    assert(!peer.isAlive)
+    peerCaught.get() match
+      case _: InterruptedException => ()
+      case other                   => fail(s"Expected InterruptedException for interrupted peer, got $other.")
+    assert(peerInterruptedAfter.get())
+    assert(stopCalls.get() == 0)
+
+    readySource.set(Some(stub))
+    owner.join(5_000L)
+    assert(!owner.isAlive)
+    assert(ownerError.get() == null)
+    assert(lifecycle.localPort == 0)
+    lifecycle.close()
+    assert(stopCalls.get() == 1)
+  }
+
+  test("PlatformServer.route propagates InterruptedException and fatal Error without converting them to 500") {
+    val interrupted = new InterruptedException("route interrupted")
+    val interruptedServer = ApiFixture.platform(
+      new FailingListHubsStore(interrupted),
+      new SequenceIds,
+      new PrometheusTextParser(),
+      new QuietFetcher(),
+    )
+    val request = Request.get("http://127.0.0.1/v1/hubs")
+    val caughtInterrupt = intercept[InterruptedException](interruptedServer.route(request))
+    assert(caughtInterrupt eq interrupted)
+
+    val fatal = new LinkageError("fatal route error")
+    val fatalServer = ApiFixture.platform(
+      new FailingListHubsStore(fatal),
+      new SequenceIds,
+      new PrometheusTextParser(),
+      new QuietFetcher(),
+    )
+    val caughtFatal = intercept[LinkageError](fatalServer.route(request))
+    assert(caughtFatal eq fatal)
+  }
+
+  private final class FailingListHubsStore(failure: Throwable) extends ReadingStore:
+    def listHubs(after: Option[HubId], limit: Int): Vector[HubRecord] = throw failure
+    def insertHub(hub: HubRecord, record: Option[HubRecord => IdempotencyWrite]): Either[HubInsertError, HubRecord] = unused
+    def findHub(id: HubId): Option[HubRecord] = unused
+    def updateMetricsUrl(id: HubId, metricsUrl: String, updateTime: Instant): Option[HubRecord] = unused
+    def deleteHub(id: HubId, policy: DeletePolicy): DeleteResult = unused
+    def findSensor(hubId: HubId, sensorId: SensorId): Option[SensorRecord] = unused
+    def listSensors(hubId: HubId, after: Option[SensorId], limit: Int): Vector[SensorRecord] = unused
+    def latestSamples(hubId: HubId, sensorId: SensorId): Vector[SampleRecord] = unused
+    def findSample(hubId: HubId, sensorId: SensorId, sampleId: ResourceId): Option[SampleRecord] = unused
+    def listSamples(query: SampleQuery): Vector[SampleRecord] = unused
+    def findScrape(hubId: HubId, scrapeId: ResourceId): Option[ScrapeRecord] = unused
+    def listScrapes(hubId: HubId, after: Option[ScrapeKey], limit: Int): Vector[ScrapeRecord] = unused
+    def commitScrape(commit: ScrapeCommit, record: Option[ScrapeRecord => IdempotencyWrite]): ScrapeRecord = unused
+    def claimIdempotency(request: IdempotencyRequest): IdempotencyClaim = unused
+    def abandonIdempotency(key: String): Unit = ()
+    def completeIdempotency(write: IdempotencyWrite): Unit = ()
+    def putCursor(token: String, cursor: PageCursor, createdAt: Instant): Unit = ()
+    def findCursor(token: String): Option[PageCursor] = unused
+    private def unused: Nothing = throw new UnsupportedOperationException("unused")
+
+  private final class CancelFailingRxVar(event: RxEvent, onCancelError: Throwable) extends RxVar[HttpServer](null):
+    override def foreachEvent[U](effect: RxEvent => U): Cancelable =
+      val _ = effect(event)
+      Cancelable(() => throw onCancelError)
 
   private final class StubHttpServer(ready: => Rx[HttpServer], onStop: () => Unit) extends HttpServer:
     override def whenReady: Rx[HttpServer] = ready

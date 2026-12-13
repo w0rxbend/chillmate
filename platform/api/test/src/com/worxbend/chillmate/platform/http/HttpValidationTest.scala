@@ -4,13 +4,18 @@ import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.ProblemShape
 import com.worxbend.chillmate.platform.Reply
 import com.worxbend.chillmate.platform.ScriptedFetcher
+import com.worxbend.chillmate.platform.domain.MetricsUrl
 import com.worxbend.chillmate.platform.domain.SampleWindow
 import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.parse.PrometheusTextParser
 import com.worxbend.chillmate.platform.store.MemoryReadingStore
 
+import java.io.ByteArrayInputStream
+import java.io.FilterInputStream
 import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import wvlet.uni.http.ContentType
 import wvlet.uni.http.HttpContent
 import wvlet.uni.http.HttpStatus
@@ -689,7 +694,11 @@ class HttpValidationTest extends UniTest:
       assert(ApiFixture.stringField(ApiFixture.firstFieldError(body), "parameter") == "update_mask")
     }
 
-    assert(RequestArguments.maskedMetricsUrl(None, validFields, RequestId) == Right(Some("http://127.0.0.1/metrics")))
+    val requiredValid: Either[Response, MetricsUrl] = RequestArguments.requiredMetricsUrl(validFields, RequestId)
+    assert(requiredValid == Right(MetricsUrl.trusted("http://127.0.0.1/metrics")))
+
+    val maskedOmitted: Either[Response, Option[MetricsUrl]] = RequestArguments.maskedMetricsUrl(None, validFields, RequestId)
+    assert(maskedOmitted == Right(Some("http://127.0.0.1/metrics")))
     assert(RequestArguments.maskedMetricsUrl(Some("*"), validFields, RequestId) == Right(Some("http://127.0.0.1/metrics")))
     assert(
       RequestArguments.maskedMetricsUrl(Some("metrics_url"), validFields, RequestId) ==
@@ -705,4 +714,63 @@ class HttpValidationTest extends UniTest:
       )
       assert(ApiFixture.stringField(ApiFixture.firstFieldError(body), "pointer") == "#/metrics_url")
     }
+  }
+
+  test("JsonBodyReader reads StreamContent in a single bounded pass and closes on normal and overflow paths") {
+    final class TrackingStream(bytes: Array[Byte]) extends FilterInputStream(new ByteArrayInputStream(bytes)):
+      val bytesRead = new AtomicInteger(0)
+      val closed = new AtomicBoolean(false)
+
+      override def read(): Int =
+        val next = super.read()
+        if next >= 0 then
+          val _ = bytesRead.incrementAndGet()
+        next
+
+      override def read(buffer: Array[Byte], off: Int, len: Int): Int =
+        val count = super.read(buffer, off, len)
+        if count > 0 then
+          val _ = bytesRead.addAndGet(count)
+        count
+
+      override def close(): Unit =
+        closed.set(true)
+        super.close()
+
+    // Valid StreamContent via jsonObjectOrEmpty is read once and closed.
+    val validStream = new TrackingStream("""{"metrics_url":"http://127.0.0.1/metrics"}""".getBytes(StandardCharsets.UTF_8))
+    val validReq = Request
+      .post("http://127.0.0.1/v1/hubs?hub_id=hall")
+      .withContent(HttpContent.stream(validStream, -1L, Some(ContentType.ApplicationJson)))
+    val parsed = JsonBodyReader.jsonObjectOrEmpty(validReq, RequestId)
+    assert(parsed.isRight)
+    assert(validStream.closed.get())
+    assert(validStream.bytesRead.get() == """{"metrics_url":"http://127.0.0.1/metrics"}""".length)
+
+    // Empty StreamContent via jsonObjectOrEmpty returns empty fields and closes stream.
+    val emptyStream = new TrackingStream(Array.emptyByteArray)
+    val emptyReq = Request
+      .post("http://127.0.0.1/v1/hubs/hall:scrape")
+      .withContent(HttpContent.stream(emptyStream, 0L, None))
+    assert(JsonBodyReader.jsonObjectOrEmpty(emptyReq, RequestId) == Right(Seq.empty))
+    assert(emptyStream.closed.get())
+
+    // Declared length > MaxRequestBodyBytes short-circuits without reading any bytes and closes stream.
+    val declaredOver = new TrackingStream(Array.fill[Byte](8192)('a'.toByte))
+    val declaredOverReq = Request
+      .post("http://127.0.0.1/v1/hubs?hub_id=hall")
+      .withContent(HttpContent.stream(declaredOver, 8192L, Some(ContentType.ApplicationJson)))
+    assert(JsonBodyReader.jsonObject(declaredOverReq, RequestId).left.toOption.map(_.statusCode) == Some(413))
+    assert(declaredOver.bytesRead.get() == 0)
+    assert(declaredOver.closed.get())
+
+    // Unknown length StreamContent stops at MaxRequestBodyBytes + 1 bytes and closes stream.
+    val hugePayload = Array.fill[Byte](16_384)('x'.toByte)
+    val unknownOver = new TrackingStream(hugePayload)
+    val unknownOverReq = Request
+      .post("http://127.0.0.1/v1/hubs/hall:scrape")
+      .withContent(HttpContent.stream(unknownOver, -1L, Some(ContentType.ApplicationJson)))
+    assert(JsonBodyReader.jsonObjectOrEmpty(unknownOverReq, RequestId).left.toOption.map(_.statusCode) == Some(413))
+    assert(unknownOver.bytesRead.get() == JsonBodyReader.MaxRequestBodyBytes + 1)
+    assert(unknownOver.closed.get())
   }

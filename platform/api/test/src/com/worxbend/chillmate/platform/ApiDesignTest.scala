@@ -8,6 +8,8 @@ import com.worxbend.chillmate.platform.scrape.MetricsRead
 
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -120,7 +122,8 @@ class ApiDesignTest extends UniTest:
     val client = new RecordingSyncClient(() => {
       val _ = closeCount.incrementAndGet()
     })
-    val caught = intercept[DesignException](Main.runWithClient(client, Design.empty)(() => ()))
+    val empty = Design.empty
+    val caught = intercept[DesignException](Main.runWithClient(client, empty)(() => ()))
     assert(caught.getMessage.contains("PlatformServer"))
     assert(closeCount.get() == 1)
   }
@@ -214,6 +217,112 @@ class ApiDesignTest extends UniTest:
       catch case failure: Throwable => failure
     assert(thrown eq fatalClose)
     assert(fatalCloseCount.get() == 1)
+  }
+
+  test("Main.awaitStop and runWithInterruptTracking keep interrupt clear during shutdown and restore it after") {
+    val closeCount = new AtomicInteger(0)
+    val clientCloseInterrupted = new AtomicBoolean(true)
+    val serverCloseInterrupted = new AtomicBoolean(true)
+    val awaitEntered = new CountDownLatch(1)
+    val stop = new CountDownLatch(1)
+    val hook = new Thread(() => (), "test-unused-shutdown-hook")
+    val client = new RecordingSyncClient(() => {
+      val _ = closeCount.incrementAndGet()
+      clientCloseInterrupted.set(Thread.currentThread().isInterrupted)
+    })
+    val design = ApiDesign
+      .design(
+        ServerConfig(0),
+        ApiFixture.clock,
+        new SequenceIds,
+        new PGSimpleDataSource(),
+        client,
+      )
+      .bindSingleton[PlatformServer]
+      .onStart(_.start())
+      .beforeShutdown { server =>
+        serverCloseInterrupted.set(Thread.currentThread().isInterrupted)
+        server.close()
+      }
+      .onShutdown(_.close())
+
+    val interruptedAfter = new AtomicBoolean(false)
+    val failureRef = new AtomicReference[Throwable]()
+    val worker = new Thread(() => {
+      try
+        Main.runWithInterruptTracking(client, design) { () =>
+          awaitEntered.countDown()
+          Main.awaitStop(stop, hook)
+        }
+        interruptedAfter.set(Thread.currentThread().isInterrupted)
+      catch case failure: Throwable => failureRef.set(failure)
+    })
+    worker.start()
+    assert(awaitEntered.await(5L, TimeUnit.SECONDS))
+    worker.interrupt()
+    worker.join(5_000L)
+    assert(!worker.isAlive)
+    assert(failureRef.get() == null)
+    assert(closeCount.get() == 1)
+    assert(!serverCloseInterrupted.get())
+    assert(!clientCloseInterrupted.get())
+    assert(interruptedAfter.get())
+  }
+
+  test("Main.runWithClient clears interrupt flag during shutdown and restores it on normal and error exits") {
+    val normalClientInterrupted = new AtomicBoolean(true)
+    val normalClient = new RecordingSyncClient(() => {
+      normalClientInterrupted.set(Thread.currentThread().isInterrupted)
+    })
+    val normalDesign = ApiDesign.design(
+      ServerConfig(0),
+      ApiFixture.clock,
+      new SequenceIds,
+      new PGSimpleDataSource(),
+      normalClient,
+    )
+    val normalInterruptedAfter = new AtomicBoolean(false)
+    val normalWorker = new Thread(() => {
+      Main.runWithClient(normalClient, normalDesign)(() => Thread.currentThread().interrupt())
+      normalInterruptedAfter.set(Thread.currentThread().isInterrupted)
+    })
+    normalWorker.start()
+    normalWorker.join(5_000L)
+    assert(!normalWorker.isAlive)
+    assert(!normalClientInterrupted.get())
+    assert(normalInterruptedAfter.get())
+
+    val failingClientInterrupted = new AtomicBoolean(true)
+    val failingClient = new RecordingSyncClient(() => {
+      failingClientInterrupted.set(Thread.currentThread().isInterrupted)
+    })
+    val failingDesign = ApiDesign.design(
+      ServerConfig(0),
+      ApiFixture.clock,
+      new SequenceIds,
+      new PGSimpleDataSource(),
+      failingClient,
+    )
+    val primary = new RuntimeException("stop callback failed while interrupted")
+    val caught = new AtomicReference[Throwable]()
+    val failingInterruptedAfter = new AtomicBoolean(false)
+    val failingWorker = new Thread(() => {
+      try
+        Main.runWithClient(failingClient, failingDesign) { () =>
+          Thread.currentThread().interrupt()
+          throw primary
+        }
+      catch
+        case failure: Throwable =>
+          failingInterruptedAfter.set(Thread.currentThread().isInterrupted)
+          caught.set(failure)
+    })
+    failingWorker.start()
+    failingWorker.join(5_000L)
+    assert(!failingWorker.isAlive)
+    assert(caught.get() eq primary)
+    assert(!failingClientInterrupted.get())
+    assert(failingInterruptedAfter.get())
   }
 
   private final class DelegatingSyncClient(delegate: HttpSyncClient, onClose: () => Unit) extends HttpSyncClient:

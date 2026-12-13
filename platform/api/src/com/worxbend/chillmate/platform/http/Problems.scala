@@ -32,8 +32,14 @@ object Problems:
   def invalid(requestId: String, detail: String, errors: Vector[FieldError]): Response =
     problem(ProblemKind.InvalidArgument, detail, requestId, errors)
 
+  def invalidParameter(requestId: String, parameter: String, detail: String): Response =
+    invalid(requestId, detail, field(detail, parameter))
+
+  def invalidPointer(requestId: String, pointer: String, detail: String): Response =
+    invalid(requestId, detail, Problems.pointer(detail, pointer))
+
   def badPageToken(requestId: String): Response =
-    invalid(requestId, PageTokenDetail, field(PageTokenDetail, WireParams.PageToken))
+    invalidParameter(requestId, WireParams.PageToken, PageTokenDetail)
 
   def notFound(requestId: String): Response =
     problem(ProblemKind.NotFound, NotFoundDetail, requestId, Vector.empty)
@@ -77,7 +83,7 @@ object Problems:
     Vector(FieldError.forPointer(detail, pointer, ProblemKind.InvalidArgument))
 
   def isProblem(response: Response): Boolean =
-    ContentTypes.of(response).exists(_.startsWith(ProblemJson))
+    ContentTypes.of(response).exists(ContentTypes.mediaType(_) == ProblemJson)
 
   private def problem(kind: ProblemKind, detail: String, requestId: String, errors: Vector[FieldError]): Response =
     Response(kind.status)

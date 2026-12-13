@@ -34,12 +34,17 @@ object Origin:
 
   private def validUri(uri: URI): Boolean =
     isAllowedScheme(uri) &&
-      Option(uri.getRawUserInfo).isEmpty &&
+      hasNoExtraComponents(uri) &&
+      isAllowedAuthority(uri)
+
+  private def hasNoExtraComponents(uri: URI): Boolean =
+    Option(uri.getRawUserInfo).isEmpty &&
       hasEmptyPath(uri) &&
       Option(uri.getRawQuery).isEmpty &&
-      Option(uri.getRawFragment).isEmpty &&
-      isAllowedHost(uri) &&
-      isValidPort(uri.getPort)
+      Option(uri.getRawFragment).isEmpty
+
+  private def isAllowedAuthority(uri: URI): Boolean =
+    isAllowedHost(uri) && isValidPort(uri.getPort)
 
   private def isAllowedScheme(uri: URI): Boolean =
     Option(uri.getScheme).exists(scheme => scheme == "http" || scheme == "https")
@@ -80,11 +85,15 @@ object Origin:
     parts.length == 4 && parts.forall(isIpv4Octet)
 
   private def isIpv4Octet(part: String): Boolean =
-    part.nonEmpty &&
-      part.length <= 3 &&
-      part.forall(isAsciiDigit) &&
-      (part.length == 1 || part.charAt(0) != '0') &&
-      part.toIntOption.exists(n => n >= 0 && n <= 255)
+    isOctetDigits(part) &&
+      hasNoLeadingZero(part) &&
+      part.toIntOption.exists(_ <= 255)
+
+  private def isOctetDigits(part: String): Boolean =
+    part.nonEmpty && part.length <= 3 && part.forall(isAsciiDigit)
+
+  private def hasNoLeadingZero(part: String): Boolean =
+    part.length == 1 || part.charAt(0) != '0'
 
   private def isAsciiDigit(ch: Char): Boolean = ch >= '0' && ch <= '9'
 

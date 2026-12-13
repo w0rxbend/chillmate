@@ -31,8 +31,8 @@ object Main:
     val done = new CountDownLatch(1)
     val hook = shutdownHook(stop, done)
     try
-      runWithClient(client, ApiDesign.design(config.server, Clock.systemUTC(), new SecureIds, source, client)) { () =>
-        awaitStop(stop, hook)
+      runWithInterruptTracking(client, ApiDesign.design(config.server, Clock.systemUTC(), new SecureIds, source, client)) {
+        () => awaitStop(stop, hook)
       }
     finally done.countDown()
 
@@ -49,18 +49,48 @@ object Main:
     )
 
   private[platform] def runWithClient(client: HttpSyncClient, design: => Design)(awaitStop: () => Unit): Unit =
+    runWithInterruptTracking(client, design) { () =>
+      awaitStop()
+      Thread.interrupted()
+    }
+
+  private[platform] def runWithInterruptTracking(
+      client: HttpSyncClient,
+      design: => Design,
+  )(awaitStop: () => Boolean): Unit =
     val managedClient = new CloseOnceSyncClient(client)
+    val interrupted = new AtomicBoolean(false)
+    // Defer restoring the interrupt flag until Uni Design session shutdown finishes closing resources.
+    try runSession(managedClient, design, interrupted, awaitStop)
+    finally if interrupted.get() then Thread.currentThread().interrupt()
+
+  private def runSession(
+      managedClient: HttpSyncClient,
+      design: => Design,
+      interrupted: AtomicBoolean,
+      awaitStop: () => Boolean,
+  ): Unit =
     try
       design
         .bindInstance[HttpSyncClient](managedClient)
         .run[PlatformServer, Unit] { _ =>
-          awaitStop()
+          awaitTrackingInterrupt(interrupted, awaitStop)
         }
     catch
       case failure: Throwable =>
+        captureInterrupt(interrupted)
         closeClientSuppressing(managedClient, failure)
         throw failure
     managedClient.close()
+
+  private def awaitTrackingInterrupt(interrupted: AtomicBoolean, awaitStop: () => Boolean): Unit =
+    val wasInterrupted =
+      try awaitStop()
+      finally captureInterrupt(interrupted)
+    if wasInterrupted then interrupted.set(true)
+
+  private def captureInterrupt(interrupted: AtomicBoolean): Unit =
+    if Thread.interrupted() then interrupted.set(true)
 
   private[platform] def dataSource(database: DatabaseConfig): PGSimpleDataSource =
     val source = new PGSimpleDataSource()
@@ -73,19 +103,25 @@ object Main:
     source.setSocketTimeout(DbSocketTimeoutSeconds)
     source
 
-  private def awaitStop(stop: CountDownLatch, hook: Thread): Unit =
-    val registered =
+  private[platform] def awaitStop(stop: CountDownLatch, hook: Thread): Boolean =
+    if !registerShutdownHook(hook) then false
+    else
       try
-        Runtime.getRuntime.addShutdownHook(hook)
-        true
-      catch case _: IllegalStateException => false
-    if registered then
-      try stop.await()
-      catch case _: InterruptedException => Thread.currentThread().interrupt()
-      finally
-        try
-          val _ = Runtime.getRuntime.removeShutdownHook(hook)
-        catch case _: IllegalStateException => ()
+        stop.await()
+        false
+      catch case _: InterruptedException => true
+      finally removeShutdownHook(hook)
+
+  private def registerShutdownHook(hook: Thread): Boolean =
+    try
+      Runtime.getRuntime.addShutdownHook(hook)
+      true
+    catch case _: IllegalStateException => false
+
+  private def removeShutdownHook(hook: Thread): Unit =
+    try
+      val _ = Runtime.getRuntime.removeShutdownHook(hook)
+    catch case _: IllegalStateException => ()
 
   private def closeClientSuppressing(client: HttpSyncClient, primary: Throwable): Unit =
     try client.close()

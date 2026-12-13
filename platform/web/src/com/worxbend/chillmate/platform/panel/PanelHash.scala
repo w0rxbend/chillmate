@@ -37,4 +37,4 @@ private[panel] object PanelHash:
 
   private def decode(value: String): Option[String] =
     try Some(js.URIUtils.decodeURIComponent(value))
-    catch case malformed: js.JavaScriptException if malformed.exception.isInstanceOf[js.URIError] => None
+    catch case js.JavaScriptException(_: js.URIError) => None

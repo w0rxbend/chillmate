@@ -2,17 +2,46 @@ package com.worxbend.chillmate.platform.dash
 
 import wvlet.uni.http.HttpSyncClient
 
+import java.util.concurrent.atomic.AtomicInteger
 import scala.annotation.tailrec
 import scala.annotation.targetName
 import scala.util.Using
+import scala.util.control.NonFatal
 
 /** Reads GET /v1. noRetry, so this dashboard does not add a second retry layer.
   * shortcut: page size 100, connect 5s, read 10s. Follow further pages when a list exceeds 100.
   */
 object ApiClient:
   private val PageSize: Int = 100
+  private val ClosingBit: Int = Int.MinValue
+  private val LeaseCountMask: Int = Int.MaxValue
 
   def open(): HttpSyncClient = DashHttp.open()
+
+  /** Parses rawOrigin before opening the client, then leases the client across loader calls without blocking
+    * shutdown. Synchronous callers close the client before returning; async callers defer close until the last
+    * in-flight load finishes and skip any new loads once shutdown begins.
+    */
+  def withLoader[A](rawOrigin: String, openClient: () => HttpSyncClient = () => open())(
+      use: (() => DashView) => A
+  ): A =
+    OriginChoice.parse(rawOrigin) match
+      case Left(failure) =>
+        use(() => DashView.Failed(failure))
+      case Right(origin) =>
+        withLeasedClient(openClient(), origin)(use)
+
+  private def withLeasedClient[A](client: HttpSyncClient, origin: Origin)(use: (() => DashView) => A): A =
+    val lease = new ClientLease(client)
+    val load: () => DashView = () =>
+      lease.withClient(DashView.Failed(DashFailure.Unreachable))(leased => ApiClient.load(leased, origin))
+    var primary: Option[Throwable] = None
+    try use(load)
+    catch
+      case error: Throwable =>
+        primary = Some(error)
+        throw error
+    finally lease.releaseOwner(primary)
 
   def load(origin: String): DashView =
     OriginChoice.parse(origin) match
@@ -74,3 +103,45 @@ object ApiClient:
 
   private def sensorsUrl(base: Origin, name: HubName): String =
     s"${base.value}/v1/${name.value}/sensors?page_size=$PageSize"
+
+  private final class ClientLease(client: HttpSyncClient):
+    // Initial count = 1 represents the enclosing `withLoader` owner; ClosingBit marks shutdown.
+    private val state = new AtomicInteger(1)
+
+    def withClient[A](onClosed: => A)(action: HttpSyncClient => A): A =
+      if !tryAcquire() then onClosed
+      else
+        var primary: Option[Throwable] = None
+        try action(client)
+        catch
+          case error: Throwable =>
+            primary = Some(error)
+            throw error
+        finally release(markClosing = false, primary)
+
+    def releaseOwner(primary: Option[Throwable]): Unit =
+      release(markClosing = true, primary)
+
+    @tailrec
+    private def tryAcquire(): Boolean =
+      val current = state.get()
+      if (current & ClosingBit) != 0 || current <= 0 || current == Int.MaxValue then false
+      else if state.compareAndSet(current, current + 1) then true
+      else tryAcquire()
+
+    @tailrec
+    private def release(markClosing: Boolean, primary: Option[Throwable]): Unit =
+      val current = state.get()
+      val count = current & LeaseCountMask
+      if count <= 0 then ()
+      else
+        val nextCount = count - 1
+        val closingFlag = if markClosing then ClosingBit else current & ClosingBit
+        val next = closingFlag | nextCount
+        if state.compareAndSet(current, next) then
+          if nextCount == 0 then closeClient(primary)
+        else release(markClosing, primary)
+
+    private def closeClient(primary: Option[Throwable]): Unit =
+      try client.close()
+      catch case NonFatal(closeError) => primary.fold(throw closeError)(_.addSuppressed(closeError))

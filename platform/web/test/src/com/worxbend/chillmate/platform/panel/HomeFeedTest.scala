@@ -1,30 +1,19 @@
 package com.worxbend.chillmate.platform.panel
 
+import PanelTestSupport.flushMicrotasks
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.scalajs.concurrent.JSExecutionContext
-import scala.scalajs.js
 import utest.*
 
 object HomeFeedTest extends TestSuite:
   private given ExecutionContext = JSExecutionContext.queue
 
-  private val BaseNow: Double = 1_800_000_000_000d
+  private val BaseNow: Double = PanelTestSupport.Now
 
   private def room(name: String, temp: Double = 21d): Room =
-    Room(
-      RoomId(s"hubs/home/sensors/$name"),
-      "hubs/home",
-      name,
-      "A4:C1:38:00:00:01",
-      Vector(Reading(Gauge.Temperature, temp, BaseNow), Reading(Gauge.Age, 10d, BaseNow)),
-    )
-
-  private def flushMicrotasks(): Future[Unit] =
-    val done = Promise[Unit]()
-    val _ = js.timers.setTimeout(0)(done.success(()))
-    done.future
+    PanelTestSupport.room(name, temperature = temp, ageSeconds = 10d)
 
   val tests: Tests = Tests {
     test("start is idempotent and stop clears registered intervals and suppresses late replies") {
@@ -37,18 +26,20 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         state => updates = updates :+ state,
-        rooms = Some { () =>
-          roomCalls += 1
-          roomsPromise.future
-        },
-        history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
-        clock = () => BaseNow,
-        setInterval = (fn, ms) => {
-          nextId += 1
-          registered = registered :+ (nextId, ms, fn)
-          nextId
-        },
-        clearInterval = id => cleared = cleared :+ id,
+        FeedRuntime(
+          rooms = Some { () =>
+            roomCalls += 1
+            roomsPromise.future
+          },
+          history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+          clock = () => BaseNow,
+          setInterval = (fn, ms) => {
+            nextId += 1
+            registered = registered :+ (nextId, ms, fn)
+            nextId
+          },
+          clearInterval = id => cleared = cleared :+ id,
+        ),
       )
 
       feed.start()
@@ -79,12 +70,14 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => (),
-        rooms = Some { () =>
-          calls += 1
-          if calls == 1 then first.future else second.future
-        },
-        history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
-        clock = () => BaseNow,
+        FeedRuntime(
+          rooms = Some { () =>
+            calls += 1
+            if calls == 1 then first.future else second.future
+          },
+          history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+          clock = () => BaseNow,
+        ),
       )
 
       feed.refresh()
@@ -110,12 +103,14 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => (),
-        rooms = Some(() => Future.successful(Right(Vector(hall)))),
-        history = Some { (_, _, _, _) =>
-          historyCalls += 1
-          if historyCalls == 1 then trend1.future else trend2.future
-        },
-        clock = () => BaseNow,
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some { (_, _, _, _) =>
+            historyCalls += 1
+            if historyCalls == 1 then trend1.future else trend2.future
+          },
+          clock = () => BaseNow,
+        ),
       )
 
       // Refresh #1 starts trend1 (cadence 0 % 5 == 0)
@@ -153,12 +148,14 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => notifications += 1,
-        rooms = Some(() => Future.successful(Right(currentRooms))),
-        history = Some { (r, _, _, _) =>
-          historyCalls = historyCalls :+ r.id
-          Future.successful(Right(Vector(Point(BaseNow, 21d))))
-        },
-        clock = () => BaseNow,
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(currentRooms))),
+          history = Some { (r, _, _, _) =>
+            historyCalls = historyCalls :+ r.id
+            Future.successful(Right(Vector(Point(BaseNow, 21d))))
+          },
+          clock = () => BaseNow,
+        ),
       )
 
       // First successful refresh loads trends for both rooms
@@ -193,15 +190,17 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => (),
-        rooms = Some { () =>
-          if shouldFail then Future.successful(Left(LoadFailure(Some(502))))
-          else Future.successful(Right(Vector(hall)))
-        },
-        history = Some { (_, _, _, _) =>
-          historyCalls += 1
-          Future.successful(Right(Vector(Point(BaseNow, 20d))))
-        },
-        clock = () => BaseNow,
+        FeedRuntime(
+          rooms = Some { () =>
+            if shouldFail then Future.successful(Left(LoadFailure(Some(502))))
+            else Future.successful(Right(Vector(hall)))
+          },
+          history = Some { (_, _, _, _) =>
+            historyCalls += 1
+            Future.successful(Right(Vector(Point(BaseNow, 20d))))
+          },
+          clock = () => BaseNow,
+        ),
       )
 
       // Consecutive failed refreshes must NOT consume cadence slots
@@ -233,12 +232,14 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => (),
-        rooms = Some { () =>
-          if shouldFail then Future.successful(Left(LoadFailure(Some(503))))
-          else Future.successful(Right(Vector(hall)))
-        },
-        history = Some((_, _, _, _) => Future.successful(Right(trend))),
-        clock = () => currentNow,
+        FeedRuntime(
+          rooms = Some { () =>
+            if shouldFail then Future.successful(Left(LoadFailure(Some(503))))
+            else Future.successful(Right(Vector(hall)))
+          },
+          history = Some((_, _, _, _) => Future.successful(Right(trend))),
+          clock = () => currentNow,
+        ),
       )
 
       feed.refresh()
@@ -271,13 +272,15 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => (),
-        rooms = Some(() => Future.successful(Right(Vector(hall)))),
-        history = Some { (_, _, _, _) =>
-          historyCalls += 1
-          if failTrends then Future.successful(Left(LoadFailure(Some(500))))
-          else Future.successful(Right(initialTrend))
-        },
-        clock = () => BaseNow,
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some { (_, _, _, _) =>
+            historyCalls += 1
+            if failTrends then Future.successful(Left(LoadFailure(Some(500))))
+            else Future.successful(Right(initialTrend))
+          },
+          clock = () => BaseNow,
+        ),
       )
 
       def doRefresh(): Future[Unit] =
@@ -311,11 +314,13 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => (),
-        rooms = Some(() => Future.successful(Right(currentRooms))),
-        history = Some { (r, _, _, _) =>
-          if r.id == hall.id then hallTrend.future else kitchenTrend.future
-        },
-        clock = () => BaseNow,
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(currentRooms))),
+          history = Some { (r, _, _, _) =>
+            if r.id == hall.id then hallTrend.future else kitchenTrend.future
+          },
+          clock = () => BaseNow,
+        ),
       )
 
       feed.refresh()
@@ -363,15 +368,17 @@ object HomeFeedTest extends TestSuite:
       var intervalIdx = 0
       val feed = HomeFeed(
         _ => (),
-        rooms = Some(() => Future.successful(Right(Vector(hall)))),
-        history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
-        clock = () => currentNow,
-        setInterval = (fn, _) => {
-          intervalIdx += 1
-          if intervalIdx == 2 then tickFn = fn
-          intervalIdx
-        },
-        clearInterval = _ => (),
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+          clock = () => currentNow,
+          setInterval = (fn, _) => {
+            intervalIdx += 1
+            if intervalIdx == 2 then tickFn = fn
+            intervalIdx
+          },
+          clearInterval = _ => (),
+        ),
       )
       feed.start()
       flushMicrotasks().map { _ =>
@@ -390,15 +397,17 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => (),
-        rooms = Some { () =>
-          calls += 1
-          calls match
-            case 1 => Future.failed(new RuntimeException("unexpected transport throw"))
-            case 2 => first.future
-            case _ => second.future
-        },
-        history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
-        clock = () => BaseNow,
+        FeedRuntime(
+          rooms = Some { () =>
+            calls += 1
+            calls match
+              case 1 => Future.failed(new RuntimeException("unexpected transport throw"))
+              case 2 => first.future
+              case _ => second.future
+          },
+          history = Some((_, _, _, _) => Future.successful(Right(Vector.empty))),
+          clock = () => BaseNow,
+        ),
       )
 
       feed.refresh()
@@ -430,12 +439,14 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => (),
-        rooms = Some(() => Future.successful(Right(Vector(hall, kitchen)))),
-        history = Some { (r, _, _, _) =>
-          if r.id == hall.id then Future.failed(new RuntimeException("hall boom"))
-          else Future.successful(Right(kitchenPoints))
-        },
-        clock = () => BaseNow,
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(Vector(hall, kitchen)))),
+          history = Some { (r, _, _, _) =>
+            if r.id == hall.id then Future.failed(new RuntimeException("hall boom"))
+            else Future.successful(Right(kitchenPoints))
+          },
+          clock = () => BaseNow,
+        ),
       )
 
       feed.refresh()
@@ -463,15 +474,17 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => (),
-        rooms = Some(() => Future.successful(Right(currentRooms))),
-        history = Some { (r, _, _, _) =>
-          if r.id == loft.id then loftPartial.future
-          else if !cadenceFull then
-            Future.successful(Right(if r.id == hall.id then initialHall else initialKitchen))
-          else if r.id == hall.id then hallFull.future
-          else kitchenFull.future
-        },
-        clock = () => BaseNow,
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(currentRooms))),
+          history = Some { (r, _, _, _) =>
+            if r.id == loft.id then loftPartial.future
+            else if !cadenceFull then
+              Future.successful(Right(if r.id == hall.id then initialHall else initialKitchen))
+            else if r.id == hall.id then hallFull.future
+            else kitchenFull.future
+          },
+          clock = () => BaseNow,
+        ),
       )
 
       def doRefresh(): Future[Unit] =
@@ -521,11 +534,13 @@ object HomeFeedTest extends TestSuite:
 
       val feed = HomeFeed(
         _ => if stopped then updatesAfterStop += 1,
-        rooms = Some(() => Future.successful(Right(Vector(hall)))),
-        history = Some((_, _, _, _) => pending.future),
-        clock = () => BaseNow,
-        setInterval = (_, _) => 1,
-        clearInterval = _ => (),
+        FeedRuntime(
+          rooms = Some(() => Future.successful(Right(Vector(hall)))),
+          history = Some((_, _, _, _) => pending.future),
+          clock = () => BaseNow,
+          setInterval = (_, _) => 1,
+          clearInterval = _ => (),
+        ),
       )
 
       feed.start()
@@ -558,5 +573,79 @@ object HomeFeedTest extends TestSuite:
         assert(feed.state.trends.get(hall.id) == Some(Vector(Point(BaseNow, 22d))))
         feed.stop()
       }
+    }
+
+    test("HomeLoad.roomsWith sorts rooms by hub then RoomId and propagates failures") {
+      val hubs = Vector(
+        HubRow("hubs/west", "http://west.local/metrics", "2026-12-04T12:00:00Z", "2026-12-04T12:00:00Z"),
+        HubRow("hubs/east", "http://east.local/metrics", "2026-12-04T12:00:00Z", "2026-12-04T12:00:00Z"),
+      )
+      val byHub = Map(
+        "hubs/west" -> Vector(
+          SensorRow("hubs/west/sensors/z", "z", "m1", Seq.empty),
+          SensorRow("hubs/west/sensors/a", "a", "m2", Seq.empty),
+        ),
+        "hubs/east" -> Vector(
+          SensorRow("hubs/east/sensors/b", "b", "m3", Seq.empty)
+        ),
+      )
+      val sorted = HomeLoad.roomsWith(
+        () => Future.successful(Right(hubs)),
+        hub => Future.successful(Right(byHub(hub))),
+      )
+      val failedHub = HomeLoad.roomsWith(
+        () => Future.successful(Left(LoadFailure(Some(503)))),
+        _ => Future.successful(Right(Vector.empty)),
+      )
+      val failedSensor = HomeLoad.roomsWith(
+        () => Future.successful(Right(hubs)),
+        hub =>
+          if hub == "hubs/east" then Future.successful(Left(LoadFailure(Some(502))))
+          else Future.successful(Right(byHub(hub))),
+      )
+      for
+        ok <- sorted
+        hubErr <- failedHub
+        sensorErr <- failedSensor
+      yield
+        assert(
+          ok.map(_.map(_.id)) == Right(
+            Vector(
+              RoomId("hubs/east/sensors/b"),
+              RoomId("hubs/west/sensors/a"),
+              RoomId("hubs/west/sensors/z"),
+            )
+          )
+        )
+        assert(hubErr == Left(LoadFailure(Some(503))))
+        assert(sensorErr == Left(LoadFailure(Some(502))))
+    }
+
+    test("HomeLoad.historyWith builds SampleQuery and decodes sorted points, and onResult settles failures") {
+      val hall = room("hall")
+      var capturedQuery = Option.empty[SampleQuery]
+      val samples = Vector(
+        SampleRow("s2", "mijia_temperature_celsius", 22d, "2026-12-04T12:05:00Z", "c"),
+        SampleRow("s1", "mijia_temperature_celsius", 20d, "2026-12-04T12:00:00Z", "c"),
+      )
+      var settledOk = Option.empty[Either[LoadFailure, Int]]
+      var settledFail = Option.empty[Either[LoadFailure, Int]]
+      HomeLoad.onResult(Future.successful(Right(7)))(outcome => settledOk = Some(outcome))
+      HomeLoad.onResult(Future.failed[Either[LoadFailure, Int]](new RuntimeException("boom")))(outcome =>
+        settledFail = Some(outcome)
+      )
+
+      val loaded = HomeLoad.historyWith(hall, Gauge.Temperature, Window.Day, BaseNow) { query =>
+        capturedQuery = Some(query)
+        Future.successful(Right(samples))
+      }
+      for
+        points <- loaded
+        _ <- flushMicrotasks()
+      yield
+        assert(capturedQuery.map(q => (q.hub, q.sensor, q.gauge)) == Some((hall.hub, hall.id, Gauge.Temperature)))
+        assert(points.map(_.map(_.value)) == Right(Vector(20d, 22d)))
+        assert(settledOk == Some(Right(7)))
+        assert(settledFail == Some(Left(LoadFailure(None))))
     }
   }

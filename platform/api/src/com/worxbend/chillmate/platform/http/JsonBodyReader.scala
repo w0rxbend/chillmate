@@ -3,6 +3,8 @@ package com.worxbend.chillmate.platform.http
 import com.worxbend.chillmate.platform.text.StrictUtf8
 
 import java.util.Locale
+import scala.util.Using
+import wvlet.uni.http.HttpContent
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 import wvlet.uni.json.JSON
@@ -22,24 +24,29 @@ object JsonBodyReader:
     case Text(value: String)
 
   def jsonObject(request: Request, requestId: String): Either[Response, Seq[(String, JSONValue)]] =
-    val bytes = request.content.toContentBytes
-    if bytes.length > MaxRequestBodyBytes then Left(Problems.payload(requestId))
-    else if !isJsonContent(request) then Left(Problems.media(requestId))
-    else
-      StrictUtf8.decode(bytes) match
-        case None       => Left(invalidBody(requestId, "The request body must be valid UTF-8."))
-        case Some(text) => parseObject(text, requestId)
+    readBoundedBytes(request, requestId).flatMap(decodeJsonObject(request, _, requestId))
 
   /** An empty body counts as {}. */
   def jsonObjectOrEmpty(request: Request, requestId: String): Either[Response, Seq[(String, JSONValue)]] =
-    if request.content.toContentBytes.isEmpty then Right(Seq.empty) else jsonObject(request, requestId)
+    readBoundedBytes(request, requestId).flatMap { bytes =>
+      if bytes.isEmpty then Right(Seq.empty) else decodeJsonObject(request, bytes, requestId)
+    }
+
+  /** Reads at most MaxRequestBodyBytes from `request.content`, closing any StreamContent even on overflow. */
+  private[http] def readBoundedBytes(request: Request, requestId: String): Either[Response, Array[Byte]] =
+    request.content match
+      case stream: HttpContent.StreamContent => readStreamBounded(stream, requestId)
+      case content =>
+        if content.length > MaxRequestBodyBytes then Left(Problems.payload(requestId))
+        else
+          val bytes = content.toContentBytes
+          if bytes.length > MaxRequestBodyBytes then Left(Problems.payload(requestId))
+          else Right(bytes)
 
   def rejectUnknown(fields: Seq[(String, JSONValue)], allowed: Set[String], requestId: String): Either[Response, Unit] =
     fields.collectFirst { case (name, _) if !allowed.contains(name) => name } match
-      case Some(name) =>
-        val detail = "Unknown field."
-        Left(Problems.invalid(requestId, detail, Problems.pointer(detail, jsonPointer(name))))
-      case None => Right(())
+      case Some(name) => Left(Problems.invalidPointer(requestId, jsonPointer(name), "Unknown field."))
+      case None       => Right(())
 
   def stringField(fields: Seq[(String, JSONValue)], name: String): Option[String] =
     fields.collectFirst { case (key, JSONString(value)) if key == name => value }
@@ -49,6 +56,30 @@ object JsonBodyReader:
       case None                    => FieldValue.Missing
       case Some(JSONString(value)) => FieldValue.Text(value)
       case Some(_)                 => FieldValue.Invalid
+
+  private def readStreamBounded(stream: HttpContent.StreamContent, requestId: String): Either[Response, Array[Byte]] =
+    Option(stream.openStream) match
+      case None if stream.length > MaxRequestBodyBytes => Left(Problems.payload(requestId))
+      case None                                        => Right(Array.emptyByteArray)
+      case Some(open) =>
+        Using.resource(open) { input =>
+          if stream.length > MaxRequestBodyBytes then Left(Problems.payload(requestId))
+          else
+            val bytes = input.readNBytes(MaxRequestBodyBytes + 1)
+            if bytes.length > MaxRequestBodyBytes then Left(Problems.payload(requestId))
+            else Right(bytes)
+        }
+
+  private def decodeJsonObject(
+      request: Request,
+      bytes: Array[Byte],
+      requestId: String,
+  ): Either[Response, Seq[(String, JSONValue)]] =
+    if !isJsonContent(request) then Left(Problems.media(requestId))
+    else
+      StrictUtf8.decode(bytes) match
+        case None       => Left(invalidBody(requestId, "The request body must be valid UTF-8."))
+        case Some(text) => parseObject(text, requestId)
 
   private def parseObject(text: String, requestId: String): Either[Response, Seq[(String, JSONValue)]] =
     try
@@ -62,9 +93,7 @@ object JsonBodyReader:
       requestId: String,
   ): Either[Response, Seq[(String, JSONValue)]] =
     firstDuplicateKey(fields) match
-      case Some(name) =>
-        val detail = "Duplicate field."
-        Left(Problems.invalid(requestId, detail, Problems.pointer(detail, jsonPointer(name))))
+      case Some(name) => Left(Problems.invalidPointer(requestId, jsonPointer(name), "Duplicate field."))
       case None if fields.exists { case (_, value) => hasDuplicateKeys(value) } =>
         Left(invalidBody(requestId, "The request body must not contain duplicate keys."))
       case None => Right(fields)

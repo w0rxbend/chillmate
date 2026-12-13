@@ -7,18 +7,24 @@ import com.worxbend.chillmate.platform.QuietFetcher
 import com.worxbend.chillmate.platform.Reply
 import com.worxbend.chillmate.platform.ScriptedFetcher
 import com.worxbend.chillmate.platform.domain.HubId
+import com.worxbend.chillmate.platform.domain.IdPattern
 import com.worxbend.chillmate.platform.domain.PageCursor
 import com.worxbend.chillmate.platform.domain.ResourceId
 import com.worxbend.chillmate.platform.domain.SampleKey
 import com.worxbend.chillmate.platform.domain.SampleQuery
+import com.worxbend.chillmate.platform.domain.SampleRecord
 import com.worxbend.chillmate.platform.domain.SampleWindow
 import com.worxbend.chillmate.platform.domain.ScrapeKey
+import com.worxbend.chillmate.platform.domain.ScrapeOutcome
+import com.worxbend.chillmate.platform.domain.ScrapeRecord
 import com.worxbend.chillmate.platform.domain.SensorId
 import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.parse.PrometheusTextParser
+import com.worxbend.chillmate.platform.store.CursorStore
 import com.worxbend.chillmate.platform.store.MemoryReadingStore
 
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 import wvlet.uni.control.Control
 import wvlet.uni.http.Request
 import wvlet.uni.json.JSON
@@ -206,9 +212,10 @@ class PageTokenTest extends UniTest:
       "page_token does not match this list.",
     )
 
-    // Bad syntax and unknown valid-syntax tokens both return badPageToken.
+    // Bad syntax, oversized (>2048 chars), and unknown valid-syntax tokens all return badPageToken.
     val unknownValidToken = new SequenceIds().pageToken()
-    Vector("not!a!token", "short", unknownValidToken).foreach { token =>
+    val oversizedToken = "a" * (IdPattern.MaxPageTokenLength + 1)
+    Vector("not!a!token", "short", oversizedToken, unknownValidToken).foreach { token =>
       val resp = server.route(Request.get(s"http://127.0.0.1/v1/hubs?page_token=$token"))
       val err = ApiFixture.firstFieldError(ApiFixture.expectProblem(resp, badTokenShape))
       assert(ApiFixture.stringField(err, "parameter") == "page_token")
@@ -267,6 +274,91 @@ class PageTokenTest extends UniTest:
       )
     )
     assert(ApiFixture.stringField(nonAsciiErr, "parameter") == "page_size")
+  }
+
+  test("PageRequest, issuePageResponse, resolveKey, and sortKey helpers enforce invariants and round-trip") {
+    assert(PageRequest(1, None).size == 1)
+    assert(PageRequest(Paging.MaxPageSize, Some("tok")).size == Paging.MaxPageSize)
+    val _ = intercept[IllegalArgumentException](PageRequest(0, None))
+    val _ = intercept[IllegalArgumentException](PageRequest(-1, None))
+    val _ = intercept[IllegalArgumentException](PageRequest(Paging.MaxPageSize + 1, None))
+
+    val ids = new SequenceIds
+    val store = new MemoryReadingStore(ids)
+    val paging = new Paging(store, ids, ApiFixture.clock)
+    val sampleRows = Vector(ApiFixture.hub("attic"), ApiFixture.hub("hall"))
+    val _ = intercept[IllegalArgumentException](
+      paging.issuePageResponse(sampleRows, 0, Paging.hubs)(_.id.value, WireJson.hub)
+    )
+    val _ = intercept[IllegalArgumentException](
+      paging.issuePageResponse(sampleRows, -3, Paging.hubs)(_.id.value, WireJson.hub)
+    )
+
+    assert(paging.resolveKey(None, Paging.hubs, "req-1")(Paging.hubKey) == Right(None))
+    val goodToken = ids.pageToken()
+    store.putCursor(goodToken, PageCursor("hubs", Paging.hubs.fingerprint, "hall"), ApiFixture.When)
+    assert(paging.resolveKey(Some(goodToken), Paging.hubs, "req-1")(Paging.hubKey) == Right(Some(HubId.trusted("hall"))))
+
+    val badKeyToken = ids.pageToken()
+    store.putCursor(badKeyToken, PageCursor("hubs", Paging.hubs.fingerprint, "BAD_HUB!"), ApiFixture.When)
+    assert(
+      paging.resolveKey(Some(badKeyToken), Paging.hubs, "req-1")(Paging.hubKey).left.toOption.map(_.statusCode) ==
+        Some(400)
+    )
+    val wrongListing = Paging.sensors(HubId.trusted("hall"))
+    assert(
+      paging.resolveKey(Some(goodToken), wrongListing, "req-1")(Paging.sensorKey).left.toOption.map(_.statusCode) ==
+        Some(400)
+    )
+
+    val hub = HubId.trusted("hall")
+    val sensor = SensorId.trusted("living-room")
+    val sampleId = ResourceId.trusted("a1b2c3d4e5f678901234")
+    val scrapeId = ResourceId.trusted("b2c3d4e5f67890123456")
+    val observed = Instant.parse("2026-12-02T15:00:00Z")
+    val sample = SampleRecord(hub, sensor, sampleId, "mijia_temperature_celsius", 22.5, observed, scrapeId)
+    val encodedSample = Paging.sampleSortKey(sample)
+    assert(encodedSample == "2026-12-02T15:00:00Z\u001fmijia_temperature_celsius\u001fa1b2c3d4e5f678901234")
+    assert(
+      Paging.sampleKey(Some(encodedSample), "req-1") ==
+        Right(Some(SampleKey(observed, "mijia_temperature_celsius", sampleId)))
+    )
+
+    val scrape = ScrapeRecord(hub, scrapeId, observed, observed, ApiFixture.MetricsUrl, ScrapeOutcome.Succeeded(1, 1))
+    val encodedScrape = Paging.scrapeSortKey(scrape)
+    assert(encodedScrape == "2026-12-02T15:00:00Z\u001fb2c3d4e5f67890123456")
+    assert(Paging.scrapeKey(Some(encodedScrape), "req-1") == Right(Some(ScrapeKey(observed, scrapeId))))
+  }
+
+  test("Paging accepts 2048-char tokens and rejects 2049-char tokens before querying CursorStore") {
+    val lookupCalls = new AtomicInteger(0)
+    val stored = scala.collection.mutable.HashMap.empty[String, PageCursor]
+    val spyStore = new CursorStore:
+      def putCursor(token: String, cursor: PageCursor, createdAt: Instant): Unit =
+        stored.update(token, cursor)
+      def findCursor(token: String): Option[PageCursor] =
+        val _ = lookupCalls.incrementAndGet()
+        stored.get(token)
+
+    val paging = new Paging(spyStore, new SequenceIds, ApiFixture.clock)
+    val token2048 = "a" * IdPattern.MaxPageTokenLength
+    val token2049 = "a" * (IdPattern.MaxPageTokenLength + 1)
+    assert(token2048.length == 2048)
+    assert(token2049.length == 2049)
+
+    spyStore.putCursor(token2048, PageCursor("hubs", Paging.hubs.fingerprint, "hall"), ApiFixture.When)
+    assert(paging.resolveCursor(Some(token2048), Paging.hubs, "req-2048") == Right(Some("hall")))
+    assert(lookupCalls.get() == 1)
+
+    val rejected = paging.resolveCursor(Some(token2049), Paging.hubs, "req-2049")
+    val rejectedResp = rejected.left.toOption.getOrElse(fail("Expected 400 for 2049-char page_token."))
+    val rejectedBody = ApiFixture.expectProblem(
+      rejectedResp,
+      ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "page_token must be an opaque token."),
+      requireNoStore = false,
+    )
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(rejectedBody), "parameter") == "page_token")
+    assert(lookupCalls.get() == 1)
   }
 
   private def sampleName(value: JSON.JSONValue): String =

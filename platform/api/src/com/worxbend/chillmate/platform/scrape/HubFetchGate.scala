@@ -1,5 +1,7 @@
 package com.worxbend.chillmate.platform.scrape
 
+import com.worxbend.chillmate.platform.domain.ScrapeFailure
+
 import wvlet.uni.control.CircuitBreaker
 import wvlet.uni.control.CircuitBreakerOpenException
 import wvlet.uni.control.RateLimiter
@@ -10,7 +12,7 @@ import wvlet.uni.http.HttpMaxRetryException
 
 import java.io.IOException
 import java.util.concurrent.TimeoutException
-import scala.annotation.tailrec
+import scala.util.control.NonFatal
 
 /** Runs one hub fetch through that hub's limiter, breaker, and retry policy. */
 final class HubFetchGate(
@@ -26,47 +28,49 @@ final class HubFetchGate(
   private def pass(breaker: CircuitBreaker, metricsUrl: String): HubFetch =
     try breaker.run(attempt(metricsUrl))
     catch
-      case _: CircuitBreakerOpenException       => HubFetch.Open
-      case expired: Retry.MaxRetryException     => failureOutcome(expired.getCause)
-      case http: HttpMaxRetryException          => maxRetryOutcome(http)
-      case http: HttpException                  => statusOrUnavailable(http)
-      case _: IOException | _: TimeoutException => HubFetch.Unavailable
+      case _: CircuitBreakerOpenException => HubFetch.Open
+      case error @ (_: Retry.MaxRetryException | _: HttpMaxRetryException | _: HttpException | _: IOException |
+          _: TimeoutException) =>
+        failureOutcome(error)
 
   /** Breaker outside retry: an open circuit is not retried, and one exhausted run is one failure. */
   private def attempt(metricsUrl: String): HubFetch =
-    retry.run {
+    try retry.run(readOnce(metricsUrl))
+    catch
+      case interrupted: InterruptedException =>
+        rethrowInterrupted(interrupted)
+      case expired: Retry.MaxRetryException =>
+        ScrapeHttpError.classify(expired) match
+          case ScrapeHttpError.Cause.Interrupted(interrupted) => rethrowInterrupted(interrupted)
+          case _                                              => throw expired
+
+  private def readOnce(metricsUrl: String): HubFetch =
+    try
       read(metricsUrl) match
         case ReadBody.Text(body)   => HubFetch.Text(body)
         case ReadBody.Invalid      => HubFetch.Invalid
-        case ReadBody.Status(code) => HubFetch.Status(code)
-    }
-
-  private def failureOutcome(cause: Throwable): HubFetch =
-    cause match
-      case http: HttpMaxRetryException => maxRetryOutcome(http)
-      case http: HttpException         => statusOrUnavailable(http)
-      case _                           => HubFetch.Unavailable
-
-  // HttpMaxRetryException.fromCause synthesizes an HTTP 500 response for transport failures,
-  // so the cause must be inspected before trusting the attached response status.
-  @tailrec
-  private def maxRetryOutcome(http: HttpMaxRetryException): HubFetch =
-    http.getCause match
-      case _: IOException | _: TimeoutException => HubFetch.Unavailable
+        case ReadBody.Status(code) =>
+          if ScrapeFailure.isUpstreamErrorStatus(code) then HubFetch.Status(code) else HubFetch.Unavailable
+    catch
       case interrupted: InterruptedException =>
-        Thread.currentThread().interrupt()
-        throw interrupted
-      case inner: HttpException                       => statusOrUnavailable(inner)
-      case inner: HttpMaxRetryException if inner ne http => maxRetryOutcome(inner)
-      case _ =>
-        Option(http.response).map(_.statusCode).filter(_ > 0) match
-          case Some(code) => HubFetch.Status(code)
-          case None       => HubFetch.Unavailable
+        rethrowInterrupted(interrupted)
+      case NonFatal(error) =>
+        ScrapeHttpError.classify(error) match
+          case ScrapeHttpError.Cause.Interrupted(interrupted) => rethrowInterrupted(interrupted)
+          case _                                              => throw error
 
-  private def statusOrUnavailable(http: HttpException): HubFetch =
-    http.statusCode.filter(_ > 0) match
-      case Some(code) => HubFetch.Status(code)
-      case None       => HubFetch.Unavailable
+  private def failureOutcome(error: Throwable): HubFetch =
+    ScrapeHttpError.classify(error) match
+      case ScrapeHttpError.Cause.Interrupted(interrupted) =>
+        rethrowInterrupted(interrupted)
+      case ScrapeHttpError.Cause.Status(code, _) =>
+        HubFetch.Status(code)
+      case ScrapeHttpError.Cause.Transport(_) | ScrapeHttpError.Cause.Other(_) =>
+        HubFetch.Unavailable
+
+  private def rethrowInterrupted(interrupted: InterruptedException): Nothing =
+    Thread.currentThread().interrupt()
+    throw interrupted
 
 object HubFetchGate:
   // shortcut: 5 of the last 10, 2 retries, 1/s burst 1, and 64 gates are chosen defaults.

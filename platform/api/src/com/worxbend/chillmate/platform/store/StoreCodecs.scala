@@ -4,6 +4,7 @@ import com.worxbend.chillmate.platform.domain.HubId
 import com.worxbend.chillmate.platform.domain.HubRecord
 import com.worxbend.chillmate.platform.domain.IdempotencyRequest
 import com.worxbend.chillmate.platform.domain.IdempotencyWrite
+import com.worxbend.chillmate.platform.domain.MetricsUrl
 import com.worxbend.chillmate.platform.domain.PageCursor
 import com.worxbend.chillmate.platform.domain.RequestFingerprint
 import com.worxbend.chillmate.platform.domain.ResourceId
@@ -27,7 +28,12 @@ import java.time.ZoneOffset
 /** PreparedStatement parameter binders and ResultSet row mappers for TimescaleReadingStore. */
 private[store] object StoreCodecs:
   def readHub(rows: ResultSet): HubRecord =
-    HubRecord(HubId.trusted(rows.getString(1)), rows.getString(2), instant(rows, 3), instant(rows, 4))
+    HubRecord(
+      HubId.trusted(rows.getString(1)),
+      MetricsUrl.trusted(rows.getString(2)),
+      instant(rows, 3),
+      instant(rows, 4),
+    )
 
   def readSensor(rows: ResultSet): SensorRecord =
     SensorRecord(
@@ -67,13 +73,16 @@ private[store] object StoreCodecs:
       ResourceId.trusted(scrapeId),
       instant(rows, 1),
       instant(rows, 5),
-      rows.getString(6),
+      MetricsUrl.trusted(rows.getString(6)),
       outcome,
     )
 
   def readKey(rows: ResultSet): StoredKey =
+    val bodySha256 = Option(rows.getBytes(4)).getOrElse(
+      throw IllegalStateException("Stored idempotency key is missing its body digest.")
+    )
     val fingerprint =
-      RequestFingerprint(rows.getString(1), rows.getString(2), rows.getString(3), rows.getBytes(4))
+      RequestFingerprint(rows.getString(1), rows.getString(2), rows.getString(3), bodySha256)
     StoredKey
       .fromRow(fingerprint, optionalInt(rows, 5), optionalString(rows, 6), Option(rows.getBytes(7)))
       .getOrElse(throw IllegalStateException("Stored idempotency key has an inconsistent response state."))

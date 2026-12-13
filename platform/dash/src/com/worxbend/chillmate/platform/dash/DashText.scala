@@ -30,22 +30,38 @@ object DashText:
       case DashFailure.Defect(kind)    => s"The dashboard failed with $kind."
 
   private def ready(view: DashView.Ready): Vector[String] =
-    val body = view.hubs.flatMap(hubLines)
-    if view.hasMore then Vector(Title) ++ body :+ MorePages else Vector(Title) ++ body
+    val withTitle = Title +: view.hubs.flatMap(hubLines)
+    if view.hasMore then withTitle :+ MorePages else withTitle
 
   private def hubLines(hub: HubCard): Vector[String] =
-    val head = Vector(visible(hub.name.value), "  " + visible(hub.metricsUrl))
-    if hub.sensors.isEmpty then head :+ s"  $NoSensors" else head ++ hub.sensors.flatMap(sensorLines)
+    val name = visible(hub.name.value)
+    val url = "  " + visible(hub.metricsUrl)
+    if hub.sensors.isEmpty then Vector(name, url, s"  $NoSensors")
+    else name +: url +: hub.sensors.flatMap(sensorLines)
 
   private def sensorLines(sensor: SensorCard): Vector[String] =
     val head = s"  ${visible(sensor.displayName)}  ${visible(sensor.mac)}"
     if sensor.gauges.isEmpty then Vector(head, s"    $NoGauges")
-    else Vector(head) ++ sensor.gauges.map(gaugeLine)
+    else head +: sensor.gauges.map(gaugeLine)
 
   private def gaugeLine(reading: GaugeReading): String =
     val label = visible(GaugeLabel.of(reading.metric)).padTo(LabelWidth, ' ')
     s"    $label ${visible(reading.value)}"
 
   private def visible(raw: String): String =
-    val kept = raw.iterator.filter(ch => !ch.isControl).take(VisibleLimit).mkString
-    if kept.isEmpty then "unknown" else kept
+    val out = new java.lang.StringBuilder
+    var offset = 0
+    var kept = 0
+    while offset < raw.length && kept < VisibleLimit do
+      val codePoint = raw.codePointAt(offset)
+      offset += Character.charCount(codePoint)
+      if isPrintableCodePoint(codePoint) then
+        val _ = out.appendCodePoint(codePoint)
+        kept += 1
+    if kept == 0 then "unknown" else out.toString
+
+  private def isPrintableCodePoint(codePoint: Int): Boolean =
+    !Character.isISOControl(codePoint) && !isSurrogateCodePoint(codePoint)
+
+  private def isSurrogateCodePoint(codePoint: Int): Boolean =
+    codePoint >= Character.MIN_SURROGATE.toInt && codePoint <= Character.MAX_SURROGATE.toInt

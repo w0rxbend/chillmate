@@ -1,6 +1,7 @@
 package com.worxbend.chillmate.platform.panel
 
 import java.io.IOException
+import java.util.concurrent.TimeoutException
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.scalajs.concurrent.JSExecutionContext
@@ -229,5 +230,115 @@ object PanelClientTest extends TestSuite:
     test("WirePage is covariant in its row type") {
       val page: WirePage[AnyVal] = StubPage(Vector(1, 2), None)
       assert(page.rowsOnPage == Vector(1, 2))
+    }
+
+    test("getWith maps TimeoutException under HttpMaxRetryException and non-positive response statuses to LoadFailure(None)") {
+      val ctx = Retry.withBackOff(maxRetry = 0)
+      val timeoutCause = HttpMaxRetryException.fromCause(ctx, new TimeoutException("request timed out"))
+      val timeoutWithResp =
+        new HttpMaxRetryException(Response.internalServerError, ctx, new TimeoutException("timed out"))
+      val nestedTimeout = new HttpMaxRetryException(Response.badGateway, ctx, timeoutCause)
+
+      for
+        rDirectTimeout <- PanelClient.getWith[HubPage](_ => Rx.exception(new TimeoutException("direct timeout")), "/v1/hubs")
+        rTimeout <- PanelClient.getWith[HubPage](_ => Rx.exception(timeoutCause), "/v1/hubs")
+        rTimeoutResp <- PanelClient.getWith[HubPage](_ => Rx.exception(timeoutWithResp), "/v1/hubs")
+        rNestedTimeout <- PanelClient.getWith[HubPage](_ => Rx.exception(nestedTimeout), "/v1/hubs")
+        rZeroStatus <- PanelClient.getWith[HubPage](_ => Rx.single(Response(HttpStatus.ofCode(0)).withJsonContent(validHubPageJson)), "/v1/hubs")
+        rNegStatus <- PanelClient.getWith[HubPage](_ => Rx.single(Response(HttpStatus.ofCode(-1)).withJsonContent(validHubPageJson)), "/v1/hubs")
+      yield
+        assert(rDirectTimeout == Left(LoadFailure(None)))
+        assert(rTimeout == Left(LoadFailure(None)))
+        assert(rTimeoutResp == Left(LoadFailure(None)))
+        assert(rNestedTimeout == Left(LoadFailure(None)))
+        assert(rZeroStatus == Left(LoadFailure(None)))
+        assert(rNegStatus == Left(LoadFailure(None)))
+    }
+
+    test("getWith accepts valid empty and populated openapi.yaml page documents with unknown fields") {
+      val validSensorJson =
+        """{"sensors":[{"name":"hubs/h/sensors/s","display_name":"hall","mac":"AA:BB","latest_samples":[""" +
+          """{"name":"n1","metric":"mijia_battery_percent","value":87,"observed_at":"2026-12-02T15:00:00Z","scrape":"c1"},""" +
+          """{"name":"n2","metric":"mijia_temperature_celsius","value":23.4,"observed_at":"2026-12-02T15:00:00Z","scrape":"c1"}""" +
+          """]}],"extra_field":true}"""
+      val validSampleJson =
+        """{"samples":[{"name":"n1","metric":"mijia_temperature_celsius","value":21.5,"observed_at":"2026-12-02T15:00:00Z","scrape":"c1"}],"next_page_token":"tok-1"}"""
+
+      for
+        emptyHubs <- PanelClient.getWith[HubPage](_ => Rx.single(Response.ok.withJsonContent("""{"hubs":[]}""")), "/v1/hubs")
+        extraFieldHubs <- PanelClient.getWith[HubPage](
+          _ => Rx.single(Response.ok.withJsonContent("""{"hubs":[],"unknown_field":123}""")),
+          "/v1/hubs",
+        )
+        emptySensors <- PanelClient.getWith[SensorPage](
+          _ => Rx.single(Response.ok.withJsonContent("""{"sensors":[]}""")),
+          "/v1/hubs/h/sensors",
+        )
+        sensors <- PanelClient.getWith[SensorPage](
+          _ => Rx.single(Response.ok.withJsonContent(validSensorJson)),
+          "/v1/hubs/h/sensors",
+        )
+        emptySamples <- PanelClient.getWith[SamplePage](
+          _ => Rx.single(Response.ok.withJsonContent("""{"samples":[]}""")),
+          "/v1/hubs/h/sensors/s/samples",
+        )
+        samples <- PanelClient.getWith[SamplePage](
+          _ => Rx.single(Response.ok.withJsonContent(validSampleJson)),
+          "/v1/hubs/h/sensors/s/samples",
+        )
+      yield
+        assert(emptyHubs == Right(HubPage(Seq.empty, None)))
+        assert(extraFieldHubs == Right(HubPage(Seq.empty, None)))
+        assert(emptySensors == Right(SensorPage(Seq.empty, None)))
+        assert(sensors.map(_.sensors.head.latest_samples.map(_.value)) == Right(Seq(87.0, 23.4)))
+        assert(emptySamples == Right(SamplePage(Seq.empty, None)))
+        assert(samples.map(p => (p.samples.length, p.next_page_token)) == Right((1, Some("tok-1"))))
+    }
+
+    test("getWith rejects malformed 200 wire documents and null collection or row fields with LoadFailure(None)") {
+      val badHubDocs = Vector(
+        "{}",
+        "[]",
+        "null",
+        """{"hubs":null}""",
+        """{"hubs":"oops"}""",
+        """{"sensors":[]}""",
+        """{"hubs":[null]}""",
+        """{"hubs":[{}]}""",
+        """{"hubs":[{"name":null,"metrics_url":"http://127.0.0.1/metrics","create_time":"2026-12-02T15:00:00Z","update_time":"2026-12-02T15:00:00Z"}]}""",
+        """{"hubs":[{"name":"hubs/hall","metrics_url":null,"create_time":"2026-12-02T15:00:00Z","update_time":"2026-12-02T15:00:00Z"}]}""",
+      )
+      val badSensorDocs = Vector(
+        "{}",
+        """{"sensors":null}""",
+        """{"sensors":[{"name":"hubs/h/sensors/s","display_name":"s","mac":"m","latest_samples":null}]}""",
+        """{"sensors":[{"name":"hubs/h/sensors/s","display_name":null,"mac":"m","latest_samples":[]}]}""",
+        """{"sensors":[{"name":"hubs/h/sensors/s","display_name":"s","mac":"m","latest_samples":[{"name":"n","metric":null,"value":20,"observed_at":"2026-12-02T15:00:00Z","scrape":"c"}]}]}""",
+      )
+      val badSampleDocs = Vector(
+        "{}",
+        """{"samples":null}""",
+        """{"samples":[{"name":"n","metric":"m","value":20,"observed_at":null,"scrape":"c"}]}""",
+        """{"samples":[{"name":"n","metric":"m","value":20,"observed_at":"2026-12-02T15:00:00Z","scrape":null}]}""",
+      )
+
+      for
+        hubResults <- Future.sequence(
+          badHubDocs.map(doc => PanelClient.getWith[HubPage](_ => Rx.single(Response.ok.withJsonContent(doc)), "/v1/hubs"))
+        )
+        sensorResults <- Future.sequence(
+          badSensorDocs.map(doc =>
+            PanelClient.getWith[SensorPage](_ => Rx.single(Response.ok.withJsonContent(doc)), "/v1/hubs/h/sensors")
+          )
+        )
+        sampleResults <- Future.sequence(
+          badSampleDocs.map(doc =>
+            PanelClient.getWith[SamplePage](_ => Rx.single(Response.ok.withJsonContent(doc)), "/v1/hubs/h/sensors/s/samples")
+          )
+        )
+      yield
+        assert(hubResults.forall(_ == Left(LoadFailure(None))))
+        assert(sensorResults.forall(_ == Left(LoadFailure(None))))
+        assert(sampleResults.forall(_ == Left(LoadFailure(None))))
     }
   }

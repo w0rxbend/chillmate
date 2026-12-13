@@ -22,11 +22,13 @@ final case class ScrapeRow(
       case _ => None
 
   private def isValidSuccess: Boolean =
-    httpStatus.contains(ScrapeOutcome.UpstreamOk) &&
-      sensorCount >= 0 &&
-      sampleCount >= 0 &&
-      errorCode.isEmpty &&
-      errorDetail.isEmpty
+    httpStatus.contains(ScrapeOutcome.UpstreamOk) && hasNonNegativeCounts && hasNoErrorFields
+
+  private def hasNonNegativeCounts: Boolean =
+    sensorCount >= 0 && sampleCount >= 0
+
+  private def hasNoErrorFields: Boolean =
+    errorCode.isEmpty && errorDetail.isEmpty
 
 object ScrapeRow:
   val SucceededState: String = "SUCCEEDED"

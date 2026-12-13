@@ -12,12 +12,16 @@ import wvlet.uni.http.HttpSyncClient
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.TimeoutException
 import scala.annotation.tailrec
 import scala.util.Using
+import scala.util.control.NonFatal
 
 private[dash] object DashHttp:
   private val ConnectTimeoutMillis: Long = 5000L
@@ -56,55 +60,128 @@ private[dash] object DashHttp:
 
   // wvlet.uni's HttpMaxRetryException.fromCause unwraps root cause and calls HttpContent.text(cause.getMessage),
   // which throws NPE when Java's HttpClient raises a ConnectException with a null message.
-  // Intentionally omit `io` as cause so the unwrapper does not reach the null-message ConnectException.
+  // Only rewrite when the exception or its cause chain contains a null/empty message; omit the cause so the
+  // unwrapper cannot reach the blank-message exception while preserving stack trace and EOFException subtype.
   private final class SafeIoChannelFactory(delegate: HttpChannelFactory) extends HttpChannelFactory:
     override def newChannel: HttpChannel = new SafeIoChannel(delegate.newChannel)
     override def newAsyncChannel: HttpAsyncChannel = delegate.newAsyncChannel
 
-  private final class SafeIoChannel(delegate: HttpChannel) extends HttpChannel:
+  private[dash] final class SafeIoChannel(delegate: HttpChannel) extends HttpChannel:
     override def send(request: Request, config: HttpClientConfig): Response =
       try delegate.send(request, config)
       catch
-        case io: IOException =>
-          val message = Option(io.getMessage).filter(_.nonEmpty).getOrElse(io.getClass.getSimpleName)
-          throw new IOException(message)
+        case io: IOException if hasBlankMessageInChain(io) =>
+          throw rewriteIoException(io)
 
     override def close(): Unit = delegate.close()
+
+  private def hasBlankMessageInChain(error: Throwable): Boolean =
+    causeChainExists(error)(cause => Option(cause.getMessage).forall(_.isEmpty))
+
+  private def rewriteIoException(io: IOException): IOException =
+    val fallback = Option(io.getClass.getSimpleName).filter(_.nonEmpty).getOrElse(io.getClass.getName)
+    val message = Option(io.getMessage).filter(_.nonEmpty).getOrElse(fallback)
+    val rewritten =
+      io match
+        case _: EOFException => new EOFException(message)
+        case _               => new IOException(message)
+    rewritten.setStackTrace(io.getStackTrace)
+    rewritten
+
+  private def causeChainExists(start: Throwable)(predicate: Throwable => Boolean): Boolean =
+    val seen = Collections.newSetFromMap(new IdentityHashMap[Throwable, java.lang.Boolean]())
+
+    @tailrec
+    def loop(current: Throwable): Boolean =
+      if current == null || !seen.add(current) then false
+      else if predicate(current) then true
+      else loop(current.getCause)
+
+    loop(start)
+
+  private def restoreInterruptIfInterrupted(cause: Throwable): Unit =
+    val wasInterrupted = causeChainExists(cause) {
+      case _: InterruptedException => true
+      case _                       => false
+    }
+    if wasInterrupted then Thread.currentThread().interrupt()
+
+  private def isErrorStatus(statusCode: Int): Boolean = statusCode > 0 && statusCode != 200
+
+  private def closeContent(content: HttpContent): Unit =
+    content match
+      case stream: HttpContent.StreamContent =>
+        try Option(stream.openStream).foreach(_.close())
+        catch case NonFatal(_) => () // Discard close errors on an already-rejected response stream.
+      case _ => ()
+
+  private def closeResponse(response: Response): Unit =
+    Option(response).foreach(r => closeContent(r.content))
 
   // HttpMaxRetryException.fromCause synthesizes an HTTP 500 response for IOException causes,
   // so transport errors must be unwrapped before consulting error.response.
   @tailrec
   private def maxRetryFailure(error: HttpMaxRetryException): Either[DashFailure, HttpReply] =
     error.getCause match
-      case _: IOException | _: TimeoutException => Left(DashFailure.Unreachable)
+      case _: IOException | _: TimeoutException =>
+        closeResponse(error.response)
+        Left(DashFailure.Unreachable)
       case _: InterruptedException =>
+        closeResponse(error.response)
         Thread.currentThread().interrupt()
         Left(DashFailure.Unreachable)
-      case http: HttpException                            => httpFailure(http)
-      case inner: HttpMaxRetryException if inner ne error => maxRetryFailure(inner)
+      case http: HttpException =>
+        if !http.response.exists(_ eq error.response) then closeResponse(error.response)
+        httpFailure(http)
+      case inner: HttpMaxRetryException if inner ne error =>
+        if error.response ne inner.response then closeResponse(error.response)
+        maxRetryFailure(inner)
       case _ =>
-        Option(error.response) match
-          case Some(response) if response.statusCode > 0 => payload(response)
-          case _                                         => Left(DashFailure.Unreachable)
+        maxRetryFallback(error)
+
+  private def maxRetryFallback(error: HttpMaxRetryException): Either[DashFailure, HttpReply] =
+    Option(error.response) match
+      case Some(response) if isErrorStatus(response.statusCode) =>
+        payload(response)
+      case Some(response) =>
+        closeContent(response.content)
+        restoreInterruptIfInterrupted(error.getCause)
+        Left(DashFailure.Unreachable)
+      case None =>
+        restoreInterruptIfInterrupted(error.getCause)
+        Left(DashFailure.Unreachable)
 
   private def httpFailure(http: HttpException): Either[DashFailure, HttpReply] =
     http.response match
-      case Some(response) => payload(response)
+      case Some(response) if isErrorStatus(response.statusCode) =>
+        payload(response)
+      case Some(response) =>
+        closeContent(response.content)
+        restoreInterruptIfInterrupted(http.getCause)
+        Left(DashFailure.Unreachable)
       case None =>
-        http.statusCode.filter(_ > 0) match
+        http.statusCode.filter(isErrorStatus) match
           case Some(code) => Left(DashFailure.Status(code))
-          case None       => Left(DashFailure.Unreachable)
+          case None =>
+            restoreInterruptIfInterrupted(http.getCause)
+            Left(DashFailure.Unreachable)
 
   private def payload(response: Response): Either[DashFailure, HttpReply] =
-    try
-      readContent(response.content) match
-        case BodyRead.Text(text) =>
-          Right(HttpReply(response.statusCode, text))
-        case BodyRead.Empty | BodyRead.Oversized if response.statusCode != 200 =>
-          Right(HttpReply(response.statusCode, ""))
-        case BodyRead.Empty | BodyRead.Oversized =>
-          Left(DashFailure.Rejected)
-    catch case _: IOException => Left(DashFailure.Unreachable)
+    if response.statusCode <= 0 then
+      closeContent(response.content)
+      Left(DashFailure.Unreachable)
+    else
+      try readPayload(response)
+      catch case _: IOException => Left(DashFailure.Unreachable)
+
+  private def readPayload(response: Response): Either[DashFailure, HttpReply] =
+    readContent(response.content) match
+      case BodyRead.Text(text) =>
+        Right(HttpReply(response.statusCode, text))
+      case BodyRead.Empty | BodyRead.Oversized if response.statusCode != 200 =>
+        Right(HttpReply(response.statusCode, ""))
+      case BodyRead.Empty | BodyRead.Oversized =>
+        Left(DashFailure.Rejected)
 
   private def readContent(content: HttpContent): BodyRead =
     content match
@@ -115,9 +192,11 @@ private[dash] object DashHttp:
       case other                             => readFallback(other)
 
   private def readStream(stream: HttpContent.StreamContent): BodyRead =
-    val input = stream.openStream
-    if stream.length > MaxBodyBytes then Using.resource(input)(_ => BodyRead.Oversized)
-    else Using.resource(new InputStreamReader(input, StandardCharsets.UTF_8))(readBounded)
+    Option(stream.openStream) match
+      case None => BodyRead.Empty
+      case Some(input) =>
+        if stream.length > MaxBodyBytes then Using.resource(input)(_ => BodyRead.Oversized)
+        else Using.resource(new InputStreamReader(input, StandardCharsets.UTF_8))(readBounded)
 
   private def readBounded(reader: InputStreamReader): BodyRead =
     val buffer = new Array[Char](StreamBufferChars)
