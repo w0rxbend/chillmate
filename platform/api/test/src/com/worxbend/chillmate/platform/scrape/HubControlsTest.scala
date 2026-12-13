@@ -1,5 +1,6 @@
 package com.worxbend.chillmate.platform.scrape
 
+import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.domain.HubId
 import com.worxbend.chillmate.platform.domain.HubRecord
 import com.worxbend.chillmate.platform.domain.ScrapeFailure
@@ -10,11 +11,18 @@ import com.worxbend.chillmate.platform.store.MemoryReadingStore
 
 import wvlet.uni.control.CircuitBreaker
 import wvlet.uni.control.RateLimiter
+import wvlet.uni.control.ResultClass
+import wvlet.uni.control.Retry
 import wvlet.uni.control.cache.Cache
+import wvlet.uni.http.HttpClientConfig
 import wvlet.uni.http.HttpContent
 import wvlet.uni.http.HttpException
 import wvlet.uni.http.HttpExceptionClassifier
+import wvlet.uni.http.HttpMaxRetryException
 import wvlet.uni.http.HttpStatus
+import wvlet.uni.http.HttpSyncClient
+import wvlet.uni.http.Request
+import wvlet.uni.http.Response
 import wvlet.uni.rx.Ticker
 import wvlet.uni.test.UniTest
 
@@ -24,10 +32,15 @@ import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.time.Clock
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
 
 class HubControlsTest extends UniTest:
   private val HubUrl = "http://hub/metrics"
@@ -151,36 +164,46 @@ class HubControlsTest extends UniTest:
   }
 
   test("one pass runs every hub and at most two at once") {
+    val firstWaveEntered = new CountDownLatch(2)
+    val releaseFirstWave = new CountDownLatch(1)
     val inFlight = new AtomicInteger(0)
     val maxSeen = new AtomicInteger(0)
     val finished = new AtomicInteger(0)
     val loop = new HubScrapeLoop(60000L, 50L, 2, _ =>
       val now = inFlight.incrementAndGet()
       maxSeen.updateAndGet(seen => math.max(seen, now))
-      Thread.sleep(200)
+      firstWaveEntered.countDown()
+      assert(releaseFirstWave.await(3, TimeUnit.SECONDS))
       inFlight.decrementAndGet()
       finished.incrementAndGet()
       ()
     )
     val hubs = (1 to 4).map(n => HubTarget(s"hub-$n", s"$HubUrl/$n")).toList
     val task = loop.start(() => hubs)
-    waitUntil(task.progress.contains(4))
-    task.cancel()
-    waitUntil(task.isDone)
+    try
+      assert(firstWaveEntered.await(3, TimeUnit.SECONDS))
+      assert(inFlight.get() == 2)
+      assert(maxSeen.get() == 2)
+      releaseFirstWave.countDown()
+      waitUntil(task.progress.contains(4))
+    finally
+      releaseFirstWave.countDown()
+      task.cancel()
+      waitUntil(task.isDone)
     assert(finished.get() == 4)
-    assert(maxSeen.get() <= 2)
-    assert(maxSeen.get() > 1)
+    assert(maxSeen.get() == 2)
   }
 
   test("a shed does not store another scrape") {
     val calls = new AtomicInteger(0)
     val ids = SequenceIds()
     val store = MemoryReadingStore(ids)
+    val ticker = Ticker.manualTicker
     val fetcher = new MetricsFetcher:
       def fetch(url: String): ReadBody =
         calls.incrementAndGet()
         ReadBody.Text("nope\n")
-    val service = productionService(fetcher, store, ids)
+    val service = deterministicService(fetcher, store, ids, ticker)
     service.scrape(sampleHub, None) match
       case ScrapeAttempt.Stored(_) => ()
       case other                    => throw AssertionError(s"Expected Stored, got $other.")
@@ -188,17 +211,25 @@ class HubControlsTest extends UniTest:
     assert(calls.get() == 1)
     assert(store.listScrapes(Hub, None, 10).length == 1)
     assert(service.lastExposition(Hub) == Some("nope\n"))
+
+    ticker.advance(1, TimeUnit.SECONDS)
+    service.scrape(sampleHub, None) match
+      case ScrapeAttempt.Stored(_) => ()
+      case other                    => throw AssertionError(s"Expected Stored after permit refill, got $other.")
+    assert(calls.get() == 2)
+    assert(store.listScrapes(Hub, None, 10).length == 2)
   }
 
   test("an unreachable hub is stored once and is not cached") {
     val calls = new AtomicInteger(0)
     val ids = SequenceIds()
     val store = MemoryReadingStore(ids)
+    val ticker = Ticker.manualTicker
     val fetcher = new MetricsFetcher:
       def fetch(url: String): ReadBody =
         calls.incrementAndGet()
         throw new IOException("down")
-    val service = productionService(fetcher, store, ids)
+    val service = deterministicService(fetcher, store, ids, ticker)
     service.scrape(sampleHub, None) match
       case ScrapeAttempt.Stored(record) =>
         assert(record.outcome == ScrapeOutcome.Failed(ScrapeFailure.UpstreamUnavailable, None))
@@ -217,6 +248,243 @@ class HubControlsTest extends UniTest:
     assert(RetriableHubError.isRetriable(eof))
   }
 
+  test("classify ignores fatal throwables and InterruptedException") {
+    assert(!RetriableHubError.classify.isDefinedAt(new InterruptedException("stop")))
+    assert(!RetriableHubError.classify.isDefinedAt(new OutOfMemoryError("oom")))
+    assert(RetriableHubError.classify(new IOException("reset")).isRetryable)
+    assert(!RetriableHubError.classify(HttpException("gone", HttpStatus.ofCode(410))).isRetryable)
+  }
+
+  test("non-retriable HTTP and transport errors stay HubFetch values") {
+    val statusCalls = new AtomicInteger(0)
+    val statusGate = gated(2, RateLimiter.unlimited, CircuitBreaker.withFailureThreshold(5, 10), _ =>
+      statusCalls.incrementAndGet()
+      throw HttpException("gone", HttpStatus.ofCode(410))
+    )
+    assert(statusGate.fetch("hub", HubUrl) == HubFetch.Status(410))
+    assert(statusCalls.get() == 1)
+
+    val maxRetryGate = gated(2, RateLimiter.unlimited, CircuitBreaker.withFailureThreshold(5, 10), _ =>
+      throw HttpMaxRetryException(Response(HttpStatus.Gone_410), RetriableHubError.policy(0, 0, 1), new Exception("gone"))
+    )
+    assert(maxRetryGate.fetch("hub", HubUrl) == HubFetch.Status(410))
+
+    val noStatusGate = gated(2, RateLimiter.unlimited, CircuitBreaker.withFailureThreshold(5, 10), _ =>
+      throw HttpException("unclassified")
+    )
+    assert(noStatusGate.fetch("hub", HubUrl) == HubFetch.Unavailable)
+
+    val nonRetrying = Retry.withJitter(maxRetry = 2, initialIntervalMillis = 0, maxIntervalMillis = 1).retryOn {
+      case error => ResultClass.nonRetryableFailure(error)
+    }
+    val ioGate = HubFetchGate(
+      HubFetchGate.newGates(),
+      _ => HubGate(CircuitBreaker.withFailureThreshold(5, 10), RateLimiter.unlimited),
+      nonRetrying,
+      _ => throw new IOException("broken"),
+    )
+    assert(ioGate.fetch("hub", HubUrl) == HubFetch.Unavailable)
+
+    val timeoutGate = HubFetchGate(
+      HubFetchGate.newGates(),
+      _ => HubGate(CircuitBreaker.withFailureThreshold(5, 10), RateLimiter.unlimited),
+      nonRetrying,
+      _ => throw new TimeoutException("timed out"),
+    )
+    assert(timeoutGate.fetch("hub", HubUrl) == HubFetch.Unavailable)
+  }
+
+  test("HubScrapeLoop rejects invalid configuration") {
+    def rejected(build: => HubScrapeLoop): Boolean =
+      try
+        build
+        false
+      catch case _: IllegalArgumentException => true
+
+    assert(rejected(new HubScrapeLoop(-1L, 50L, 1, _ => ())))
+    assert(rejected(new HubScrapeLoop(0L, 0L, 1, _ => ())))
+    assert(rejected(new HubScrapeLoop(0L, -10L, 1, _ => ())))
+    assert(rejected(new HubScrapeLoop(0L, 50L, 0, _ => ())))
+    assert(!rejected(new HubScrapeLoop(0L, 50L, 1, _ => ())))
+  }
+
+  test("HubScrapeLoop isolates hub and listing failures so the periodic loop keeps running") {
+    val listCalls = new AtomicInteger(0)
+    val succeeded = new AtomicInteger(0)
+    val loop = new HubScrapeLoop(20L, 10L, 2, target =>
+      if target.hubId == "bad" then throw new RuntimeException("hub failed")
+      else
+        succeeded.incrementAndGet()
+        ()
+    )
+    val targets = Seq(HubTarget("bad", s"$HubUrl/bad"), HubTarget("good", s"$HubUrl/good"))
+    val task = loop.start { () =>
+      if listCalls.incrementAndGet() == 1 then throw new RuntimeException("db glitch")
+      else targets
+    }
+    waitUntil(succeeded.get() >= 2)
+    task.cancel()
+    waitUntil(task.isDone)
+    assert(listCalls.get() >= 3)
+  }
+
+  test("HubScrapeLoop exits cleanly when cancelled during an in-flight pass") {
+    val entered = new CountDownLatch(1)
+    val hold = new CountDownLatch(1)
+    val loop = new HubScrapeLoop(60000L, 50L, 2, _ =>
+      entered.countDown()
+      try
+        val _ = hold.await(5, TimeUnit.SECONDS)
+      catch case _: InterruptedException => ()
+    )
+    val task = loop.start(() => Seq(HubTarget("slow-1", s"$HubUrl/1"), HubTarget("slow-2", s"$HubUrl/2")))
+    assert(entered.await(3, TimeUnit.SECONDS))
+    task.cancel()
+    waitUntil(task.isDone)
+    assert(task.isCancelled)
+  }
+
+  test("MetricsRead rejects non-exact text/plain tokens and closes rejected streams") {
+    val okBytes = HttpContent.bytes("ok".getBytes(StandardCharsets.UTF_8))
+    assert(MetricsRead.fromContent(Some("TEXT/PLAIN; version=0.0.4; charset=utf-8"), okBytes) == ReadBody.Text("ok"))
+    assert(MetricsRead.fromContent(Some(" text/plain ; charset=utf-8 "), okBytes) == ReadBody.Text("ok"))
+    assert(MetricsRead.fromContent(Some("text/plain-other"), okBytes) == ReadBody.Invalid)
+    assert(MetricsRead.fromContent(Some("text/plain-other; charset=utf-8"), okBytes) == ReadBody.Invalid)
+    assert(MetricsRead.fromContent(None, okBytes) == ReadBody.Invalid)
+
+    val wrongTypeClosed = new AtomicBoolean(false)
+    val wrongTypeStream = new InputStream:
+      override def read(): Int = -1
+      override def close(): Unit = wrongTypeClosed.set(true)
+    assert(
+      MetricsRead.fromContent(Some("text/plain-other"), HttpContent.stream(wrongTypeStream, 0L, None)) ==
+        ReadBody.Invalid
+    )
+    assert(wrongTypeClosed.get())
+
+    val non200Closed = new AtomicBoolean(false)
+    val non200Stream = new InputStream:
+      override def read(): Int = -1
+      override def close(): Unit = non200Closed.set(true)
+    val client = stubClient(Response(HttpStatus.ServiceUnavailable_503).withContent(HttpContent.stream(non200Stream, 0L, None)))
+    assert(MetricsRead.read(client, HubUrl) == ReadBody.Status(503))
+    assert(non200Closed.get())
+  }
+
+  test("RetriableHubError classifies status codes, HTTP exceptions, max-retry exceptions, and timeouts") {
+    Seq(408, 429, 500, 502, 503, 504).foreach(code => assert(RetriableHubError.isRetriableStatus(code)))
+    Seq(200, 302, 400, 404, 410).foreach(code => assert(!RetriableHubError.isRetriableStatus(code)))
+
+    assert(RetriableHubError.isRetriable(HttpException("timeout", HttpStatus.RequestTimeout_408)))
+    assert(RetriableHubError.isRetriable(HttpException("rate", HttpStatus.TooManyRequests_429)))
+    assert(RetriableHubError.isRetriable(HttpException("unavailable", HttpStatus.ServiceUnavailable_503)))
+    assert(!RetriableHubError.isRetriable(HttpException("bad", HttpStatus.BadRequest_400)))
+    assert(!RetriableHubError.isRetriable(HttpException("missing", HttpStatus.NotFound_404)))
+
+    val retryCtx = RetriableHubError.policy(0, 0, 1)
+    val retriableMax = HttpMaxRetryException(Response(HttpStatus.ServiceUnavailable_503), retryCtx, new Exception("down"))
+    val permanentMax = HttpMaxRetryException(Response(HttpStatus.NotFound_404), retryCtx, new Exception("missing"))
+    val causeMax = HttpMaxRetryException(Response(HttpStatus.BadRequest_400), retryCtx, new IOException("reset"))
+    assert(RetriableHubError.isRetriable(retriableMax))
+    assert(!RetriableHubError.isRetriable(permanentMax))
+    assert(RetriableHubError.isRetriable(causeMax))
+
+    val timeout = new TimeoutException("timed out")
+    assert(RetriableHubError.isRetriable(timeout) == HttpExceptionClassifier.classifyExecutionFailure(timeout).isRetryable)
+  }
+
+  test("HubFetchGate handles ReadBody.Invalid without retrying or opening breaker and retries retriable HTTP statuses") {
+    val invalidCalls = new AtomicInteger(0)
+    val invalidGate = gated(2, RateLimiter.unlimited, CircuitBreaker.withFailureThreshold(1, 1), _ =>
+      invalidCalls.incrementAndGet()
+      ReadBody.Invalid
+    )
+    assert(invalidGate.fetch("hub", HubUrl) == HubFetch.Invalid)
+    assert(invalidGate.fetch("hub", HubUrl) == HubFetch.Invalid)
+    assert(invalidCalls.get() == 2)
+
+    val transientCalls = new AtomicInteger(0)
+    val transientGate = gated(2, RateLimiter.unlimited, CircuitBreaker.withFailureThreshold(1, 1), _ =>
+      transientCalls.incrementAndGet()
+      throw HttpException("unavailable", HttpStatus.ServiceUnavailable_503)
+    )
+    assert(transientGate.fetch("hub", HubUrl) == HubFetch.Status(503))
+    assert(transientCalls.get() == 2)
+    assert(transientGate.fetch("hub", HubUrl) == HubFetch.Open)
+    assert(transientCalls.get() == 2)
+  }
+
+  test("MetricsRead converts non-retriable HTTP exceptions to Status, rethrows retriable errors, and enforces exact body cap") {
+    val nonRetriableHttp = failingClient(HttpException("missing", HttpStatus.NotFound_404))
+    assert(MetricsRead.read(nonRetriableHttp, HubUrl) == ReadBody.Status(404))
+
+    val nonRetriableMax = failingClient(
+      HttpMaxRetryException(Response(HttpStatus.Gone_410), RetriableHubError.policy(0, 0, 1), new Exception("gone"))
+    )
+    assert(MetricsRead.read(nonRetriableMax, HubUrl) == ReadBody.Status(410))
+
+    val retriableHttp = failingClient(HttpException("busy", HttpStatus.ServiceUnavailable_503))
+    intercept[HttpException](MetricsRead.read(retriableHttp, HubUrl))
+
+    val statuslessHttp = failingClient(HttpException("no status"))
+    intercept[HttpException](MetricsRead.read(statuslessHttp, HubUrl))
+
+    val exactBytes = Array.fill[Byte](MetricsRead.MaxBodyBytes)('a'.toByte)
+    assert(MetricsRead.fromContent(Some("text/plain"), HttpContent.bytes(exactBytes)) == ReadBody.Text("a" * MetricsRead.MaxBodyBytes))
+    val overBytes = Array.fill[Byte](MetricsRead.MaxBodyBytes + 1)('a'.toByte)
+    assert(MetricsRead.fromContent(Some("text/plain"), HttpContent.bytes(overBytes)) == ReadBody.Invalid)
+
+    val closed = new AtomicBoolean(false)
+    val exactStream = new SizedStream(new AtomicInteger(MetricsRead.MaxBodyBytes), closed)
+    MetricsRead.fromContent(Some("text/plain"), HttpContent.stream(exactStream, MetricsRead.MaxBodyBytes.toLong, None)) match
+      case ReadBody.Text(text) => assert(text.length == MetricsRead.MaxBodyBytes)
+      case other               => fail(s"Expected ReadBody.Text at exact cap, got $other.")
+    assert(closed.get())
+  }
+
+  test("ScrapeService records identical finished and observed instants from a single clock read") {
+    val ticks = new AtomicLong(1000L)
+    val tickingClock = new Clock:
+      override def getZone: ZoneId = ZoneOffset.UTC
+      override def withZone(zone: ZoneId): Clock = this
+      override def instant(): Instant = Instant.ofEpochMilli(ticks.getAndIncrement())
+
+    val ids = SequenceIds()
+    val store = MemoryReadingStore(ids)
+    val gate = gated(0, RateLimiter.unlimited, CircuitBreaker.withFailureThreshold(5, 10), _ =>
+      ReadBody.Text(ApiFixture.LivingRoom)
+    )
+    val service = new ScrapeService(gate, LatestExposition.open, PrometheusTextParser(), store, tickingClock, ids)
+
+    service.scrape(sampleHub, None) match
+      case ScrapeAttempt.Stored(record) =>
+        assert(record.startedAt == Instant.ofEpochMilli(1000L))
+        assert(record.finishedAt == Instant.ofEpochMilli(1001L))
+        assert(ticks.get() == 1002L)
+        val sensors = store.listSensors(Hub, None, 10)
+        assert(sensors.size == 1)
+        val samples = store.latestSamples(Hub, sensors.head.sensorId)
+        assert(samples.nonEmpty)
+        assert(samples.forall(_.observedAt == record.finishedAt))
+      case other => throw AssertionError(s"Expected Stored, got $other.")
+  }
+
+  private def stubClient(response: Response): HttpSyncClient =
+    new HttpSyncClient:
+      override def config: HttpClientConfig = HttpClientConfig()
+      override def send(request: Request): Response = response
+      override def noRetry: HttpSyncClient = this
+      override def withMaxRetry(maxRetry: Int): HttpSyncClient = this
+      override def withConfig(config: HttpClientConfig): HttpSyncClient = this
+
+  private def failingClient(error: Throwable): HttpSyncClient =
+    new HttpSyncClient:
+      override def config: HttpClientConfig = HttpClientConfig()
+      override def send(request: Request): Response = throw error
+      override def noRetry: HttpSyncClient = this
+      override def withMaxRetry(maxRetry: Int): HttpSyncClient = this
+      override def withConfig(config: HttpClientConfig): HttpSyncClient = this
+
   private def gated(
       maxRetry: Int,
       limiter: RateLimiter,
@@ -226,9 +494,22 @@ class HubControlsTest extends UniTest:
     val gate = HubGate(breaker, limiter)
     HubFetchGate(HubFetchGate.newGates(), _ => gate, RetriableHubError.policy(maxRetry, 0, 1), read)
 
-  /** The production gate, with its real one-per-second limiter. */
-  private def productionService(fetcher: MetricsFetcher, store: MemoryReadingStore, ids: SequenceIds): ScrapeService =
-    val gate = HubFetchGate.production(fetcher.fetch)
+  /** Production breaker, limiter rate, and retry count, wired to a manual ticker and zero-delay retry so tests never flake or sleep. */
+  private def deterministicService(
+      fetcher: MetricsFetcher,
+      store: MemoryReadingStore,
+      ids: SequenceIds,
+      ticker: Ticker,
+  ): ScrapeService =
+    val retry = RetriableHubError.policy(HubFetchGate.RetryLimit, 0, 1)
+    val openGate = (hubId: String) =>
+      val limiter = RateLimiter.newBuilder
+        .withPermitsPerSecond(HubFetchGate.PermitsPerSecond)
+        .withBurstSize(HubFetchGate.BurstSize)
+        .withTicker(ticker)
+        .build()
+      HubGate(HubFetchGate.breakerFor(hubId), limiter)
+    val gate = HubFetchGate(HubFetchGate.newGates(), openGate, retry, fetcher.fetch)
     new ScrapeService(gate, LatestExposition.open, PrometheusTextParser(), store, fixedClock, ids)
 
   private def sampleHub: HubRecord =
@@ -242,7 +523,7 @@ class HubControlsTest extends UniTest:
     def spin(): Unit =
       if ready || System.nanoTime() >= deadline then ()
       else
-        Thread.sleep(20)
+        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5))
         spin()
     spin()
     assert(ready)

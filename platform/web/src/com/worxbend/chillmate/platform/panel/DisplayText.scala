@@ -32,9 +32,18 @@ private[panel] object DisplayText:
   /** living-room becomes Living room. */
   def roomName(raw: String): String =
     val words = raw.replace('-', ' ').replace('_', ' ').trim
-    if words.isEmpty then raw else words.head.toUpper.toString + words.tail
+    words.headOption.fold(raw)(first => s"${first.toUpper}${words.drop(1)}")
 
   def clock(date: js.Date): String = f"${date.getHours().toInt}%02d:${date.getMinutes().toInt}%02d"
 
+  def shortWeekday(date: js.Date): String = weekdayName(date).take(3)
+
   def day(date: js.Date): String =
-    s"${Days(date.getDay().toInt)} ${date.getDate().toInt} ${Months(date.getMonth().toInt)}"
+    if date.getTime().isNaN then ""
+    else
+      val weekday = weekdayName(date)
+      val month = Months.lift(date.getMonth().toInt).getOrElse("")
+      s"$weekday ${date.getDate().toInt} $month".trim
+
+  private def weekdayName(date: js.Date): String =
+    if date.getTime().isNaN then "" else Days.lift(date.getDay().toInt).getOrElse("")

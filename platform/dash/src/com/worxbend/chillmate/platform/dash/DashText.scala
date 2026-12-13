@@ -8,14 +8,17 @@ object DashText:
   val NoGauges: String = "no gauges stored"
   val MorePages: String = "more pages were not loaded"
 
+  private val LabelWidth: Int = 16
+  private val VisibleLimit: Int = 128
+
   def text(view: DashView): String = lines(view).mkString("\n")
 
   def lines(view: DashView): Vector[String] =
     view match
-      case DashView.Loading           => Vector(Title, Reading)
-      case DashView.Empty             => Vector(Title, NoHubs)
-      case DashView.Failed(failure)   => Vector(Title, visible(sentence(failure)))
-      case DashView.Ready(hubs, more) => ready(hubs, more)
+      case DashView.Loading         => Vector(Title, Reading)
+      case DashView.Empty           => Vector(Title, NoHubs)
+      case DashView.Failed(failure) => Vector(Title, visible(sentence(failure)))
+      case view: DashView.Ready     => ready(view)
 
   def sentence(failure: DashFailure): String =
     failure match
@@ -26,9 +29,9 @@ object DashText:
       case DashFailure.Status(code)    => s"The platform returned HTTP $code."
       case DashFailure.Defect(kind)    => s"The dashboard failed with $kind."
 
-  private def ready(hubs: Vector[HubCard], hasMore: Boolean): Vector[String] =
-    val body = hubs.flatMap(hubLines)
-    if hasMore then Vector(Title) ++ body :+ MorePages else Vector(Title) ++ body
+  private def ready(view: DashView.Ready): Vector[String] =
+    val body = view.hubs.flatMap(hubLines)
+    if view.hasMore then Vector(Title) ++ body :+ MorePages else Vector(Title) ++ body
 
   private def hubLines(hub: HubCard): Vector[String] =
     val head = Vector(visible(hub.name.value), "  " + visible(hub.metricsUrl))
@@ -46,6 +49,3 @@ object DashText:
   private def visible(raw: String): String =
     val kept = raw.iterator.filter(ch => !ch.isControl).take(VisibleLimit).mkString
     if kept.isEmpty then "unknown" else kept
-
-  private val LabelWidth: Int = 16
-  private val VisibleLimit: Int = 128

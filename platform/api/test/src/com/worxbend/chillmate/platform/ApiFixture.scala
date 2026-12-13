@@ -26,6 +26,7 @@ import java.time.ZoneOffset
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import scala.util.control.NonFatal
 import wvlet.uni.control.RateLimiter
 import wvlet.uni.http.Http
 import wvlet.uni.http.HttpException
@@ -113,11 +114,15 @@ object ApiFixture:
   def listen(handler: Request => Response): HttpServer =
     val server = Http.server.withPort(0).withRxHandler(request => Rx.single(handler(request))).start()
     val latch = new CountDownLatch(1)
-    server.whenReady.run(_ => latch.countDown())
-    if !latch.await(BindTimeoutSeconds, TimeUnit.SECONDS) then
-      server.stop()
-      throw IllegalStateException("The upstream server did not bind.")
-    server
+    var bound = false
+    try
+      server.whenReady.run(_ => latch.countDown())
+      if !latch.await(BindTimeoutSeconds, TimeUnit.SECONDS) then
+        throw IllegalStateException("The upstream server did not bind.")
+      bound = true
+      server
+    finally
+      if !bound then server.stop()
 
   def bytes(text: String): Array[Byte] = text.getBytes(StandardCharsets.UTF_8)
 
@@ -149,9 +154,37 @@ object ApiFixture:
   def jsonBody(url: String, body: String): Request =
     Request.post(url).withJsonContent(body)
 
-  def expectProblem(response: Response, expected: ProblemShape): JSON.JSONObject =
+  def createHubRequest(
+      baseUrl: String,
+      id: String,
+      metricsUrl: String = MetricsUrl,
+      idempotencyKey: Option[String] = None,
+  ): Request =
+    val request = Request
+      .post(s"$baseUrl/v1/hubs?hub_id=$id")
+      .withJsonContent(s"""{"metrics_url":"$metricsUrl"}""")
+    idempotencyKey.fold(request)(key => request.setHeader("Idempotency-Key", key))
+
+  def createHub(
+      loop: Loopback,
+      id: String,
+      metricsUrl: String = MetricsUrl,
+      idempotencyKey: Option[String] = None,
+  ): Response =
+    loop.send(createHubRequest(s"http://127.0.0.1:${loop.port}", id, metricsUrl, idempotencyKey))
+
+  def firstFieldError(body: JSON.JSONObject): JSON.JSONObject =
+    arrayField(body, "errors").head match
+      case obj: JSON.JSONObject => obj
+      case _                    => throw IllegalStateException("The error entry is not an object.")
+
+  def expectProblem(
+      response: Response,
+      expected: ProblemShape,
+      requireNoStore: Boolean = true,
+  ): JSON.JSONObject =
     assert(response.statusCode == expected.status)
-    assert(response.header("Cache-Control") == Some("no-store"))
+    if requireNoStore then assert(response.header("Cache-Control") == Some("no-store"))
     response.header("Content-Type") match
       case Some(value) if value.startsWith("application/problem+json") => ()
       case other => throw IllegalStateException(s"Content-Type was $other.")
@@ -184,15 +217,30 @@ final class Loopback(
   def send(request: Request): Response = ApiFixture.call(client, request)
 
   def close(): Unit =
-    client.close()
-    server.close()
+    var primary: Throwable | Null = null
+    try client.close()
+    catch
+      case NonFatal(error) =>
+        primary = error
+        throw error
+    finally
+      try server.close()
+      catch
+        case NonFatal(error) =>
+          if primary != null then primary.addSuppressed(error)
+          else throw error
 
 object Loopback:
   def open(store: ReadingStore, ids: IdSource, fetcher: MetricsFetcher): Loopback =
     val server = ApiFixture.platform(store, ids, new PrometheusTextParser(), fetcher)
     server.start()
-    val client = Http.client.noRetry.newSyncClient
-    new Loopback(server, client, store)
+    var opened = false
+    try
+      val client = Http.client.noRetry.newSyncClient
+      opened = true
+      new Loopback(server, client, store)
+    finally
+      if !opened then server.close()
 
   def open(fetcher: MetricsFetcher): Loopback =
     val ids = new SequenceIds

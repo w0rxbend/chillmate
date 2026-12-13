@@ -9,14 +9,31 @@ final case class ScrapeRow(
     errorCode: Option[String],
     errorDetail: Option[String],
 ):
-  /** None for a row this service never writes, such as an unknown state or error code. */
+  /** None for a row this service never writes, such as an unknown state, invalid counts, or mismatched status. */
   def outcome: Option[ScrapeOutcome] =
     state match
-      case ScrapeRow.SucceededState if httpStatus.contains(ScrapeOutcome.UpstreamOk) =>
+      case ScrapeRow.SucceededState if isValidSuccess =>
         Some(ScrapeOutcome.Succeeded(sensorCount, sampleCount))
       case ScrapeRow.FailedState =>
-        errorCode.flatMap(ScrapeFailure.fromCode).map(failure => ScrapeOutcome.Failed(failure, httpStatus))
+        errorCode
+          .flatMap(ScrapeFailure.fromCode)
+          .filter(validFailureStatus)
+          .map(failure => ScrapeOutcome.Failed(failure, httpStatus))
       case _ => None
+
+  private def isValidSuccess: Boolean =
+    httpStatus.contains(ScrapeOutcome.UpstreamOk) &&
+      sensorCount >= 0 &&
+      sampleCount >= 0 &&
+      errorCode.isEmpty &&
+      errorDetail.isEmpty
+
+  private def validFailureStatus(failure: ScrapeFailure): Boolean =
+    failure match
+      case ScrapeFailure.UpstreamUnavailable => httpStatus.isEmpty
+      case ScrapeFailure.UpstreamStatus      => httpStatus.exists(_ != ScrapeOutcome.UpstreamOk)
+      case ScrapeFailure.ExpositionInvalid | ScrapeFailure.SensorConflict =>
+        httpStatus.contains(ScrapeOutcome.UpstreamOk)
 
 object ScrapeRow:
   val SucceededState: String = "SUCCEEDED"

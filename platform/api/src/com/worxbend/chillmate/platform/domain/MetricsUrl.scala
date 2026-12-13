@@ -4,11 +4,12 @@ import java.net.URI
 import java.net.URISyntaxException
 
 object MetricsUrl:
+  val MaxLength: Int = 2048
   private val fast = "^http://[^/?#@\\s]+/metrics$".r
   private val dnsLabel = "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$".r
 
   def accept(raw: String): Option[String] =
-    if !fast.matches(raw) then None
+    if raw.length > MaxLength || !fast.matches(raw) then None
     else
       try
         val uri = new URI(raw)
@@ -33,25 +34,38 @@ object MetricsUrl:
     val name = Option(uri.getHost).filter(_.nonEmpty)
     (authority, name) match
       case (Some(raw), Some(_)) if raw.startsWith("[") => isIpv6Authority(raw)
-      case (Some(_), Some(hostName)) if hostName.forall(char => char.isDigit || char == '.') =>
-        isIpv4(hostName)
-      case (Some(_), Some(hostName)) => isDnsName(hostName)
-      case _                          => false
+      case (Some(raw), Some(hostName)) =>
+        hasValidAuthoritySuffix(raw, hostName) &&
+          (if hostName.forall(char => isAsciiDigit(char) || char == '.') then isIpv4(hostName) else isDnsName(hostName))
+      case _ => false
+
+  private def hasValidAuthoritySuffix(authority: String, hostName: String): Boolean =
+    authority.startsWith(hostName) && {
+      val rest = authority.substring(hostName.length)
+      rest.isEmpty || isPortSuffix(rest)
+    }
 
   private def isIpv6Authority(authority: String): Boolean =
     val end = authority.indexOf(']')
     end > 1 &&
-      authority.substring(1, end).forall(char => char.isDigit || "abcdefABCDEF:.".contains(char)) &&
+      authority.substring(1, end).forall(char => isAsciiDigit(char) || "abcdefABCDEF:.".contains(char)) &&
       (end == authority.length - 1 || isPortSuffix(authority.substring(end + 1)))
 
   private def isPortSuffix(rest: String): Boolean =
-    rest.startsWith(":") && rest.length > 1 && rest.substring(1).forall(_.isDigit)
+    rest.startsWith(":") && rest.length > 1 && rest.substring(1).forall(isAsciiDigit)
 
   private def isIpv4(name: String): Boolean =
     val parts = name.split("\\.", -1)
-    parts.length == 4 && parts.forall { part =>
-      part.nonEmpty && part.forall(_.isDigit) && part.toInt >= 0 && part.toInt <= 255
-    }
+    parts.length == 4 && parts.forall(isIpv4Octet)
+
+  private def isIpv4Octet(part: String): Boolean =
+    part.nonEmpty &&
+      part.length <= 3 &&
+      part.forall(isAsciiDigit) &&
+      (part.length == 1 || part.charAt(0) != '0') &&
+      part.toIntOption.exists(n => n >= 0 && n <= 255)
+
+  private def isAsciiDigit(char: Char): Boolean = char >= '0' && char <= '9'
 
   private def isDnsName(name: String): Boolean =
     name.length <= 253 && name.split("\\.", -1).forall(label => dnsLabel.matches(label))

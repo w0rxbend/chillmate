@@ -29,6 +29,8 @@ trait ReadingStore:
   def findSensor(hubId: HubId, sensorId: SensorId): Option[SensorRecord]
   def listSensors(hubId: HubId, after: Option[SensorId], limit: Int): Vector[SensorRecord]
   def latestSamples(hubId: HubId, sensorId: SensorId): Vector[SampleRecord]
+  def latestSamplesForHub(hubId: HubId, sensorIds: Vector[SensorId]): Map[SensorId, Vector[SampleRecord]] =
+    sensorIds.distinct.iterator.map(sensorId => sensorId -> latestSamples(hubId, sensorId)).toMap
   def findSample(hubId: HubId, sensorId: SensorId, sampleId: ResourceId): Option[SampleRecord]
   def listSamples(query: SampleQuery): Vector[SampleRecord]
   def findScrape(hubId: HubId, scrapeId: ResourceId): Option[ScrapeRecord]

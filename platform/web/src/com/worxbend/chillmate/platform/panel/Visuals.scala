@@ -33,23 +33,21 @@ private[panel] object Visuals:
 
   /** A temperature line over the window, with a soft fill under it. Empty when there are no points. */
   def trend(points: Vector[Point], startMillis: Double, endMillis: Double): dom.Element =
-    val shape = Svg.el(
+    val shape = trendSvg()
+    if points.length > 1 then appendTrendPaths(shape, points, startMillis, endMillis)
+    shape
+
+  private def trendSvg(): dom.Element =
+    Svg.el(
       "svg",
       "class" -> "trend",
       "viewBox" -> s"0 0 $TrendWidth $TrendHeight",
       "preserveAspectRatio" -> "none",
       "aria-hidden" -> "true",
     )
-    if points.length > 1 then
-      val domain = Plot.domain(points, startMillis, endMillis, Gauge.Temperature.scale.minSpan)
-      val area = Plot.area(points, domain, TrendWidth, TrendHeight)
-      shape.appendChild(Svg.el("path", "class" -> "trend-area", "d" -> area))
-      shape.appendChild(
-        Svg.el(
-          "path",
-          "class" -> "trend-line",
-          "d" -> Plot.line(points, domain, TrendWidth, TrendHeight),
-          "vector-effect" -> "non-scaling-stroke",
-        )
-      )
-    shape
+
+  private def appendTrendPaths(shape: dom.Element, points: Vector[Point], startMillis: Double, endMillis: Double): Unit =
+    val domain = Plot.domain(points, startMillis, endMillis, Gauge.Temperature.scale.minSpan)
+    val computed = Plot.paths(points, domain, TrendWidth, TrendHeight)
+    shape.appendChild(Svg.el("path", "class" -> "trend-area", "d" -> computed.area))
+    shape.appendChild(Svg.el("path", "class" -> "trend-line", "d" -> computed.line, "vector-effect" -> "non-scaling-stroke"))

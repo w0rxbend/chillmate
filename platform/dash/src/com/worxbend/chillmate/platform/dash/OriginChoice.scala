@@ -7,6 +7,6 @@ object OriginChoice:
   def withDefault(args: Array[String]): Array[String] =
     if args.isEmpty then Array(DefaultOrigin) else args
 
-  def pick(args: Array[String]): String = withDefault(args)(0)
+  def pick(args: Array[String]): String = args.headOption.getOrElse(DefaultOrigin)
 
   def parse(raw: String): Either[DashFailure, Origin] = Origin.parse(raw).toRight(DashFailure.BadOrigin)

@@ -2,7 +2,6 @@ package com.worxbend.chillmate.platform.scrape
 
 import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.Loopback
-import com.worxbend.chillmate.platform.domain.ScrapeFailure
 
 import java.util.concurrent.atomic.AtomicInteger
 import wvlet.uni.control.Control
@@ -36,10 +35,12 @@ class FetchPolicyTest extends UniTest:
       port.set(upstream.localPort)
       val metrics = s"http://127.0.0.1:${upstream.localPort}/metrics"
       withHub(metrics) { loop =>
-        val saved = ApiFixture.json(loop.send(Request.post(loop.url("/v1/hubs/hall:scrape"))))
+        val response = loop.send(Request.post(loop.url("/v1/hubs/hall:scrape")))
+        assert(response.statusCode == 201)
+        val saved = ApiFixture.json(response)
         assert(ApiFixture.stringField(saved, "state") == "FAILED")
-        assert(ApiFixture.stringField(saved, "error_code") == ScrapeFailure.UpstreamStatus.code)
-        assert(ApiFixture.stringField(saved, "state") != "SUCCEEDED")
+        assert(ApiFixture.stringField(saved, "error_code") == "UPSTREAM_STATUS")
+        assert(ApiFixture.longField(saved, "http_status") == 302L)
         assert(landed.get() == 0)
       }
     }
@@ -52,11 +53,14 @@ class FetchPolicyTest extends UniTest:
     }) { upstream =>
       val metrics = s"http://127.0.0.1:${upstream.localPort}/metrics"
       withHub(metrics) { loop =>
-        val saved = ApiFixture.json(loop.send(Request.post(loop.url("/v1/hubs/hall:scrape"))))
+        val response = loop.send(Request.post(loop.url("/v1/hubs/hall:scrape")))
+        assert(response.statusCode == 201)
+        val saved = ApiFixture.json(response)
         assert(ApiFixture.stringField(saved, "state") == "FAILED")
-        assert(ApiFixture.stringField(saved, "error_code") == ScrapeFailure.ExpositionInvalid.code)
+        assert(ApiFixture.stringField(saved, "error_code") == "EXPOSITION_INVALID")
         assert(ApiFixture.longField(saved, "sample_count") == 0L)
         val sensors = loop.send(Request.get(loop.url("/v1/hubs/hall/sensors")))
+        assert(sensors.statusCode == 200)
         assert(ApiFixture.arrayField(ApiFixture.json(sensors), "sensors").isEmpty)
       }
     }
@@ -72,7 +76,9 @@ class FetchPolicyTest extends UniTest:
         val plainUrl = s"http://127.0.0.1:${plain.localPort}/metrics"
         val octetUrl = s"http://127.0.0.1:${octet.localPort}/metrics"
         withHub(plainUrl) { loop =>
-          val saved = ApiFixture.json(loop.send(Request.post(loop.url("/v1/hubs/hall:scrape"))))
+          val okScrape = loop.send(Request.post(loop.url("/v1/hubs/hall:scrape")))
+          assert(okScrape.statusCode == 201)
+          val saved = ApiFixture.json(okScrape)
           assert(ApiFixture.stringField(saved, "state") == "SUCCEEDED")
           assert(saved.get("error_code").isEmpty)
           val patched = loop.send(
@@ -81,9 +87,11 @@ class FetchPolicyTest extends UniTest:
               .withJsonContent(s"""{"metrics_url":"$octetUrl"}""")
           )
           assert(patched.statusCode == 200)
-          val rejected = ApiFixture.json(loop.send(Request.post(loop.url("/v1/hubs/hall:scrape"))))
+          val badScrape = loop.send(Request.post(loop.url("/v1/hubs/hall:scrape")))
+          assert(badScrape.statusCode == 201)
+          val rejected = ApiFixture.json(badScrape)
           assert(ApiFixture.stringField(rejected, "state") == "FAILED")
-          assert(ApiFixture.stringField(rejected, "error_code") == ScrapeFailure.ExpositionInvalid.code)
+          assert(ApiFixture.stringField(rejected, "error_code") == "EXPOSITION_INVALID")
         }
       }
     }
@@ -92,12 +100,7 @@ class FetchPolicyTest extends UniTest:
   private def withHub(metricsUrl: String)(check: Loopback => Unit): Unit =
     Control.withResource(MetricsRead.sync()) { client =>
       Control.withResource(Loopback.open(new HubMetricsScraper(client))) { loop =>
-        val created = loop.send(
-          Request
-            .post(loop.url("/v1/hubs?hub_id=hall"))
-            .withJsonContent(s"""{"metrics_url":"$metricsUrl"}""")
-        )
-        assert(created.statusCode == 201)
+        assert(ApiFixture.createHub(loop, "hall", metricsUrl).statusCode == 201)
         check(loop)
       }
     }

@@ -15,10 +15,11 @@ private[panel] object Freshness:
 
   def of(silentSeconds: Option[Double]): Freshness =
     silentSeconds match
-      case None                                => Unknown
+      case None                                    => Unknown
+      case Some(seconds) if !seconds.isFinite      => Unknown
       case Some(seconds) if seconds <= LiveSeconds => Live
       case Some(seconds) if seconds <= LateSeconds => Late
-      case Some(_)                             => Silent
+      case Some(_)                                 => Silent
 
   /** The words beside the dot on a card. */
   def text(silentSeconds: Option[Double]): String =

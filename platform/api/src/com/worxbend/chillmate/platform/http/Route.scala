@@ -26,26 +26,24 @@ enum Route(val allowed: Vector[HttpMethod]):
   /** Left names the first path id, from left to right, that does not match its pattern. */
   def target: Either[String, Target] =
     this match
-      case Route.Hubs       => Right(Target.Hubs)
-      case Route.Hub(id)    => Route.hubId(id).map(Target.Hub(_))
-      case Route.Scrape(id) => Route.hubId(id).map(Target.Scrape(_))
-      case Route.Sensors(hub) => Route.hubId(hub).map(Target.Sensors(_))
-      case Route.Sensor(hub, sensor) =>
-        for hubId <- Route.hubId(hub); sensorId <- Route.sensorId(sensor) yield Target.Sensor(hubId, sensorId)
-      case Route.Samples(hub, sensor) =>
-        for hubId <- Route.hubId(hub); sensorId <- Route.sensorId(sensor) yield Target.Samples(hubId, sensorId)
-      case Route.Sample(hub, sensor, sample) =>
-        for
-          hubId <- Route.hubId(hub)
-          sensorId <- Route.sensorId(sensor)
-          sampleId <- Route.resourceId(sample, "sample")
-        yield Target.Sample(hubId, sensorId, sampleId)
-      case Route.Scrapes(hub) => Route.hubId(hub).map(Target.Scrapes(_))
-      case Route.OneScrape(hub, scrape) =>
-        for
-          hubId <- Route.hubId(hub)
-          scrapeId <- Route.resourceId(scrape, "scrape")
-        yield Target.OneScrape(hubId, scrapeId)
+      case Route.Hubs                        => Right(Target.Hubs)
+      case Route.Hub(id)                     => Route.hubId(id).map(Target.Hub(_))
+      case Route.Scrape(id)                  => Route.hubId(id).map(Target.Scrape(_))
+      case Route.Sensors(hub)                => Route.hubId(hub).map(Target.Sensors(_))
+      case Route.Sensor(hub, sensor)         => Route.hubSensorIds(hub, sensor).map((h, s) => Target.Sensor(h, s))
+      case Route.Samples(hub, sensor)        => Route.hubSensorIds(hub, sensor).map((h, s) => Target.Samples(h, s))
+      case Route.Sample(hub, sensor, sample) => Route.hubSensorSampleIds(hub, sensor, sample).map((h, s, id) => Target.Sample(h, s, id))
+      case Route.Scrapes(hub)                => Route.hubId(hub).map(Target.Scrapes(_))
+      case Route.OneScrape(hub, scrape)      => Route.hubResourceIds(hub, scrape, "scrape").map((h, id) => Target.OneScrape(h, id))
+
+  /** Checks method allowance before validating path ids, returning a method-bound endpoint. */
+  private[http] def resolve(method: HttpMethod): RouteResolution =
+    Route.endpointBuilder(this, method) match
+      case None => RouteResolution.MethodNotAllowed(allow)
+      case Some(build) =>
+        build() match
+          case Left(name)      => RouteResolution.InvalidPathId(name)
+          case Right(endpoint) => RouteResolution.Matched(endpoint)
 
 object Route:
   private val HubsPath = "/v1/hubs"
@@ -59,10 +57,10 @@ object Route:
     else if path.startsWith(HubPrefix) then underHub(path.substring(HubPrefix.length))
     else None
 
-  /** Drops a scheme and authority when present, and decodes an escaped colon so :scrape matches. */
+  /** Drops a leading http(s) scheme and authority when present, and decodes an escaped colon so :scrape matches. */
   private def httpPath(uriPath: String): String =
     val stripped =
-      if uriPath.contains("://") then
+      if uriPath.startsWith("http://") || uriPath.startsWith("https://") then
         val rest = uriPath.drop(uriPath.indexOf("://") + 3)
         val slash = rest.indexOf('/')
         if slash < 0 then "/" else rest.substring(slash)
@@ -87,8 +85,48 @@ object Route:
       case Seq(hub, "scrapes", scrape)                    => Some(Route.OneScrape(hub, scrape))
       case _                                              => None
 
+  private def endpointBuilder(route: Route, method: HttpMethod): Option[() => Either[String, Endpoint]] =
+    (route, method.name) match
+      case (Route.Hubs, "GET")                 => Some(() => Right(Endpoint.ListHubs))
+      case (Route.Hubs, "POST")                => Some(() => Right(Endpoint.CreateHub))
+      case (Route.Hub(id), "GET")              => Some(() => hubId(id).map(Endpoint.GetHub(_)))
+      case (Route.Hub(id), "PATCH")            => Some(() => hubId(id).map(Endpoint.PatchHub(_)))
+      case (Route.Hub(id), "DELETE")           => Some(() => hubId(id).map(Endpoint.DeleteHub(_)))
+      case (Route.Scrape(id), "POST")          => Some(() => hubId(id).map(Endpoint.ScrapeHub(_)))
+      case (Route.Sensors(hub), "GET")         => Some(() => hubId(hub).map(Endpoint.ListSensors(_)))
+      case (Route.Sensor(hub, sensor), "GET")  => Some(() => hubSensorIds(hub, sensor).map((h, s) => Endpoint.GetSensor(h, s)))
+      case (Route.Samples(hub, sensor), "GET") => Some(() => hubSensorIds(hub, sensor).map((h, s) => Endpoint.ListSamples(h, s)))
+      case (Route.Sample(hub, sensor, sample), "GET") =>
+        Some(() => hubSensorSampleIds(hub, sensor, sample).map((h, s, id) => Endpoint.GetSample(h, s, id)))
+      case (Route.Scrapes(hub), "GET") => Some(() => hubId(hub).map(Endpoint.ListScrapes(_)))
+      case (Route.OneScrape(hub, scrape), "GET") =>
+        Some(() => hubResourceIds(hub, scrape, "scrape").map((h, id) => Endpoint.GetScrape(h, id)))
+      case _ => None
+
   private def hubId(raw: String): Either[String, HubId] = HubId.from(raw).toRight("hub")
 
   private def sensorId(raw: String): Either[String, SensorId] = SensorId.from(raw).toRight("sensor")
 
   private def resourceId(raw: String, name: String): Either[String, ResourceId] = ResourceId.from(raw).toRight(name)
+
+  private def hubSensorIds(hub: String, sensor: String): Either[String, (HubId, SensorId)] =
+    for
+      validHub <- hubId(hub)
+      validSensor <- sensorId(sensor)
+    yield (validHub, validSensor)
+
+  private def hubSensorSampleIds(
+      hub: String,
+      sensor: String,
+      sample: String,
+  ): Either[String, (HubId, SensorId, ResourceId)] =
+    for
+      (validHub, validSensor) <- hubSensorIds(hub, sensor)
+      validSample <- resourceId(sample, "sample")
+    yield (validHub, validSensor, validSample)
+
+  private def hubResourceIds(hub: String, resource: String, name: String): Either[String, (HubId, ResourceId)] =
+    for
+      validHub <- hubId(hub)
+      validResource <- resourceId(resource, name)
+    yield (validHub, validResource)

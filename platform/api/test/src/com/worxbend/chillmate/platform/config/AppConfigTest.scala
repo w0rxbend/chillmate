@@ -15,8 +15,74 @@ class AppConfigTest extends UniTest:
     assert(startFailure(Map.empty) == Some("CHILLMATE_DB_PASSWORD is required."))
   }
 
+  test("all settings can be overridden from environment variables") {
+    val env = Map(
+      "CHILLMATE_LISTEN_PORT" -> "9090",
+      "CHILLMATE_DB_HOST" -> "timescale.internal",
+      "CHILLMATE_DB_PORT" -> "5433",
+      "CHILLMATE_DB_NAME" -> "telemetry",
+      "CHILLMATE_DB_USER" -> "ingestor",
+      "CHILLMATE_DB_PASSWORD" -> "top-secret",
+    )
+    val config = AppConfig.load(env)
+    assert(config.server == ServerConfig(9090))
+    assert(config.database == DatabaseConfig("timescale.internal", 5433, "telemetry", "ingestor", "top-secret"))
+  }
+
+  test("empty strings fail for password and fall back to defaults for optional settings") {
+    assert(startFailure(Map("CHILLMATE_DB_PASSWORD" -> "")) == Some("CHILLMATE_DB_PASSWORD is required."))
+    val env = Map(
+      "CHILLMATE_LISTEN_PORT" -> "",
+      "CHILLMATE_DB_HOST" -> "",
+      "CHILLMATE_DB_PORT" -> "",
+      "CHILLMATE_DB_NAME" -> "",
+      "CHILLMATE_DB_USER" -> "",
+      "CHILLMATE_DB_PASSWORD" -> "secret",
+    )
+    val config = AppConfig.load(env)
+    assert(config.server == ServerConfig(8080))
+    assert(config.database == DatabaseConfig("127.0.0.1", 5432, "chillmate", "chillmate", "secret"))
+  }
+
   test("a port that is not an integer fails start and names the variable") {
     assert(startFailure(Password + ("CHILLMATE_DB_PORT" -> "54x2")) == Some("CHILLMATE_DB_PORT must be an integer."))
+    assert(
+      startFailure(Password + ("CHILLMATE_LISTEN_PORT" -> "abc")) == Some("CHILLMATE_LISTEN_PORT must be an integer.")
+    )
+    assert(
+      startFailure(Password + ("CHILLMATE_LISTEN_PORT" -> "999999999999")) ==
+        Some("CHILLMATE_LISTEN_PORT must be an integer.")
+    )
+  }
+
+  test("listen port accepts 0 through 65535 and rejects values outside that range") {
+    assert(AppConfig.load(Password + ("CHILLMATE_LISTEN_PORT" -> "0")).server == ServerConfig(0))
+    assert(AppConfig.load(Password + ("CHILLMATE_LISTEN_PORT" -> "65535")).server == ServerConfig(65535))
+    assert(
+      startFailure(Password + ("CHILLMATE_LISTEN_PORT" -> "-1")) ==
+        Some("CHILLMATE_LISTEN_PORT must be between 0 and 65535.")
+    )
+    assert(
+      startFailure(Password + ("CHILLMATE_LISTEN_PORT" -> "65536")) ==
+        Some("CHILLMATE_LISTEN_PORT must be between 0 and 65535.")
+    )
+  }
+
+  test("database port accepts 1 through 65535 and rejects 0 or values outside that range") {
+    assert(AppConfig.load(Password + ("CHILLMATE_DB_PORT" -> "1")).database.port == 1)
+    assert(AppConfig.load(Password + ("CHILLMATE_DB_PORT" -> "65535")).database.port == 65535)
+    assert(
+      startFailure(Password + ("CHILLMATE_DB_PORT" -> "0")) ==
+        Some("CHILLMATE_DB_PORT must be between 1 and 65535.")
+    )
+    assert(
+      startFailure(Password + ("CHILLMATE_DB_PORT" -> "-1")) ==
+        Some("CHILLMATE_DB_PORT must be between 1 and 65535.")
+    )
+    assert(
+      startFailure(Password + ("CHILLMATE_DB_PORT" -> "65536")) ==
+        Some("CHILLMATE_DB_PORT must be between 1 and 65535.")
+    )
   }
 
   test("the database password does not appear in the config text") {

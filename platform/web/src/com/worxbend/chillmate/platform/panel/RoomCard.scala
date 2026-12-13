@@ -8,6 +8,7 @@ private[panel] final case class CardData(room: Room, accent: String, trend: Vect
 /** One room as a card. The dashboard makes it a button; the TV shows it as a plain panel. */
 private[panel] object RoomCard:
   private val TrendBuckets: Int = 96
+  private val LowBatteryPercent: Double = 20d
 
   def button(data: CardData, onPick: () => Unit): dom.Element =
     val card = Html.button("card", s"room:${data.room.id.value}", onPick)
@@ -42,9 +43,8 @@ private[panel] object RoomCard:
     Html.append(Html.el("span", "card-top"), badge, words, battery(room))
 
   private def battery(room: Room): dom.Element =
-    val LowPercent = 20d
     val level = room.value(Gauge.Battery)
-    val css = if level.exists(_ <= LowPercent) then "battery low" else "battery"
+    val css = if level.exists(_ <= LowBatteryPercent) then "battery low" else "battery"
     val words = level.fold("–")(value => s"${GaugeText.value(Gauge.Battery, value)}%")
     val node = Html.append(Html.el("span", css), Svg.icon("battery-icon", Icons.Battery*), text(words))
     node.setAttribute("title", "Battery")
@@ -63,7 +63,6 @@ private[panel] object RoomCard:
     Html.append(Html.el("span", "card-main"), figure, humidity)
 
   private def bottom(data: CardData): dom.Element =
-    val DayMillis = 86400000d
     val points = Series.downsample(data.trend, TrendBuckets)
     def degrees(value: Double): String = s"${GaugeText.value(Gauge.Temperature, value)}°"
     val range = Series.stats(points).fold("Collecting the last 24 h") { stats =>
@@ -71,6 +70,6 @@ private[panel] object RoomCard:
     }
     Html.append(
       Html.el("span", "card-trend"),
-      Visuals.trend(points, data.nowMillis - DayMillis, data.nowMillis),
+      Visuals.trend(points, data.nowMillis - Window.Day.spanMillis, data.nowMillis),
       Html.text("span", "trend-range", range),
     )

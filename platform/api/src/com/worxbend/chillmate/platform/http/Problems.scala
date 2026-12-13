@@ -77,7 +77,7 @@ object Problems:
     Vector(FieldError(detail, Some(pointer), None, ProblemKind.InvalidArgument.code))
 
   def isProblem(response: Response): Boolean =
-    response.header("Content-Type").exists(_.startsWith(ProblemJson))
+    response.header("Content-Type").orElse(response.contentType.map(ContentType.value)).exists(_.startsWith(ProblemJson))
 
   private def problem(kind: ProblemKind, detail: String, requestId: String, errors: Vector[FieldError]): Response =
     Response(kind.status)

@@ -1,22 +1,140 @@
 package com.worxbend.chillmate.platform
 
+import com.worxbend.chillmate.platform.config.DatabaseConfig
 import com.worxbend.chillmate.platform.config.ServerConfig
 import com.worxbend.chillmate.platform.domain.SequenceIds
 import com.worxbend.chillmate.platform.http.PlatformServer
 import com.worxbend.chillmate.platform.scrape.MetricsRead
 
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.postgresql.ds.PGSimpleDataSource
 import scala.util.Try
+import wvlet.uni.design.Design
+import wvlet.uni.http.HttpClientConfig
+import wvlet.uni.http.HttpSyncClient
+import wvlet.uni.http.Request
+import wvlet.uni.http.Response
 import wvlet.uni.test.UniTest
 
 /** Builds the production Design, so a broken binding fails here and not at process start. */
 class ApiDesignTest extends UniTest:
   test("the production design starts the server on a free port and stops it on session end") {
     val unconnected = new PGSimpleDataSource()
-    val design = ApiDesign.design(ServerConfig(0), ApiFixture.clock, new SequenceIds, unconnected, MetricsRead.sync())
-    val started = design.run[PlatformServer, PlatformServer] { server =>
-      assert(server.localPort > 0)
-      server
-    }
-    assert(Try(started.localPort).isFailure)
+    val realClient = MetricsRead.sync()
+    val closeCount = new AtomicInteger(0)
+    val trackedClient = new DelegatingSyncClient(realClient, () => { val _ = closeCount.incrementAndGet() })
+    val design = ApiDesign.design(ServerConfig(0), ApiFixture.clock, new SequenceIds, unconnected, trackedClient)
+    val started =
+      try
+        design.run[PlatformServer, PlatformServer] { server =>
+          assert(server.localPort > 0)
+          assert(closeCount.get() == 0)
+          server
+        }
+      finally
+        if closeCount.get() == 0 then realClient.close()
+    intercept[IllegalStateException](started.localPort)
+    assert(closeCount.get() == 1)
   }
+
+  test("the production design closes PlatformServer before closing HttpSyncClient") {
+    val serverRef = new AtomicReference[PlatformServer]()
+    val serverAlreadyClosed = new AtomicBoolean(false)
+    val closeCount = new AtomicInteger(0)
+    val recordingClient = new RecordingSyncClient(() => {
+      closeCount.incrementAndGet()
+      val server = serverRef.get()
+      val portFailedWithIllegalState =
+        server != null && Try(server.localPort).failed.toOption.exists(_.isInstanceOf[IllegalStateException])
+      serverAlreadyClosed.set(portFailedWithIllegalState)
+    })
+    val design = ApiDesign.design(
+      ServerConfig(0),
+      ApiFixture.clock,
+      new SequenceIds,
+      new PGSimpleDataSource(),
+      recordingClient,
+    )
+    design.run[PlatformServer, Unit] { server =>
+      serverRef.set(server)
+      assert(server.localPort > 0)
+      assert(closeCount.get() == 0)
+    }
+    assert(closeCount.get() == 1)
+    assert(serverAlreadyClosed.get())
+  }
+
+  test("Main.dataSource configures bounded connect and socket timeouts") {
+    val source = Main.dataSource(DatabaseConfig("db.internal", 5433, "chillmate", "writer", "secret"))
+    assert(source.getServerNames.toSeq == Seq("db.internal"))
+    assert(source.getPortNumbers.toSeq == Seq(5433))
+    assert(source.getDatabaseName == "chillmate")
+    assert(source.getUser == "writer")
+    assert(source.getPassword == "secret")
+    assert(source.getConnectTimeout == 5)
+    assert(source.getSocketTimeout == 15)
+  }
+
+  test("Main.runWithClient closes the client if design.run fails before session hooks register") {
+    val closeCount = new AtomicInteger(0)
+    val primary = new IllegalStateException("design failed before session start")
+    val secondary = new RuntimeException("client close failed")
+    val client = new RecordingSyncClient(() => {
+      closeCount.incrementAndGet()
+      throw secondary
+    })
+    val thrown =
+      try
+        Main.runWithClient(client, throw primary)(() => ())
+        fail("Expected runWithClient to rethrow primary failure.")
+      catch case failure: IllegalStateException => failure
+    assert(thrown eq primary)
+    assert(closeCount.get() == 1)
+    assert(thrown.getSuppressed.toSeq == Seq(secondary))
+  }
+
+  test("Main.runWithClient exits cleanly and closes the client once when awaitStop returns") {
+    val closeCount = new AtomicInteger(0)
+    val client = new RecordingSyncClient(() => {
+      val _ = closeCount.incrementAndGet()
+    })
+    val design = ApiDesign.design(
+      ServerConfig(0),
+      ApiFixture.clock,
+      new SequenceIds,
+      new PGSimpleDataSource(),
+      client,
+    )
+    Main.runWithClient(client, design)(() => ())
+    assert(closeCount.get() == 1)
+  }
+
+  test("Main.runWithClient closes the client if Design.empty fails before hooks register") {
+    val closeCount = new AtomicInteger(0)
+    val client = new RecordingSyncClient(() => {
+      val _ = closeCount.incrementAndGet()
+    })
+    val result = Try(Main.runWithClient(client, Design.empty)(() => ()))
+    assert(result.isFailure)
+    assert(closeCount.get() == 1)
+  }
+
+  private final class DelegatingSyncClient(delegate: HttpSyncClient, onClose: () => Unit) extends HttpSyncClient:
+    override def config: HttpClientConfig = delegate.config
+    override def send(request: Request): Response = delegate.send(request)
+    override def noRetry: HttpSyncClient = delegate.noRetry
+    override def withMaxRetry(maxRetry: Int): HttpSyncClient = delegate.withMaxRetry(maxRetry)
+    override def withConfig(newConfig: HttpClientConfig): HttpSyncClient = delegate.withConfig(newConfig)
+    override def close(): Unit =
+      onClose()
+      delegate.close()
+
+  private final class RecordingSyncClient(onClose: () => Unit) extends HttpSyncClient:
+    override def config: HttpClientConfig = HttpClientConfig()
+    override def send(request: Request): Response = throw UnsupportedOperationException("unused in lifecycle test")
+    override def noRetry: HttpSyncClient = this
+    override def withMaxRetry(maxRetry: Int): HttpSyncClient = this
+    override def withConfig(newConfig: HttpClientConfig): HttpSyncClient = this
+    override def close(): Unit = onClose()

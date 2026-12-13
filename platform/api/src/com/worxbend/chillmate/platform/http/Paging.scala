@@ -1,6 +1,7 @@
 package com.worxbend.chillmate.platform.http
 
 import com.worxbend.chillmate.platform.domain.HubId
+import com.worxbend.chillmate.platform.domain.IdPattern
 import com.worxbend.chillmate.platform.domain.IdSource
 import com.worxbend.chillmate.platform.domain.PageCursor
 import com.worxbend.chillmate.platform.domain.ResourceId
@@ -9,11 +10,13 @@ import com.worxbend.chillmate.platform.domain.SampleQuery
 import com.worxbend.chillmate.platform.domain.SampleRecord
 import com.worxbend.chillmate.platform.domain.ScrapeKey
 import com.worxbend.chillmate.platform.domain.ScrapeRecord
-import com.worxbend.chillmate.platform.domain.IdPattern
 import com.worxbend.chillmate.platform.store.ReadingStore
 
 import java.time.Clock
 import wvlet.uni.http.Response
+import wvlet.uni.json.JSON.JSONArray
+import wvlet.uni.json.JSON.JSONNull
+import wvlet.uni.json.JSON.JSONString
 import wvlet.uni.json.JSON.JSONValue
 
 /** Page tokens: each one names a stored cursor, and a cursor is good only for the list that issued it. */
@@ -21,7 +24,7 @@ final class Paging(store: ReadingStore, ids: IdSource, clock: Clock):
   /** The last sort key of the previous page, or None for the first page. */
   def resolveCursor(token: Option[String], listing: Listing, requestId: String): Either[Response, Option[String]] =
     token match
-      case None                                          => Right(None)
+      case None                                        => Right(None)
       case Some(value) if !IdPattern.isPageToken(value) => Left(Problems.badPageToken(requestId))
       case Some(value) =>
         store.findCursor(value) match
@@ -31,20 +34,30 @@ final class Paging(store: ReadingStore, ids: IdSource, clock: Clock):
             Left(Problems.invalid(requestId, detail, Problems.field(detail, "page_token")))
           case Some(cursor) => Right(Some(cursor.sortKey))
 
-  /** Rows holds one more row than the page when a next page exists. */
-  def pageOf[A](rows: Vector[A], pageSize: Int, listing: Listing)(
+  /** Slices one page from `rows` (one lookahead row signals another page), persists the next cursor if needed, and encodes the list response. */
+  def issuePageResponse[A](rows: Vector[A], pageSize: Int, listing: Listing)(
       sortKey: A => String,
       encode: A => JSONValue,
   ): Response =
     val hasNext = rows.length > pageSize
     val kept = if hasNext then rows.take(pageSize) else rows
     val token =
-      if hasNext && kept.nonEmpty then
-        val issued = ids.pageToken()
-        store.putCursor(issued, PageCursor(listing.name, listing.fingerprint, sortKey(kept.last)), clock.instant())
-        Some(issued)
+      if hasNext then kept.lastOption.map(lastRow => persistNextCursor(listing, sortKey(lastRow)))
       else None
     Response.ok.withJsonContent(WireJson.list(listing.name, kept.map(encode), token))
+
+  /** Backwards-compatible alias for [[issuePageResponse]]. */
+  def pageOf[A](rows: Vector[A], pageSize: Int, listing: Listing)(
+      sortKey: A => String,
+      encode: A => JSONValue,
+  ): Response =
+    issuePageResponse(rows, pageSize, listing)(sortKey, encode)
+
+  private def persistNextCursor(listing: Listing, sortKey: String): String =
+    val token = ids.pageToken()
+    store.putCursor(token, PageCursor(listing.name, listing.fingerprint, sortKey), clock.instant())
+    token
+end Paging
 
 object Paging:
   val DefaultPageSize: Int = 50
@@ -62,15 +75,17 @@ object Paging:
 
   def samples(query: SampleQuery): Listing =
     val window = query.window
-    val parts = Vector(
-      "samples",
-      query.hubId.value,
-      query.sensorId.value,
-      window.metric.getOrElse(""),
-      window.start.map(TimeText.write).getOrElse(""),
-      window.end.map(TimeText.write).getOrElse(""),
-    )
-    Listing("samples", parts.mkString(Separator))
+    val fingerprint = JSONArray(
+      IndexedSeq(
+        JSONString("samples"),
+        JSONString(query.hubId.value),
+        JSONString(query.sensorId.value),
+        optionalJsonString(window.metric),
+        optionalJsonString(window.start.map(TimeText.write)),
+        optionalJsonString(window.end.map(TimeText.write)),
+      )
+    ).toJSON
+    Listing("samples", fingerprint)
 
   def pageRequest(query: Map[String, String], requestId: String): Either[Response, PageRequest] =
     pageSize(query.get("page_size"), requestId).map(size => PageRequest(size, query.get("page_token")))
@@ -82,31 +97,44 @@ object Paging:
     Vector(TimeText.write(row.startedAt), row.scrapeId.value).mkString(Separator)
 
   def sampleKey(raw: Option[String], requestId: String): Either[Response, Option[SampleKey]] =
-    raw match
-      case None => Right(None)
-      case Some(value) =>
-        val key = value.split(Separator, -1) match
-          case Array(time, metric, id) => TimeText.read(time).map(SampleKey(_, metric, ResourceId.trusted(id)))
-          case _                        => None
-        key.map(Some(_)).toRight(Problems.badPageToken(requestId))
+    decodeSortKey(raw, requestId) {
+      case Array(time, metric, id) =>
+        for
+          instant <- TimeText.read(time)
+          resourceId <- ResourceId.from(id)
+        yield SampleKey(instant, metric, resourceId)
+      case _ => None
+    }
 
   def scrapeKey(raw: Option[String], requestId: String): Either[Response, Option[ScrapeKey]] =
+    decodeSortKey(raw, requestId) {
+      case Array(time, id) =>
+        for
+          instant <- TimeText.read(time)
+          resourceId <- ResourceId.from(id)
+        yield ScrapeKey(instant, resourceId)
+      case _ => None
+    }
+
+  private def decodeSortKey[A](raw: Option[String], requestId: String)(
+      parse: Array[String] => Option[A]
+  ): Either[Response, Option[A]] =
     raw match
       case None => Right(None)
-      case Some(value) =>
-        val key = value.split(Separator, -1) match
-          case Array(time, id) => TimeText.read(time).map(ScrapeKey(_, ResourceId.trusted(id)))
-          case _               => None
-        key.map(Some(_)).toRight(Problems.badPageToken(requestId))
+      case Some(encoded) =>
+        parse(encoded.split(Separator, -1)).map(Some(_)).toRight(Problems.badPageToken(requestId))
 
   /** Zero means the default. A size above the limit, even one too large for an Int, means the limit. */
   private def pageSize(raw: Option[String], requestId: String): Either[Response, Int] =
     raw match
       case None => Right(DefaultPageSize)
-      case Some(text) if text.forall(_.isDigit) && text.nonEmpty =>
-        val parsed =
-          try text.toInt
-          catch case _: NumberFormatException => MaxPageSize
+      case Some(text) if text.nonEmpty && text.forall(isAsciiDigit) =>
+        val parsed = text.toIntOption.getOrElse(MaxPageSize)
         Right(if parsed == 0 then DefaultPageSize else math.min(parsed, MaxPageSize))
       case Some(_) =>
         Left(Problems.invalid(requestId, Problems.PageSizeDetail, Problems.field(Problems.PageSizeDetail, "page_size")))
+
+  private def optionalJsonString(value: Option[String]): JSONValue =
+    value.fold[JSONValue](JSONNull())(JSONString(_))
+
+  private def isAsciiDigit(char: Char): Boolean = char >= '0' && char <= '9'

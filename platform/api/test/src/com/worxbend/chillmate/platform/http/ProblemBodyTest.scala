@@ -34,7 +34,6 @@ import java.time.Instant
 import wvlet.uni.control.Control
 import wvlet.uni.http.ContentType
 import wvlet.uni.http.Request
-import wvlet.uni.json.JSON
 import wvlet.uni.test.UniTest
 
 class ProblemBodyTest extends UniTest:
@@ -47,7 +46,7 @@ class ProblemBodyTest extends UniTest:
       response,
       invalidArgument("page_size must be an integer greater than or equal to 0."),
     )
-    assert(ApiFixture.stringField(errorAt(body), "parameter") == "page_size")
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(body), "parameter") == "page_size")
   }
 
   test("rejected metrics url") {
@@ -60,7 +59,7 @@ class ProblemBodyTest extends UniTest:
       response,
       invalidArgument("metrics_url must be an http URL with path /metrics and no userinfo."),
     )
-    assert(ApiFixture.stringField(errorAt(body), "pointer") == "#/metrics_url")
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(body), "pointer") == "#/metrics_url")
     assert(!response.contentAsString.getOrElse("").contains("example.com"))
   }
 
@@ -92,12 +91,7 @@ class ProblemBodyTest extends UniTest:
   test("delete blocked by children") {
     val fetcher = new ScriptedFetcher(Reply.text(ApiFixture.TemperatureLine))
     Control.withResource(Loopback.open(fetcher)) { loop =>
-      val created = loop.send(
-        Request
-          .post(loop.url("/v1/hubs?hub_id=hall"))
-          .withJsonContent("""{"metrics_url":"http://127.0.0.1/metrics"}""")
-      )
-      assert(created.statusCode == 201)
+      assert(ApiFixture.createHub(loop, "hall").statusCode == 201)
       assert(loop.send(Request.post(loop.url("/v1/hubs/hall:scrape"))).statusCode == 201)
       val response = loop.send(Request.delete(loop.url("/v1/hubs/hall")))
       val body = ApiFixture.expectProblem(
@@ -122,7 +116,7 @@ class ProblemBodyTest extends UniTest:
       again,
       ProblemShape(409, "ALREADY_EXISTS", "already-exists", "Already exists", "A hub with that hub_id already exists."),
     )
-    assert(ApiFixture.stringField(errorAt(body), "parameter") == "hub_id")
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(body), "parameter") == "hub_id")
   }
 
   test("idempotency key still running") {
@@ -163,7 +157,7 @@ class ProblemBodyTest extends UniTest:
         "Idempotency-Key was reused with a different request.",
       ),
     )
-    assert(ApiFixture.stringField(errorAt(body), "parameter") == "Idempotency-Key")
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(body), "parameter") == "Idempotency-Key")
   }
 
   test("payload too large") {
@@ -224,14 +218,7 @@ class ProblemBodyTest extends UniTest:
     Live(ApiFixture.platform(store, ids, new PrometheusTextParser(), new QuietFetcher()), store)
 
   private def create(id: String): Request =
-    Request
-      .post(s"http://127.0.0.1/v1/hubs?hub_id=$id")
-      .withJsonContent("""{"metrics_url":"http://127.0.0.1/metrics"}""")
-
-  private def errorAt(body: JSON.JSONObject): JSON.JSONObject =
-    ApiFixture.arrayField(body, "errors").head match
-      case obj: JSON.JSONObject => obj
-      case _                    => throw IllegalStateException("The error entry is not an object.")
+    ApiFixture.createHubRequest("http://127.0.0.1", id)
 
 private final case class Live(server: PlatformServer, store: MemoryReadingStore)
 

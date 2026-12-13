@@ -23,10 +23,10 @@ object RequestArguments:
         HubId.from(text).toRight(Problems.invalid(requestId, detail, Problems.field(detail, "hub_id")))
 
   def requiredMetricsUrl(fields: Seq[(String, JSONValue)], requestId: String): Either[Response, String] =
-    JsonBodyReader
-      .stringField(fields, "metrics_url")
-      .toRight(missingMetricsUrl(requestId))
-      .flatMap(url => acceptMetricsUrl(url, requestId))
+    JsonBodyReader.stringFieldValue(fields, "metrics_url") match
+      case JsonBodyReader.FieldValue.Missing   => Left(missingMetricsUrl(requestId))
+      case JsonBodyReader.FieldValue.Invalid   => Left(invalidMetricsUrl(requestId))
+      case JsonBodyReader.FieldValue.Text(url) => acceptMetricsUrl(url, requestId)
 
   /** Right(None) when the patch leaves metrics_url as it is. */
   def maskedMetricsUrl(
@@ -36,10 +36,14 @@ object RequestArguments:
   ): Either[Response, Option[String]] =
     mask match
       case None =>
-        JsonBodyReader.stringField(fields, "metrics_url") match
-          case None      => Right(None)
-          case Some(url) => acceptMetricsUrl(url, requestId).map(Some(_))
-      case Some("")                        => Right(None)
+        JsonBodyReader.stringFieldValue(fields, "metrics_url") match
+          case JsonBodyReader.FieldValue.Missing   => Right(None)
+          case JsonBodyReader.FieldValue.Invalid   => Left(invalidMetricsUrl(requestId))
+          case JsonBodyReader.FieldValue.Text(url) => acceptMetricsUrl(url, requestId).map(Some(_))
+      case Some("") =>
+        JsonBodyReader.stringFieldValue(fields, "metrics_url") match
+          case JsonBodyReader.FieldValue.Invalid => Left(invalidMetricsUrl(requestId))
+          case _                                 => Right(None)
       case Some("*") | Some("metrics_url") => requiredMetricsUrl(fields, requestId).map(Some(_))
       case Some(_) =>
         val detail = "update_mask must be empty, *, or metrics_url."
@@ -55,10 +59,11 @@ object RequestArguments:
 
   def sampleWindow(query: Map[String, String], requestId: String): Either[Response, SampleWindow] =
     for
+      metric <- metricFilter(query.get("metric"), requestId)
       start <- bound(query.get("interval_start"), "interval_start", requestId)
       end <- bound(query.get("interval_end"), "interval_end", requestId)
       _ <- ordered(start, end, requestId)
-    yield SampleWindow(query.get("metric"), start, end)
+    yield SampleWindow(metric, start, end)
 
   /** The scrape body is empty, or an empty JSON object. */
   def emptyScrapeBody(request: Request, requestId: String): Either[Response, Unit] =
@@ -68,12 +73,22 @@ object RequestArguments:
     }
 
   private def acceptMetricsUrl(url: String, requestId: String): Either[Response, String] =
+    MetricsUrl.accept(url).toRight(invalidMetricsUrl(requestId))
+
+  private def invalidMetricsUrl(requestId: String): Response =
     val detail = Problems.MetricsUrlDetail
-    MetricsUrl.accept(url).toRight(Problems.invalid(requestId, detail, Problems.pointer(detail, "#/metrics_url")))
+    Problems.invalid(requestId, detail, Problems.pointer(detail, "#/metrics_url"))
 
   private def missingMetricsUrl(requestId: String): Response =
     val detail = "metrics_url is required."
     Problems.invalid(requestId, detail, Problems.pointer(detail, "#/metrics_url"))
+
+  private def metricFilter(raw: Option[String], requestId: String): Either[Response, Option[String]] =
+    raw match
+      case Some(value) if value.indexOf('\u0000') >= 0 =>
+        val detail = "metric must not contain NUL characters."
+        Left(Problems.invalid(requestId, detail, Problems.field(detail, "metric")))
+      case other => Right(other)
 
   private def bound(raw: Option[String], name: String, requestId: String): Either[Response, Option[Instant]] =
     raw match

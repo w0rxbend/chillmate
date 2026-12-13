@@ -2,10 +2,9 @@ package com.worxbend.chillmate.platform.panel
 
 import org.scalajs.dom
 
-/** What the sheet shows: one room, its colour, the chart choice, and the chart's points. */
+/** What the sheet shows: one room, the chart choice, and the chart's points. */
 private[panel] final case class DetailData(
     room: Room,
-    accent: String,
     selection: DashSelection,
     points: Vector[Point],
     status: LoadStatus,
@@ -84,7 +83,7 @@ private[panel] object DetailView:
     def note(words: String): dom.Element = Html.append(card, Html.text("p", "chart-note", words))
     data.status match
       case LoadStatus.Failed(failure) =>
-        note(s"The history did not load${failure.status.fold("")(code => s", HTTP $code")}.")
+        note(s"The history did not load${PageText.httpSuffix(failure)}.")
       case LoadStatus.Loading if data.points.isEmpty => note("Loading the history.")
       case _ if data.points.isEmpty                  => note("No samples in this window yet.")
       case _ =>
@@ -95,37 +94,40 @@ private[panel] object DetailView:
     val gauge = data.selection.gauge
     val row = Html.el("dl", "stats")
     Series.stats(data.points).foreach { found =>
-      Vector("Low" -> found.low, "Average" -> found.mean, "High" -> found.high).foreach { (name, value) =>
-        row.appendChild(
-          Html.append(
-            Html.el("div", "stat"),
-            Html.text("dt", "stat-name", name),
-            Html.text("dd", "stat-value", s"${GaugeText.value(gauge, value)} ${gauge.unit}"),
-          )
-        )
-      }
+      row.appendChild(statItem("Low", found.low, gauge))
+      row.appendChild(statItem("Average", found.mean, gauge))
+      row.appendChild(statItem("High", found.high, gauge))
     }
     row
+
+  private def statItem(name: String, reading: Double, gauge: Gauge): dom.Element =
+    Html.append(
+      Html.el("div", "stat"),
+      Html.text("dt", "stat-name", name),
+      Html.text("dd", "stat-value", s"${GaugeText.value(gauge, reading)} ${gauge.unit}"),
+    )
 
   /** The chart as a table, for screen readers and for anyone who wants the numbers. */
   private def table(chart: ChartData): dom.Element =
     val rows = Series.downsample(chart.points, TableRows).reverse
     val grid = Html.el("table", "data-table")
     grid.appendChild(Html.text("caption", "", s"${chart.gauge.label}, newest first, averaged into ${rows.length} rows"))
+    grid.appendChild(tableHeader(chart.gauge))
+    rows.foreach(point => grid.appendChild(tableRow(point, chart)))
+    Html.append(Html.el("details", "table-toggle"), Html.text("summary", "", "Show as a table"), grid)
+
+  private def tableHeader(gauge: Gauge): dom.Element =
     val head = Html.el("tr", "")
-    Vector("Time", s"${chart.gauge.label} (${chart.gauge.unit})").foreach { title =>
+    Vector("Time", s"${gauge.label} (${gauge.unit})").foreach { title =>
       val cell = Html.text("th", "", title)
       cell.setAttribute("scope", "col")
       head.appendChild(cell)
     }
-    grid.appendChild(head)
-    rows.foreach { point =>
-      grid.appendChild(
-        Html.append(
-          Html.el("tr", ""),
-          Html.text("td", "", Chart.moment(point.atMillis, chart.window)),
-          Html.text("td", "", GaugeText.value(chart.gauge, point.value)),
-        )
-      )
-    }
-    Html.append(Html.el("details", "table-toggle"), Html.text("summary", "", "Show as a table"), grid)
+    head
+
+  private def tableRow(point: Point, chart: ChartData): dom.Element =
+    Html.append(
+      Html.el("tr", ""),
+      Html.text("td", "", Chart.moment(point.atMillis, chart.window)),
+      Html.text("td", "", GaugeText.value(chart.gauge, point.value)),
+    )

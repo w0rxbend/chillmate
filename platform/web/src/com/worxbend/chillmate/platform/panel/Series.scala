@@ -24,16 +24,44 @@ private[panel] object Series:
   def downsample(points: Vector[Point], buckets: Int): Vector[Point] =
     if points.length <= buckets || buckets <= 0 then points
     else
-      val start = points.head.atMillis
-      val span = math.max(1d, points.last.atMillis - start)
-      points
-        .groupBy(point => math.min(buckets - 1, ((point.atMillis - start) / span * buckets).toInt))
-        .toVector
-        .sortBy(_._1)
-        .map((_, slice) => Point(slice.map(_.atMillis).sum / slice.length, slice.map(_.value).sum / slice.length))
+      (points.headOption, points.lastOption) match
+        case (Some(first), Some(last)) => bucketAverage(points, buckets, first.atMillis, math.max(1d, last.atMillis - first.atMillis))
+        case _                         => points
+
+  private def bucketAverage(points: Vector[Point], buckets: Int, start: Double, span: Double): Vector[Point] =
+    val timeSums = new Array[Double](buckets)
+    val valueSums = new Array[Double](buckets)
+    val counts = new Array[Int](buckets)
+    points.foreach { point =>
+      val index = bucketIndex(point.atMillis, start, span, buckets)
+      timeSums(index) += point.atMillis
+      valueSums(index) += point.value
+      counts(index) += 1
+    }
+    val averaged = Vector.newBuilder[Point]
+    var idx = 0
+    while idx < buckets do
+      val count = counts(idx)
+      if count > 0 then averaged += Point(timeSums(idx) / count, valueSums(idx) / count)
+      idx += 1
+    averaged.result()
+
+  private def bucketIndex(atMillis: Double, start: Double, span: Double, buckets: Int): Int =
+    val scaled = (atMillis - start) / span * buckets
+    if !scaled.isFinite || scaled <= 0d then 0
+    else if scaled >= buckets then buckets - 1
+    else scaled.toInt
 
   def stats(points: Vector[Point]): Option[SeriesStats] =
-    Option.when(points.nonEmpty) {
-      val values = points.map(_.value)
-      SeriesStats(values.min, values.max, values.sum / values.length)
+    points.headOption.map { first =>
+      var low = first.value
+      var high = first.value
+      var sum = 0d
+      points.foreach { point =>
+        val value = point.value
+        if value < low then low = value
+        if value > high then high = value
+        sum += value
+      }
+      SeriesStats(low, high, sum / points.length)
     }

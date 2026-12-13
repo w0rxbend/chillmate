@@ -19,19 +19,21 @@ private[panel] final case class Room(id: RoomId, hub: String, title: String, mac
 
   /** Seconds since the hub last heard the sensor: its age at the scrape plus the time since. */
   def silentSeconds(nowMillis: Double): Option[Double] =
-    val MillisPerSecond = 1000d
-    for
-      age <- value(Gauge.Age)
-      scrapedAt <- readings.map(_.observedAtMillis).maxOption
-    yield age + math.max(0d, nowMillis - scrapedAt) / MillisPerSecond
+    readings.find(_.gauge == Gauge.Age).map { age =>
+      age.value + math.max(0d, nowMillis - age.observedAtMillis) / Room.MillisPerSecond
+    }
 
   def freshness(nowMillis: Double): Freshness = Freshness.of(silentSeconds(nowMillis))
 
 private[panel] object Room:
-  /** Unknown metrics and samples with an unreadable time are left out. */
+  private val MillisPerSecond: Double = 1000d
+
+  /** Unknown metrics, non-finite values, and samples with an unreadable time are left out. */
   def fromWire(hub: String, row: SensorRow): Room =
-    val readings = row.latest_samples.toVector.flatMap { sample =>
+    val readings = Vector.newBuilder[Reading]
+    row.latest_samples.foreach { sample =>
       val at = js.Date.parse(sample.observed_at)
-      Gauge.of(sample.metric).filter(_ => !at.isNaN).map(Reading(_, sample.value, at))
+      if !at.isNaN && sample.value.isFinite then
+        Gauge.of(sample.metric).foreach(gauge => readings += Reading(gauge, sample.value, at))
     }
-    Room(RoomId(row.name), hub, row.display_name, row.mac, readings)
+    Room(RoomId(row.name), hub, row.display_name, row.mac, readings.result())

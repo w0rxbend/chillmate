@@ -4,8 +4,32 @@ import com.worxbend.chillmate.platform.ApiFixture
 import com.worxbend.chillmate.platform.Loopback
 import com.worxbend.chillmate.platform.Reply
 import com.worxbend.chillmate.platform.ScriptedFetcher
-import com.worxbend.chillmate.platform.domain.ScrapeFailure
+import com.worxbend.chillmate.platform.domain.DeletePolicy
+import com.worxbend.chillmate.platform.domain.DeleteResult
+import com.worxbend.chillmate.platform.domain.GaugeSample
+import com.worxbend.chillmate.platform.domain.HubId
+import com.worxbend.chillmate.platform.domain.HubInsertError
+import com.worxbend.chillmate.platform.domain.HubRecord
+import com.worxbend.chillmate.platform.domain.IdSource
+import com.worxbend.chillmate.platform.domain.IdempotencyClaim
+import com.worxbend.chillmate.platform.domain.IdempotencyRequest
+import com.worxbend.chillmate.platform.domain.IdempotencyWrite
+import com.worxbend.chillmate.platform.domain.PageCursor
+import com.worxbend.chillmate.platform.domain.ResourceId
+import com.worxbend.chillmate.platform.domain.SampleQuery
+import com.worxbend.chillmate.platform.domain.SampleRecord
+import com.worxbend.chillmate.platform.domain.ScrapeCommit
+import com.worxbend.chillmate.platform.domain.ScrapeKey
+import com.worxbend.chillmate.platform.domain.ScrapeRecord
+import com.worxbend.chillmate.platform.domain.ScrapeTimes
+import com.worxbend.chillmate.platform.domain.SensorId
+import com.worxbend.chillmate.platform.domain.SensorRecord
+import com.worxbend.chillmate.platform.domain.SequenceIds
+import com.worxbend.chillmate.platform.parse.PrometheusTextParser
 
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import wvlet.uni.control.Control
 import wvlet.uni.http.Request
 import wvlet.uni.json.JSON
@@ -17,7 +41,9 @@ class StoreTest extends UniTest:
     withHall(fetcher) { loop =>
       assert(scrape(loop).statusCode == 201)
       assert(scrape(loop).statusCode == 201)
-      val body = ApiFixture.json(samples(loop))
+      val response = samples(loop)
+      assert(response.statusCode == 200)
+      val body = ApiFixture.json(response)
       assert(ApiFixture.arrayField(body, "samples").length == 12)
     }
   }
@@ -25,7 +51,9 @@ class StoreTest extends UniTest:
   test("successLeavesErrorDetailNull") {
     val fetcher = new ScriptedFetcher(Reply.text(ApiFixture.LivingRoom))
     withHall(fetcher) { loop =>
-      val saved = ApiFixture.json(scrape(loop))
+      val response = scrape(loop)
+      assert(response.statusCode == 201)
+      val saved = ApiFixture.json(response)
       assert(ApiFixture.stringField(saved, "state") == "SUCCEEDED")
       assert(saved.get("error_detail").isEmpty)
       assert(saved.get("error_code").isEmpty)
@@ -45,28 +73,134 @@ class StoreTest extends UniTest:
       Reply.text(conflict),
     )
     withHall(fetcher) { loop =>
-      scrape(loop)
-      scrape(loop)
-      scrape(loop)
-      scrape(loop)
-      scrape(loop)
-      val rows = ApiFixture.arrayField(ApiFixture.json(scrapes(loop)), "scrapes")
-      assert(sentence(rows, ScrapeFailure.UpstreamUnavailable.code) == "The hub could not be reached.")
-      assert(sentence(rows, ScrapeFailure.UpstreamStatus.code) == "The hub returned an HTTP status other than 200.")
-      assert(sentence(rows, ScrapeFailure.ExpositionInvalid.code) == "The metrics exposition was rejected.")
+      assert(scrape(loop).statusCode == 201)
+      assert(scrape(loop).statusCode == 201)
+      assert(scrape(loop).statusCode == 201)
+      assert(scrape(loop).statusCode == 201)
+      assert(scrape(loop).statusCode == 201)
+      val listResponse = scrapes(loop)
+      assert(listResponse.statusCode == 200)
+      val rows = ApiFixture.arrayField(ApiFixture.json(listResponse), "scrapes")
+      assert(sentence(rows, "UPSTREAM_UNAVAILABLE") == "The hub could not be reached.")
+      assert(sentence(rows, "UPSTREAM_STATUS") == "The hub returned an HTTP status other than 200.")
+      assert(sentence(rows, "EXPOSITION_INVALID") == "The metrics exposition was rejected.")
       val conflictSentence = "A sensor id on this hub is already stored with a different MAC."
-      assert(sentence(rows, ScrapeFailure.SensorConflict.code) == conflictSentence)
+      assert(sentence(rows, "SENSOR_CONFLICT") == conflictSentence)
     }
+  }
+
+  test("listSensors fetches latest samples in one batch for the returned page without N+1 calls") {
+    val exposition =
+      """mijia_temperature_celsius{name="attic",mac="A4:C1:38:00:00:01"} 19.5
+        |mijia_temperature_celsius{name="cellar",mac="A4:C1:38:00:00:02"} 14.0
+        |mijia_temperature_celsius{name="hall",mac="A4:C1:38:00:00:03"} 21.0
+        |""".stripMargin
+    val ids = new SequenceIds
+    val backing = new MemoryReadingStore(ids)
+    val spy = new CountingStore(backing)
+    val server = ApiFixture.platform(spy, ids, new PrometheusTextParser(), new ScriptedFetcher(Reply.text(exposition)))
+
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "main")).statusCode == 201)
+    assert(server.route(Request.post("http://127.0.0.1/v1/hubs/main:scrape")).statusCode == 201)
+
+    val response = server.route(Request.get("http://127.0.0.1/v1/hubs/main/sensors?page_size=2"))
+    assert(response.statusCode == 200)
+    val body = ApiFixture.json(response)
+    val sensors = ApiFixture.arrayField(body, "sensors")
+    assert(sensors.length == 2)
+    assert(ApiFixture.stringField(body, "next_page_token").nonEmpty)
+    assert(spy.singleLatestCalls.get == 0)
+    assert(spy.batchedLatestCalls.get == 1)
+    assert(spy.lastBatchedIds.get == Vector(SensorId.trusted("attic"), SensorId.trusted("cellar")))
+  }
+
+  test("ReadingStore default latestSamplesForHub delegates to latestSamples per distinct sensor") {
+    val ids = new SequenceIds
+    val backing = new MemoryReadingStore(ids)
+    val hall = HubId.trusted("hall")
+    val server = ApiFixture.platform(backing, ids, new PrometheusTextParser(), new ScriptedFetcher(Reply.text(ApiFixture.TemperatureLine)))
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+    assert(server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape")).statusCode == 201)
+
+    val defaultOnly = new DefaultBatchDelegate(backing)
+    val living = SensorId.trusted("living-room")
+    val missing = SensorId.trusted("missing")
+    val fetched = defaultOnly.latestSamplesForHub(hall, Vector(living, missing, living))
+    assert(fetched(living) == backing.latestSamples(hall, living))
+    assert(fetched(missing).isEmpty)
+    assert(defaultOnly.latestSamplesForHub(hall, Vector.empty).isEmpty)
+  }
+
+  test("MemoryReadingStore enforces composite (hubId, sensorId) primary-key uniqueness atomically") {
+    val fixedToken = "aaaaaaaaaaaaaaaaaaaa"
+    val seq = new SequenceIds
+    val collidingIds = new IdSource:
+      def resourceId(): ResourceId = seq.resourceId()
+      def sensorToken(): String = fixedToken
+      def pageToken(): String = seq.pageToken()
+      def requestId(): String = seq.requestId()
+
+    val store = new MemoryReadingStore(collidingIds)
+    val hall = HubId.trusted("hall")
+    val attic = HubId.trusted("attic")
+    val times = ScrapeTimes(ApiFixture.When, ApiFixture.When, ApiFixture.When)
+    assert(store.insertHub(ApiFixture.hub("hall"), None).isRight)
+    assert(store.insertHub(ApiFixture.hub("attic"), None).isRight)
+
+    // Two different non-hub-shaped names on the same hub receive the same sensorToken -> PK collision within one scrape.
+    val intraScrapeCollision = ScrapeCommit(
+      hall,
+      seq.resourceId(),
+      times,
+      ApiFixture.MetricsUrl,
+      Right(
+        Vector(
+          GaugeSample("mijia_temperature_celsius", "Room A", "A4:C1:38:00:00:01", 21.0),
+          GaugeSample("mijia_temperature_celsius", "Room B", "A4:C1:38:00:00:02", 22.0),
+        )
+      ),
+    )
+    intercept[IllegalStateException](store.commitScrape(intraScrapeCollision, None))
+    assert(store.listSensors(hall, None, 10).isEmpty)
+    assert(store.listScrapes(hall, None, 10).isEmpty)
+
+    // Store one sensor with fixedToken on hall, then try a second sensor with fixedToken on hall -> rejected atomically.
+    val firstCommit = ScrapeCommit(
+      hall,
+      seq.resourceId(),
+      times,
+      ApiFixture.MetricsUrl,
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "Room A", "A4:C1:38:00:00:01", 21.0))),
+    )
+    store.commitScrape(firstCommit, None)
+    assert(store.listSensors(hall, None, 10).size == 1)
+
+    val crossScrapeCollision = ScrapeCommit(
+      hall,
+      seq.resourceId(),
+      times,
+      ApiFixture.MetricsUrl,
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "Room B", "A4:C1:38:00:00:02", 22.0))),
+    )
+    intercept[IllegalStateException](store.commitScrape(crossScrapeCollision, None))
+    assert(store.listSensors(hall, None, 10).size == 1)
+    assert(store.listScrapes(hall, None, 10).size == 1)
+
+    // Same sensorId on a different hub (attic) is allowed by the composite (hubId, sensorId) primary key.
+    val otherHubCommit = ScrapeCommit(
+      attic,
+      seq.resourceId(),
+      times,
+      ApiFixture.MetricsUrl,
+      Right(Vector(GaugeSample("mijia_temperature_celsius", "Room B", "A4:C1:38:00:00:02", 22.0))),
+    )
+    store.commitScrape(otherHubCommit, None)
+    assert(store.listSensors(attic, None, 10).map(_.sensorId) == Vector(SensorId.fromToken(fixedToken)))
   }
 
   private def withHall(fetcher: ScriptedFetcher)(check: Loopback => Unit): Unit =
     Control.withResource(Loopback.open(fetcher)) { loop =>
-      val created = loop.send(
-        Request
-          .post(loop.url("/v1/hubs?hub_id=hall"))
-          .withJsonContent("""{"metrics_url":"http://127.0.0.1/metrics"}""")
-      )
-      assert(created.statusCode == 201)
+      assert(ApiFixture.createHub(loop, "hall").statusCode == 201)
       check(loop)
     }
 
@@ -85,3 +219,46 @@ class StoreTest extends UniTest:
         ApiFixture.stringField(obj, "error_detail")
     }
     found.getOrElse(throw IllegalStateException(s"Missing $code."))
+
+  private abstract class ForwardingReadingStore(delegate: ReadingStore) extends ReadingStore:
+    def insertHub(hub: HubRecord, record: Option[HubRecord => IdempotencyWrite]): Either[HubInsertError, HubRecord] =
+      delegate.insertHub(hub, record)
+    def findHub(id: HubId): Option[HubRecord] = delegate.findHub(id)
+    def listHubs(after: Option[HubId], limit: Int): Vector[HubRecord] = delegate.listHubs(after, limit)
+    def updateMetricsUrl(id: HubId, metricsUrl: String, updateTime: Instant): Option[HubRecord] =
+      delegate.updateMetricsUrl(id, metricsUrl, updateTime)
+    def deleteHub(id: HubId, policy: DeletePolicy): DeleteResult = delegate.deleteHub(id, policy)
+    def findSensor(hubId: HubId, sensorId: SensorId): Option[SensorRecord] = delegate.findSensor(hubId, sensorId)
+    def listSensors(hubId: HubId, after: Option[SensorId], limit: Int): Vector[SensorRecord] =
+      delegate.listSensors(hubId, after, limit)
+    def latestSamples(hubId: HubId, sensorId: SensorId): Vector[SampleRecord] =
+      delegate.latestSamples(hubId, sensorId)
+    def findSample(hubId: HubId, sensorId: SensorId, sampleId: ResourceId): Option[SampleRecord] =
+      delegate.findSample(hubId, sensorId, sampleId)
+    def listSamples(query: SampleQuery): Vector[SampleRecord] = delegate.listSamples(query)
+    def findScrape(hubId: HubId, scrapeId: ResourceId): Option[ScrapeRecord] = delegate.findScrape(hubId, scrapeId)
+    def listScrapes(hubId: HubId, after: Option[ScrapeKey], limit: Int): Vector[ScrapeRecord] =
+      delegate.listScrapes(hubId, after, limit)
+    def commitScrape(commit: ScrapeCommit, record: Option[ScrapeRecord => IdempotencyWrite]): ScrapeRecord =
+      delegate.commitScrape(commit, record)
+    def claimIdempotency(request: IdempotencyRequest): IdempotencyClaim = delegate.claimIdempotency(request)
+    def abandonIdempotency(key: String): Unit = delegate.abandonIdempotency(key)
+    def completeIdempotency(write: IdempotencyWrite): Unit = delegate.completeIdempotency(write)
+    def putCursor(token: String, cursor: PageCursor, createdAt: Instant): Unit = delegate.putCursor(token, cursor, createdAt)
+    def findCursor(token: String): Option[PageCursor] = delegate.findCursor(token)
+
+  private final class CountingStore(delegate: ReadingStore) extends ForwardingReadingStore(delegate):
+    val singleLatestCalls = new AtomicInteger(0)
+    val batchedLatestCalls = new AtomicInteger(0)
+    val lastBatchedIds = new AtomicReference[Vector[SensorId]](Vector.empty)
+
+    override def latestSamples(hubId: HubId, sensorId: SensorId): Vector[SampleRecord] =
+      singleLatestCalls.incrementAndGet()
+      delegate.latestSamples(hubId, sensorId)
+
+    override def latestSamplesForHub(hubId: HubId, sensorIds: Vector[SensorId]): Map[SensorId, Vector[SampleRecord]] =
+      batchedLatestCalls.incrementAndGet()
+      lastBatchedIds.set(sensorIds)
+      delegate.latestSamplesForHub(hubId, sensorIds)
+
+  private final class DefaultBatchDelegate(delegate: ReadingStore) extends ForwardingReadingStore(delegate)

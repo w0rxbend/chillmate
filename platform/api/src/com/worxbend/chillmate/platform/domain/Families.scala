@@ -11,4 +11,6 @@ object Families:
   )
   val known: Set[String] = order.toSet
 
-  def rank(metric: String): Int = order.indexOf(metric)
+  def rank(metric: String): Int =
+    val index = order.indexOf(metric)
+    if index < 0 then order.length else index

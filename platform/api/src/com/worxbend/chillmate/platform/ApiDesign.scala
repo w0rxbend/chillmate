@@ -19,7 +19,7 @@ import wvlet.uni.design.Design
 import wvlet.uni.http.HttpSyncClient
 
 object ApiDesign:
-  /** The HttpSyncClient binding is the only owner of the client and closes it on shutdown. */
+  /** Owns HttpSyncClient and closes PlatformServer in pre-shutdown before closing the client. */
   def design(
       config: ServerConfig,
       clock: Clock,
@@ -42,4 +42,5 @@ object ApiDesign:
       .bindSingleton[ScrapeService]
       .bindSingleton[PlatformServer]
       .onStart(_.start())
+      .beforeShutdown(_.close())
       .onShutdown(_.close())

@@ -8,15 +8,18 @@ object AppConfig:
   val DefaultDbPort: Int = 5432
   val DefaultDbName: String = "chillmate"
   val DefaultDbUser: String = "chillmate"
+  private val MinListenPort: Int = 0
+  private val MinDbPort: Int = 1
+  private val MaxPort: Int = 65535
 
   /** Reads every setting once. A bad value fails start with a message that names the variable. */
   def load(env: Map[String, String]): AppConfig =
     val reader = EnvReader(env)
     val password = reader.required("CHILLMATE_DB_PASSWORD")
-    val server = ServerConfig(reader.int("CHILLMATE_LISTEN_PORT", DefaultListenPort))
+    val server = ServerConfig(reader.port("CHILLMATE_LISTEN_PORT", DefaultListenPort, MinListenPort, MaxPort))
     val database = DatabaseConfig(
       reader.text("CHILLMATE_DB_HOST", DefaultDbHost),
-      reader.int("CHILLMATE_DB_PORT", DefaultDbPort),
+      reader.port("CHILLMATE_DB_PORT", DefaultDbPort, MinDbPort, MaxPort),
       reader.text("CHILLMATE_DB_NAME", DefaultDbName),
       reader.text("CHILLMATE_DB_USER", DefaultDbUser),
       password,
@@ -29,7 +32,13 @@ object AppConfig:
 
     def text(name: String, fallback: String): String = present(name).getOrElse(fallback)
 
-    def int(name: String, fallback: Int): Int =
+    def port(name: String, fallback: Int, min: Int, max: Int): Int =
+      val parsed = int(name, fallback)
+      if parsed < min || parsed > max then
+        throw IllegalStateException(s"$name must be between $min and $max.")
+      parsed
+
+    private def int(name: String, fallback: Int): Int =
       present(name) match
         case None => fallback
         case Some(raw) =>

@@ -1,22 +1,34 @@
 package com.worxbend.chillmate.platform.http
 
+import com.worxbend.chillmate.platform.ApiFixture
+import com.worxbend.chillmate.platform.ProblemShape
+import com.worxbend.chillmate.platform.QuietFetcher
+import com.worxbend.chillmate.platform.domain.SequenceIds
+import com.worxbend.chillmate.platform.parse.PrometheusTextParser
+import com.worxbend.chillmate.platform.store.MemoryReadingStore
+
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
+import wvlet.uni.json.JSON
 import wvlet.uni.test.UniTest
 
 class QueryParamsTest extends UniTest:
   private val RequestId = "query-test"
+  private val InvalidParam =
+    ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "A query parameter is not valid.")
 
   test("an unescaped character outside the BMP decodes to itself") {
     assert(read("metric=😀") == Right(Map("metric" -> "😀")))
   }
 
   test("a non-hex escape is not valid") {
-    assert(problemDetail(read("metric=%G1")) == Some("A query parameter is not valid."))
+    val body = expectInvalid(read("metric=%G1"), InvalidParam)
+    assert(body.get("errors").isEmpty)
   }
 
   test("a cut short escape is not valid") {
-    assert(problemDetail(read("metric=%4")) == Some("A query parameter is not valid."))
+    val body = expectInvalid(read("metric=%4"), InvalidParam)
+    assert(body.get("errors").isEmpty)
   }
 
   test("a signed escape is read by Integer.parseInt rules") {
@@ -31,10 +43,64 @@ class QueryParamsTest extends UniTest:
     assert(read("metric=%C3%A9") == Right(Map("metric" -> "é")))
   }
 
+  test("empty query and valueless parameter decode cleanly") {
+    assert(QueryParams.read(Request.get("http://127.0.0.1/v1/hubs"), Set("metric"), RequestId) == Right(Map.empty))
+    assert(read("") == Right(Map.empty))
+    assert(read("metric") == Right(Map("metric" -> "")))
+  }
+
+  test("invalid UTF-8 escape bytes are rejected in parameter values and names") {
+    Vector("metric=%FF", "metric=%C3", "metric=%C0%AF", "%FF=1").foreach { query =>
+      val body = expectInvalid(read(query), InvalidParam)
+      assert(body.get("errors").isEmpty)
+    }
+  }
+
+  test("repeated parameter reports the repeated parameter name even after an unknown parameter") {
+    val body = expectInvalid(
+      read("other=1&metric=a&metric=b"),
+      ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "A query parameter is repeated."),
+    )
+    val err = ApiFixture.firstFieldError(body)
+    assert(ApiFixture.stringField(err, "parameter") == "metric")
+    assert(ApiFixture.stringField(err, "code") == "INVALID_ARGUMENT")
+  }
+
+  test("unknown parameter reports the first unknown parameter name") {
+    val body = expectInvalid(
+      read("metric=a&extra=1&second=2"),
+      ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "Unknown query parameter extra."),
+    )
+    val err = ApiFixture.firstFieldError(body)
+    assert(ApiFixture.stringField(err, "parameter") == "extra")
+    assert(ApiFixture.stringField(err, "code") == "INVALID_ARGUMENT")
+  }
+
+  test("PlatformServer stamps Cache-Control: no-store on repeated, unknown, and invalid-UTF-8 query errors") {
+    val ids = new SequenceIds
+    val server = ApiFixture.platform(new MemoryReadingStore(ids), ids, new PrometheusTextParser(), new QuietFetcher())
+
+    val repeated = server.route(Request.get("http://127.0.0.1/v1/hubs?page_size=1&page_size=2"))
+    val repeatedBody = ApiFixture.expectProblem(
+      repeated,
+      ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "A query parameter is repeated."),
+    )
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(repeatedBody), "parameter") == "page_size")
+
+    val unknown = server.route(Request.get("http://127.0.0.1/v1/hubs?bogus=1"))
+    val unknownBody = ApiFixture.expectProblem(
+      unknown,
+      ProblemShape(400, "INVALID_ARGUMENT", "invalid-argument", "Invalid argument", "Unknown query parameter bogus."),
+    )
+    assert(ApiFixture.stringField(ApiFixture.firstFieldError(unknownBody), "parameter") == "bogus")
+
+    val badUtf8 = server.route(Request.get("http://127.0.0.1/v1/hubs?page_token=%C0%AF"))
+    ApiFixture.expectProblem(badUtf8, InvalidParam)
+  }
+
   private def read(query: String): Either[Response, Map[String, String]] =
     QueryParams.read(Request.get(s"http://127.0.0.1/v1/hubs?$query"), Set("metric"), RequestId)
 
-  private def problemDetail(result: Either[Response, Map[String, String]]): Option[String] =
-    result.left.toOption.flatMap(_.contentAsString).flatMap { body =>
-      "\"detail\":\"([^\"]*)\"".r.findFirstMatchIn(body).map(_.group(1))
-    }
+  private def expectInvalid(result: Either[Response, Map[String, String]], shape: ProblemShape): JSON.JSONObject =
+    val response = result.left.toOption.getOrElse(fail(s"Expected problem ${shape.detail}."))
+    ApiFixture.expectProblem(response, shape, requireNoStore = false)

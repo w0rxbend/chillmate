@@ -86,6 +86,19 @@ final class MemoryReadingStore(ids: IdSource) extends ReadingStore:
 
   def latestSamples(hubId: HubId, sensorId: SensorId): Vector[SampleRecord] =
     val rows = state.get.samples.filter(sample => sample.hubId == hubId && sample.sensorId == sensorId)
+    latestByMetric(rows)
+
+  override def latestSamplesForHub(hubId: HubId, sensorIds: Vector[SensorId]): Map[SensorId, Vector[SampleRecord]] =
+    val distinctIds = sensorIds.distinct
+    if distinctIds.isEmpty then Map.empty
+    else
+      val wanted = distinctIds.toSet
+      val grouped = state.get.samples
+        .filter(sample => sample.hubId == hubId && wanted.contains(sample.sensorId))
+        .groupBy(_.sensorId)
+      distinctIds.iterator.map(id => id -> latestByMetric(grouped.getOrElse(id, Vector.empty))).toMap
+
+  private def latestByMetric(rows: Vector[SampleRecord]): Vector[SampleRecord] =
     val newest = rows
       .groupBy(_.metric)
       .values
@@ -118,6 +131,13 @@ final class MemoryReadingStore(ids: IdSource) extends ReadingStore:
     gate.synchronized {
       val current = state.get
       val plan = ScrapePlan.of(commit, current.sensors.filter(_.hubId == commit.hubId), ids)
+      val seen = scala.collection.mutable.HashSet.from(current.sensors.map(sensor => (sensor.hubId, sensor.sensorId)))
+      plan.newSensors.foreach { sensor =>
+        if !seen.add((sensor.hubId, sensor.sensorId)) then
+          throw IllegalStateException(
+            s"Duplicate sensor primary key (${sensor.hubId.value}, ${sensor.sensorId.value})."
+          )
+      }
       val stored = current.copy(
         sensors = (current.sensors ++ plan.newSensors).sortBy(sensor => (sensor.hubId, sensor.sensorId)),
         samples = current.samples ++ plan.samples,

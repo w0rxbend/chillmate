@@ -35,6 +35,57 @@ class DashJsonTest extends UniTest:
 
   test("a page token means more pages") {
     assert(DashJson.hubs("""{"hubs":[],"next_page_token":"abc"}""") == Right(Page(Vector.empty, true)))
+    assert(DashJson.hubs("""{"hubs":[],"next_page_token":""}""") == Right(Page(Vector.empty, false)))
+    assert(DashJson.sensors("""{"sensors":[],"next_page_token":"s2"}""") == Right(Page(Vector.empty, true)))
+    assert(DashJson.sensors("""{"sensors":[],"next_page_token":""}""") == Right(Page(Vector.empty, false)))
+  }
+
+  test("problem detail honors the 256-character cap and rejects empty or non-string detail") {
+    val exact256 = "d" * 256
+    assert(DashJson.failure(400, s"""{"detail":"$exact256"}""") == DashFailure.Problem(exact256))
+
+    val over256 = "d" * 257
+    assert(DashJson.failure(400, s"""{"detail":"$over256"}""") == DashFailure.Status(400))
+
+    assert(DashJson.failure(400, """{"detail":""}""") == DashFailure.Status(400))
+    assert(DashJson.failure(400, """{"detail":123}""") == DashFailure.Status(400))
+    assert(DashJson.failure(502, "[]") == DashFailure.Status(502))
+  }
+
+  test("sensor decoding handles integer values, negative zero, and skips malformed sample entries") {
+    val raw =
+      """{"sensors":[{"name":"hubs/hall/sensors/loft","display_name":"loft","mac":"AA:BB:CC:DD:EE:FF",
+        |"latest_samples":[
+        |{"metric":"mijia_battery_percent","value":100},
+        |{"metric":"mijia_temperature_celsius","value":-0.0},
+        |{"metric":"mijia_humidity_percent","value":"not-a-number"},
+        |"not-an-object"
+        |]}]}""".stripMargin
+    val expected = Page(
+      Vector(
+        SensorCard(
+          "loft",
+          "AA:BB:CC:DD:EE:FF",
+          Vector(
+            GaugeReading("mijia_battery_percent", "100"),
+            GaugeReading("mijia_temperature_celsius", "0")
+          )
+        )
+      ),
+      false
+    )
+    assert(DashJson.sensors(raw) == Right(expected))
+  }
+
+  test("non-object roots and missing required fields are rejected") {
+    assert(DashJson.hubs("[]") == Left(DashFailure.Rejected))
+    assert(DashJson.hubs("""{"hubs":["not-an-object"]}""") == Left(DashFailure.Rejected))
+    assert(DashJson.hubs("""{"hubs":[{"name":"hubs/hall"}]}""") == Left(DashFailure.Rejected))
+    assert(DashJson.sensors("""{"sensors":[{"display_name":"loft","mac":"AA"}]}""") == Left(DashFailure.Rejected))
+    assert(
+      DashJson.sensors("""{"sensors":[{"display_name":"loft","mac":"AA","latest_samples":"bad"}]}""") ==
+        Left(DashFailure.Rejected)
+    )
   }
 
 object DashJsonTest:

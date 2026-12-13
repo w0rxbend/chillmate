@@ -6,7 +6,18 @@ import com.worxbend.chillmate.platform.ProblemShape
 import com.worxbend.chillmate.platform.QuietFetcher
 import com.worxbend.chillmate.platform.Reply
 import com.worxbend.chillmate.platform.ScriptedFetcher
+import com.worxbend.chillmate.platform.domain.HubId
+import com.worxbend.chillmate.platform.domain.ResourceId
+import com.worxbend.chillmate.platform.domain.SampleKey
+import com.worxbend.chillmate.platform.domain.SampleQuery
+import com.worxbend.chillmate.platform.domain.SampleWindow
+import com.worxbend.chillmate.platform.domain.ScrapeKey
+import com.worxbend.chillmate.platform.domain.SensorId
+import com.worxbend.chillmate.platform.domain.SequenceIds
+import com.worxbend.chillmate.platform.parse.PrometheusTextParser
+import com.worxbend.chillmate.platform.store.MemoryReadingStore
 
+import java.time.Instant
 import wvlet.uni.control.Control
 import wvlet.uni.http.Request
 import wvlet.uni.json.JSON
@@ -17,7 +28,7 @@ class PageTokenTest extends UniTest:
     val line = ApiFixture.TemperatureLine
     val fetcher = new ScriptedFetcher(Reply.text(line), Reply.text(line))
     Control.withResource(Loopback.open(fetcher)) { loop =>
-      assert(create(loop, "hall", "http://127.0.0.1/metrics").statusCode == 201)
+      assert(ApiFixture.createHub(loop, "hall").statusCode == 201)
       assert(loop.send(Request.post(loop.url("/v1/hubs/hall:scrape"))).statusCode == 201)
       assert(loop.send(Request.post(loop.url("/v1/hubs/hall:scrape"))).statusCode == 201)
       val first = ApiFixture.json(
@@ -45,7 +56,7 @@ class PageTokenTest extends UniTest:
     Control.withResource(Loopback.open(new QuietFetcher())) { loop =>
         (0 to 50).foreach { index =>
           val id = f"h$index%03d"
-          assert(create(loop, id, "http://127.0.0.1/metrics").statusCode == 201)
+          assert(ApiFixture.createHub(loop, id).statusCode == 201)
         }
         val omitted = ApiFixture.json(loop.send(Request.get(loop.url("/v1/hubs"))))
         assert(ApiFixture.arrayField(omitted, "hubs").length == 50)
@@ -64,25 +75,161 @@ class PageTokenTest extends UniTest:
             "page_size must be an integer greater than or equal to 0.",
           ),
         )
-        val error = field(body)
+        val error = ApiFixture.firstFieldError(body)
         assert(ApiFixture.stringField(error, "parameter") == "page_size")
         assert(ApiFixture.stringField(error, "code") == "INVALID_ARGUMENT")
     }
   }
 
-  private def create(loop: Loopback, id: String, metricsUrl: String): wvlet.uni.http.Response =
-    loop.send(
-      Request
-        .post(loop.url(s"/v1/hubs?hub_id=$id"))
-        .withJsonContent(s"""{"metrics_url":"$metricsUrl"}""")
+  test("sample fingerprints distinguish omitted metric from empty metric and resist separator injection") {
+    val hub = HubId.trusted("hall")
+    val sensor = SensorId.trusted("living-room")
+    val omitted = Paging.samples(SampleQuery(hub, sensor, SampleWindow(None, None, None), None, 10))
+    val empty = Paging.samples(SampleQuery(hub, sensor, SampleWindow(Some(""), None, None), None, 10))
+    assert(omitted.fingerprint != empty.fingerprint)
+
+    val timestamp = Instant.parse("2026-12-02T15:00:00Z")
+    val injected = Paging.samples(
+      SampleQuery(hub, sensor, SampleWindow(Some("a\u001f2026-12-02T15:00:00Z"), None, None), None, 10)
     )
+    val separate = Paging.samples(
+      SampleQuery(hub, sensor, SampleWindow(Some("a"), Some(timestamp), None), None, 10)
+    )
+    assert(injected.fingerprint != separate.fingerprint)
+  }
+
+  test("pageRequest restricts page_size to ASCII digits and caps overflowing values at MaxPageSize") {
+    assert(Paging.pageRequest(Map("page_size" -> "0"), "req-1") == Right(PageRequest(Paging.DefaultPageSize, None)))
+    assert(
+      Paging.pageRequest(Map("page_size" -> "99999999999999999999"), "req-1") ==
+        Right(PageRequest(Paging.MaxPageSize, None))
+    )
+    val nonAscii = Paging.pageRequest(Map("page_size" -> "\u0661\u0660"), "req-1")
+    assert(nonAscii.isLeft)
+    assert(nonAscii.left.toOption.map(_.statusCode) == Some(400))
+  }
+
+  test("sampleKey and scrapeKey validate cursor resource IDs") {
+    val validId = "a1b2c3d4e5f678901234"
+    val validTime = "2026-12-02T15:00:00Z"
+    val instant = Instant.parse(validTime)
+
+    assert(
+      Paging.sampleKey(Some(s"$validTime\u001fmijia_temperature_celsius\u001f$validId"), "req-1") ==
+        Right(Some(SampleKey(instant, "mijia_temperature_celsius", ResourceId.trusted(validId))))
+    )
+    assert(
+      Paging.scrapeKey(Some(s"$validTime\u001f$validId"), "req-1") ==
+        Right(Some(ScrapeKey(instant, ResourceId.trusted(validId))))
+    )
+
+    val badSample = Paging.sampleKey(Some(s"$validTime\u001fmijia_temperature_celsius\u001fnot-valid"), "req-1")
+    assert(badSample.left.toOption.map(_.statusCode) == Some(400))
+
+    val badScrape = Paging.scrapeKey(Some(s"$validTime\u001fUPPERCASE12345678901"), "req-1")
+    assert(badScrape.left.toOption.map(_.statusCode) == Some(400))
+
+    assert(Paging.sampleKey(None, "req-1") == Right(None))
+    assert(Paging.scrapeKey(None, "req-1") == Right(None))
+    assert(Paging.sampleKey(Some(s"$validTime\u001fonly-two"), "req-1").left.toOption.map(_.statusCode) == Some(400))
+    assert(Paging.scrapeKey(Some(s"not-a-time\u001f$validId"), "req-1").left.toOption.map(_.statusCode) == Some(400))
+  }
+
+  test("bad syntax, unknown, and cross-list page_token requests return 400 problem bodies") {
+    val ids = new SequenceIds
+    val store = new MemoryReadingStore(ids)
+    val twoSensors =
+      """mijia_temperature_celsius{name="attic",mac="A4:C1:38:00:00:01"} 19.5
+        |mijia_temperature_celsius{name="living-room",mac="A4:C1:38:00:00:02"} 22.0
+        |mijia_humidity_percent{name="living-room",mac="A4:C1:38:00:00:02"} 48.0
+        |""".stripMargin
+    val fetcher = new ScriptedFetcher(Reply.text(twoSensors), Reply.text(twoSensors))
+    val server = ApiFixture.platform(store, ids, new PrometheusTextParser(), fetcher)
+
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "attic")).statusCode == 201)
+    assert(server.route(ApiFixture.createHubRequest("http://127.0.0.1", "hall")).statusCode == 201)
+    assert(server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape")).statusCode == 201)
+    assert(server.route(Request.post("http://127.0.0.1/v1/hubs/hall:scrape")).statusCode == 201)
+
+    val badTokenShape = ProblemShape(
+      400,
+      "INVALID_ARGUMENT",
+      "invalid-argument",
+      "Invalid argument",
+      "page_token must be an opaque token.",
+    )
+    val mismatchShape = ProblemShape(
+      400,
+      "INVALID_ARGUMENT",
+      "invalid-argument",
+      "Invalid argument",
+      "page_token does not match this list.",
+    )
+
+    // Bad syntax and unknown valid-syntax tokens both return badPageToken.
+    val unknownValidToken = new SequenceIds().pageToken()
+    Vector("not!a!token", "short", unknownValidToken).foreach { token =>
+      val resp = server.route(Request.get(s"http://127.0.0.1/v1/hubs?page_token=$token"))
+      val err = ApiFixture.firstFieldError(ApiFixture.expectProblem(resp, badTokenShape))
+      assert(ApiFixture.stringField(err, "parameter") == "page_token")
+    }
+
+    // Issue a hubs cursor and reject it on sensors and scrapes.
+    val hubsPage = ApiFixture.json(server.route(Request.get("http://127.0.0.1/v1/hubs?page_size=1")))
+    val hubsToken = ApiFixture.stringField(hubsPage, "next_page_token")
+    Vector(
+      s"/v1/hubs/hall/sensors?page_token=$hubsToken",
+      s"/v1/hubs/hall/scrapes?page_token=$hubsToken",
+      s"/v1/hubs/hall/sensors/living-room/samples?page_token=$hubsToken",
+    ).foreach { path =>
+      val resp = server.route(Request.get(s"http://127.0.0.1$path"))
+      val err = ApiFixture.firstFieldError(ApiFixture.expectProblem(resp, mismatchShape))
+      assert(ApiFixture.stringField(err, "parameter") == "page_token")
+    }
+
+    // Issue a hall sensors cursor and reject it on attic sensors.
+    val sensorsPage = ApiFixture.json(server.route(Request.get("http://127.0.0.1/v1/hubs/hall/sensors?page_size=1")))
+    val sensorsToken = ApiFixture.stringField(sensorsPage, "next_page_token")
+    val wrongHubSensors = server.route(Request.get(s"http://127.0.0.1/v1/hubs/attic/sensors?page_token=$sensorsToken"))
+    ApiFixture.expectProblem(wrongHubSensors, mismatchShape)
+
+    // Issue a samples cursor without metric filter, reject it when metric= (empty) or a specific metric is supplied.
+    val unfilteredPage =
+      ApiFixture.json(server.route(Request.get("http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples?page_size=1")))
+    val unfilteredToken = ApiFixture.stringField(unfilteredPage, "next_page_token")
+    val emptyMetricMismatch = server.route(
+      Request.get(s"http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples?metric=&page_token=$unfilteredToken")
+    )
+    ApiFixture.expectProblem(emptyMetricMismatch, mismatchShape)
+    val namedMetricMismatch = server.route(
+      Request.get(
+        s"http://127.0.0.1/v1/hubs/hall/sensors/living-room/samples?metric=mijia_temperature_celsius&page_token=$unfilteredToken"
+      )
+    )
+    ApiFixture.expectProblem(namedMetricMismatch, mismatchShape)
+
+    // Overflowing page_size caps cleanly over HTTP; non-ASCII digits return 400.
+    val overflow = server.route(Request.get("http://127.0.0.1/v1/hubs?page_size=99999999999999999999"))
+    assert(overflow.statusCode == 200)
+    assert(ApiFixture.arrayField(ApiFixture.json(overflow), "hubs").length == 2)
+
+    val nonAscii = server.route(Request.get("http://127.0.0.1/v1/hubs?page_size=%D9%A1%D9%A0"))
+    val nonAsciiErr = ApiFixture.firstFieldError(
+      ApiFixture.expectProblem(
+        nonAscii,
+        ProblemShape(
+          400,
+          "INVALID_ARGUMENT",
+          "invalid-argument",
+          "Invalid argument",
+          "page_size must be an integer greater than or equal to 0.",
+        ),
+      )
+    )
+    assert(ApiFixture.stringField(nonAsciiErr, "parameter") == "page_size")
+  }
 
   private def sampleName(value: JSON.JSONValue): String =
     value match
       case obj: JSON.JSONObject => ApiFixture.stringField(obj, "name")
       case _                    => throw IllegalStateException("A sample row is not an object.")
-
-  private def field(body: JSON.JSONObject): JSON.JSONObject =
-    ApiFixture.arrayField(body, "errors").head match
-      case obj: JSON.JSONObject => obj
-      case _                    => throw IllegalStateException("The error entry is not an object.")

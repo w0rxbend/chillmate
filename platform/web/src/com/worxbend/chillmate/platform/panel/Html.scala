@@ -9,7 +9,7 @@ private[panel] object Html:
 
   def el(tag: String, css: String): dom.Element =
     val node = dom.document.createElement(tag)
-    node.setAttribute("class", css)
+    if css.nonEmpty then node.setAttribute("class", css)
     node
 
   def text(tag: String, css: String, value: String): dom.Element =
@@ -30,16 +30,22 @@ private[panel] object Html:
 
   /** Swaps the children and puts focus back on the control that had it, if it is still there. */
   def replace(container: dom.Element, children: dom.Node*): Unit =
-    val focused = Option(dom.document.activeElement).flatMap(node => Option(node.getAttribute(KeyAttribute)))
+    val focused = Option(dom.document.activeElement)
+      .filter(container.contains)
+      .flatMap(node => Option(node.getAttribute(KeyAttribute)))
     container.replaceChildren(children*)
     focused.foreach { key =>
-      Option(container.querySelector(s"""[$KeyAttribute="${cssEscape(key)}"]""")).foreach {
-        case node: dom.HTMLElement => node.focus()
+      findByKey(container, key).foreach {
+        case node: dom.HTMLElement => node.focus(new dom.FocusOptions { preventScroll = true })
         case _                     => ()
       }
     }
 
-  private def cssEscape(value: String): String = value.replace("\\", "\\\\").replace("\"", "\\\"")
+  private def findByKey(container: dom.Element, key: String): Option[dom.Element] =
+    val candidates = container.querySelectorAll(s"[$KeyAttribute]")
+    (0 until candidates.length).iterator
+      .map(candidates.item)
+      .collectFirst { case element: dom.Element if element.getAttribute(KeyAttribute) == key => element }
 
 /** SVG builders. Shapes are decoration unless a caller gives them a role. */
 private[panel] object Svg:
@@ -68,7 +74,5 @@ private[panel] object Svg:
 
 private[panel] object Icons:
   val Thermometer: Seq[String] = Seq("M14 14.8V5a2 2 0 1 0-4 0v9.8a4 4 0 1 0 4 0Z", "M12 9v7")
-  val Droplet: Seq[String] = Seq("M12 3.5 6.8 10a6.2 6.2 0 1 0 10.4 0L12 3.5Z")
   val Battery: Seq[String] = Seq("M3.5 8h15v8h-15Z", "M21 11v2")
   val Close: Seq[String] = Seq("M6 6l12 12", "M18 6 6 18")
-  val Screen: Seq[String] = Seq("M3 5h18v11H3Z", "M8 20h8", "M12 16v4")

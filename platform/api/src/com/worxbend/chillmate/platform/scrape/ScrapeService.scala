@@ -30,17 +30,18 @@ final class ScrapeService(
   def scrape(hub: HubRecord, record: Option[ScrapeRecord => IdempotencyWrite]): ScrapeAttempt =
     val started = clock.instant()
     val fetched = gate.fetch(hub.id.value, hub.metricsUrl)
-    val times = ScrapeTimes(started, clock.instant(), clock.instant())
+    val finished = clock.instant()
+    val times = ScrapeTimes(started, finished, finished)
     remember(hub.id, fetched)
+    def store(capture: Either[ScrapeOutcome.Failed, Vector[GaugeSample]]): ScrapeAttempt =
+      ScrapeAttempt.Stored(commit(hub, times, capture, record))
     fetched match
       case HubFetch.Shed         => ScrapeAttempt.Shed
       case HubFetch.Open         => ScrapeAttempt.Open
-      case HubFetch.Text(text)   => ScrapeAttempt.Stored(commit(hub, times, parsed(text), record))
-      case HubFetch.Invalid      => ScrapeAttempt.Stored(commit(hub, times, Left(invalid), record))
-      case HubFetch.Status(code) =>
-        ScrapeAttempt.Stored(commit(hub, times, failed(ScrapeFailure.UpstreamStatus, Some(code)), record))
-      case HubFetch.Unavailable =>
-        ScrapeAttempt.Stored(commit(hub, times, failed(ScrapeFailure.UpstreamUnavailable, None), record))
+      case HubFetch.Text(text)   => store(parsed(text))
+      case HubFetch.Invalid      => store(Left(invalid))
+      case HubFetch.Status(code) => store(failed(ScrapeFailure.UpstreamStatus, Some(code)))
+      case HubFetch.Unavailable  => store(failed(ScrapeFailure.UpstreamUnavailable, None))
 
   private def parsed(text: String): Either[ScrapeOutcome.Failed, Vector[GaugeSample]] =
     parser.parse(text) match

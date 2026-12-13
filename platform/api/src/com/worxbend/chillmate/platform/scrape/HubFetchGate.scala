@@ -8,6 +8,9 @@ import wvlet.uni.control.cache.Cache
 import wvlet.uni.http.HttpException
 import wvlet.uni.http.HttpMaxRetryException
 
+import java.io.IOException
+import java.util.concurrent.TimeoutException
+
 /** Runs one hub fetch through that hub's limiter, breaker, and retry policy. */
 final class HubFetchGate(
     gates: Cache[String, HubGate],
@@ -22,8 +25,11 @@ final class HubFetchGate(
   private def pass(breaker: CircuitBreaker, metricsUrl: String): HubFetch =
     try breaker.run(attempt(metricsUrl))
     catch
-      case _: CircuitBreakerOpenException   => HubFetch.Open
-      case expired: Retry.MaxRetryException => exhausted(expired)
+      case _: CircuitBreakerOpenException       => HubFetch.Open
+      case expired: Retry.MaxRetryException     => failureOutcome(expired.getCause)
+      case http: HttpMaxRetryException          => HubFetch.Status(http.statusCode)
+      case http: HttpException                  => statusOrUnavailable(http)
+      case _: IOException | _: TimeoutException => HubFetch.Unavailable
 
   /** Breaker outside retry: an open circuit is not retried, and one exhausted run is one failure. */
   private def attempt(metricsUrl: String): HubFetch =
@@ -34,14 +40,16 @@ final class HubFetchGate(
         case ReadBody.Status(code) => HubFetch.Status(code)
     }
 
-  private def exhausted(expired: Retry.MaxRetryException): HubFetch =
-    expired.getCause match
+  private def failureOutcome(cause: Throwable): HubFetch =
+    cause match
       case http: HttpMaxRetryException => HubFetch.Status(http.statusCode)
-      case http: HttpException =>
-        http.statusCode match
-          case Some(code) => HubFetch.Status(code)
-          case None       => HubFetch.Unavailable
-      case _ => HubFetch.Unavailable
+      case http: HttpException         => statusOrUnavailable(http)
+      case _                           => HubFetch.Unavailable
+
+  private def statusOrUnavailable(http: HttpException): HubFetch =
+    http.statusCode match
+      case Some(code) => HubFetch.Status(code)
+      case None       => HubFetch.Unavailable
 
 object HubFetchGate:
   // shortcut: 5 of the last 10, 2 retries, 1/s burst 1, and 64 gates are chosen defaults.

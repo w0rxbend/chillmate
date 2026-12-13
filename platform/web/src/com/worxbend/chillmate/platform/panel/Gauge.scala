@@ -30,4 +30,5 @@ private[panel] object Gauge:
 private[panel] final case class GaugeScale(low: Double, high: Double, decimals: Int, minSpan: Double):
   /** Where value sits between low and high, from 0 to 1. */
   def fraction(value: Double): Double =
-    if high <= low then 0d else math.min(1d, math.max(0d, (value - low) / (high - low)))
+    if !value.isFinite || !low.isFinite || !high.isFinite || high <= low then 0d
+    else math.min(1d, math.max(0d, (value - low) / (high - low)))

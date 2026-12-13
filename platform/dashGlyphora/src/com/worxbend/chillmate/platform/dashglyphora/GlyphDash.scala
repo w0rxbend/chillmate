@@ -11,12 +11,16 @@ import io.worxbend.tui.runtime.Async
 import io.worxbend.tui.runtime.Signal
 import io.worxbend.tui.runtime.SignalEquality
 
+import java.util.concurrent.atomic.AtomicLong
+import scala.util.Using
+
 /** Full-screen dashboard. q quits. r reloads off the render thread.
   * https://worxbend.github.io/glyphora/getting-started/
   * import io.worxbend.tui.dsl.* is the documented application import.
   */
-class GlyphDash(load: () => DashView) extends TuiApp:
+final class GlyphDash(load: () => DashView) extends TuiApp:
   private val shown = Signal(DashView.Loading)(using SignalEquality.standard[DashView])
+  private val generation = new AtomicLong(0L)
 
   override def bindings: KeyBindings =
     KeyBindings(
@@ -34,15 +38,26 @@ class GlyphDash(load: () => DashView) extends TuiApp:
 
   /** ApiClient.load returns network failures as values, so a throwable here is a defect, not an outage. */
   private def reload(): Unit =
-    Async.runCatching(load()) {
-      case Right(next)  => shown.set(next)
-      case Left(defect) => shown.set(DashView.Failed(DashFailure.Defect(defect.getClass.getSimpleName)))
+    val token = generation.incrementAndGet()
+    Async.runCatching(loadIfCurrent(token)) { outcome =>
+      if generation.get() == token then
+        outcome match
+          case Right(Some(next)) => shown.set(next)
+          case Right(None)       => ()
+          case Left(defect)      => shown.set(DashView.Failed(DashFailure.Defect(defect.getClass.getSimpleName)))
     }
+
+  private def loadIfCurrent(token: Long): Option[DashView] =
+    if generation.get() == token then Some(load()) else None
 
 object GlyphDash:
   def main(args: Array[String]): Unit =
-    val app = GlyphDash(() => ApiClient.load(OriginChoice.pick(args)))
-    app.run() match
+    val origin = OriginChoice.pick(args)
+    val outcome = Using.resource(ApiClient.open()) { client =>
+      val app = GlyphDash(() => ApiClient.load(client, origin))
+      app.run()
+    }
+    outcome match
       case Left(error) =>
         System.err.println(s"glyphora: $error")
         sys.exit(1)

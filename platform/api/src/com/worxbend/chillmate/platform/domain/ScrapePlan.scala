@@ -33,6 +33,6 @@ object ScrapePlan:
         )
       }
     }
-    val created = groups.filter(_.origin == SensorOrigin.Created).map(_.sensor)
+    val created = groups.collect { case SensorGroup(sensor, SensorOrigin.Created, _) => sensor }
     val outcome = ScrapeOutcome.Succeeded(groups.size, samples.size)
     ScrapePlan(created, samples, ScrapeRecord.of(commit, outcome))

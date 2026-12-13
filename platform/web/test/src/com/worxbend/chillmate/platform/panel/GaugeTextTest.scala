@@ -16,6 +16,14 @@ object GaugeTextTest extends TestSuite:
     test("a number past the Long range keeps the double text") {
       assert(GaugeText.number(1e21) == "1e+21")
     }
+    test("2^63 does not saturate to Long.MaxValue while Long.MinValue stays exact") {
+      val twoTo63 = Long.MaxValue.toDouble
+      assert(GaugeText.number(twoTo63) == twoTo63.toString)
+      assert(GaugeText.number(twoTo63) != Long.MaxValue.toString)
+      assert(GaugeText.number(Long.MinValue.toDouble) == Long.MinValue.toString)
+      assert(GaugeText.number(Double.NaN) == "NaN")
+      assert(GaugeText.number(Double.PositiveInfinity) == "Infinity")
+    }
     test("each known metric keeps its label and unit") {
       val metrics = Vector(
         "mijia_temperature_celsius",
@@ -37,6 +45,9 @@ object GaugeTextTest extends TestSuite:
     }
     test("a value that rounds to zero drops the minus sign") {
       assert(GaugeText.value(Gauge.Temperature, -0.04) == "0.0")
+      assert(GaugeText.value(Gauge.Humidity, -0.4) == "0")
+      assert(GaugeText.value(Gauge.Temperature, -0.5) == "-0.5")
+      assert(GaugeText.value(Gauge.Humidity, -1.0) == "-1")
     }
     test("elapsed time reads in the largest whole unit") {
       val shown = Vector(30d, 125d, 7300d, 200000d).map(GaugeText.elapsed)

@@ -15,19 +15,37 @@ private[panel] final case class HomeSummary(
 
 private[panel] object HomeSummary:
   def of(rooms: Vector[Room], nowMillis: Double): HomeSummary =
-    val heard = rooms.filter(room => room.freshness(nowMillis) != Freshness.Silent)
-    val temperatures = valuesOf(heard, Gauge.Temperature)
-    HomeSummary(
-      mean(temperatures.map(_.value)),
-      mean(valuesOf(heard, Gauge.Humidity).map(_.value)),
-      temperatures.maxByOption(_.value),
-      temperatures.minByOption(_.value),
-      rooms.count(_.freshness(nowMillis).isLive),
-      rooms.length,
-    )
+    val acc = SummaryAcc()
+    rooms.foreach(acc.add(_, nowMillis))
+    acc.build(rooms.length)
 
-  private def valuesOf(rooms: Vector[Room], gauge: Gauge): Vector[RoomValue] =
-    rooms.flatMap(room => room.value(gauge).map(RoomValue(room, _)))
+  private final class SummaryAcc:
+    private var tempSum = 0d
+    private var tempCount = 0
+    private var humiditySum = 0d
+    private var humidityCount = 0
+    private var warmest = Option.empty[RoomValue]
+    private var coolest = Option.empty[RoomValue]
+    private var live = 0
 
-  private def mean(values: Vector[Double]): Option[Double] =
-    Option.when(values.nonEmpty)(values.sum / values.length)
+    def add(room: Room, nowMillis: Double): Unit =
+      val freshness = room.freshness(nowMillis)
+      if freshness.isLive then live += 1
+      if freshness != Freshness.Silent then
+        room.value(Gauge.Temperature).foreach(recordTemperature(room, _))
+        room.value(Gauge.Humidity).foreach(recordHumidity)
+
+    def build(total: Int): HomeSummary =
+      HomeSummary(mean(tempSum, tempCount), mean(humiditySum, humidityCount), warmest, coolest, live, total)
+
+    private def recordTemperature(room: Room, temperature: Double): Unit =
+      tempSum += temperature
+      tempCount += 1
+      if warmest.forall(temperature > _.value) then warmest = Some(RoomValue(room, temperature))
+      if coolest.forall(temperature < _.value) then coolest = Some(RoomValue(room, temperature))
+
+    private def recordHumidity(humidity: Double): Unit =
+      humiditySum += humidity
+      humidityCount += 1
+
+    private def mean(sum: Double, count: Int): Option[Double] = Option.when(count > 0)(sum / count)

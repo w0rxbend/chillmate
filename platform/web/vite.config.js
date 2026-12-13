@@ -17,7 +17,7 @@ export default {
         bypass: (req) => (req.method === "GET" ? undefined : false),
       },
     },
-    fs: { allow: [".."] },
+    fs: { allow: [".", "../out/web/fastLinkJS.dest"] },
   },
   build: { rollupOptions: { input: { dash: page("index.html"), tv: page("tv.html") } } },
 }

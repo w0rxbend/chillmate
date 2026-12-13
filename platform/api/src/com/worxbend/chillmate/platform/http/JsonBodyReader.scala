@@ -2,10 +2,12 @@ package com.worxbend.chillmate.platform.http
 
 import com.worxbend.chillmate.platform.text.StrictUtf8
 
+import java.util.Locale
 import wvlet.uni.http.ContentType
 import wvlet.uni.http.Request
 import wvlet.uni.http.Response
 import wvlet.uni.json.JSON
+import wvlet.uni.json.JSON.JSONArray
 import wvlet.uni.json.JSON.JSONObject
 import wvlet.uni.json.JSON.JSONString
 import wvlet.uni.json.JSON.JSONValue
@@ -14,6 +16,11 @@ import wvlet.uni.json.JSONParseException
 /** Request body rules: a small UTF-8 JSON object sent as application/json. */
 object JsonBodyReader:
   val MaxRequestBodyBytes: Int = 4096
+
+  private[http] enum FieldValue:
+    case Missing
+    case Invalid
+    case Text(value: String)
 
   def jsonObject(request: Request, requestId: String): Either[Response, Seq[(String, JSONValue)]] =
     val bytes = request.content.toContentBytes
@@ -29,21 +36,50 @@ object JsonBodyReader:
     if request.content.toContentBytes.isEmpty then Right(Seq.empty) else jsonObject(request, requestId)
 
   def rejectUnknown(fields: Seq[(String, JSONValue)], allowed: Set[String], requestId: String): Either[Response, Unit] =
-    fields.map(_._1).find(name => !allowed.contains(name)) match
+    fields.collectFirst { case (name, _) if !allowed.contains(name) => name } match
       case Some(name) =>
         val detail = "Unknown field."
-        Left(Problems.invalid(requestId, detail, Problems.pointer(detail, s"#/$name")))
+        Left(Problems.invalid(requestId, detail, Problems.pointer(detail, jsonPointer(name))))
       case None => Right(())
 
   def stringField(fields: Seq[(String, JSONValue)], name: String): Option[String] =
     fields.collectFirst { case (key, JSONString(value)) if key == name => value }
 
+  private[http] def stringFieldValue(fields: Seq[(String, JSONValue)], name: String): FieldValue =
+    fields.collectFirst { case (key, value) if key == name => value } match
+      case None                    => FieldValue.Missing
+      case Some(JSONString(value)) => FieldValue.Text(value)
+      case Some(_)                 => FieldValue.Invalid
+
   private def parseObject(text: String, requestId: String): Either[Response, Seq[(String, JSONValue)]] =
     try
       JSON.parse(text) match
-        case JSONObject(fields) => Right(fields)
-        case _                  => Left(invalidBody(requestId, "The request body must be a JSON object."))
+        case JSONObject(fields) =>
+          firstDuplicateKey(fields) match
+            case Some(name) =>
+              val detail = "Duplicate field."
+              Left(Problems.invalid(requestId, detail, Problems.pointer(detail, jsonPointer(name))))
+            case None if fields.exists { case (_, value) => hasDuplicateKeys(value) } =>
+              Left(invalidBody(requestId, "The request body must not contain duplicate keys."))
+            case None => Right(fields)
+        case _ => Left(invalidBody(requestId, "The request body must be a JSON object."))
     catch case _: JSONParseException => Left(invalidBody(requestId, "The request body is not valid JSON."))
+
+  private def firstDuplicateKey(fields: Seq[(String, JSONValue)]): Option[String] =
+    val seen = scala.collection.mutable.HashSet.empty[String]
+    fields.collectFirst { case (key, _) if !seen.add(key) => key }
+
+  private def hasDuplicateKeys(value: JSONValue): Boolean =
+    value match
+      case JSONObject(fields) =>
+        val seen = scala.collection.mutable.HashSet.empty[String]
+        fields.exists { case (key, child) => !seen.add(key) || hasDuplicateKeys(child) }
+      case JSONArray(values) => values.exists(hasDuplicateKeys)
+      case _                 => false
+
+  private def jsonPointer(field: String): String =
+    val escaped = field.replace("~", "~0").replace("/", "~1")
+    s"#/$escaped"
 
   private def invalidBody(requestId: String, detail: String): Response =
     Problems.invalid(requestId, detail, Vector.empty)
@@ -52,6 +88,7 @@ object JsonBodyReader:
     request.header("Content-Type").orElse(request.contentType.map(ContentType.value)) match
       case None => false
       case Some(header) =>
-        val parts = header.split(";").map(_.trim.toLowerCase).toVector
-        parts.headOption.contains("application/json") &&
-        (parts.length == 1 || (parts.length == 2 && parts(1) == "charset=utf-8"))
+        header.split(";", -1).toSeq.map(_.trim.toLowerCase(Locale.ROOT)) match
+          case Seq("application/json")                    => true
+          case Seq("application/json", "charset=utf-8") => true
+          case _                                        => false

@@ -3,8 +3,10 @@ package com.worxbend.chillmate.platform.scrape
 import wvlet.uni.control.BackgroundTask
 import wvlet.uni.control.Fiber
 import wvlet.uni.control.TaskContext
+import wvlet.uni.log.LogSupport
 
 import scala.annotation.tailrec
+import scala.util.control.NonFatal
 
 /** Periodic scrape. Cancel is a flag plus an interrupt of the wait, polled in short slices. */
 final class HubScrapeLoop(
@@ -12,7 +14,12 @@ final class HubScrapeLoop(
     sliceMillis: Long,
     maxConcurrency: Int,
     scrape: HubTarget => Unit,
-):
+) extends LogSupport:
+  require(
+    periodMillis >= 0L && sliceMillis > 0L && maxConcurrency > 0,
+    s"Invalid HubScrapeLoop configuration: periodMillis=$periodMillis, sliceMillis=$sliceMillis, maxConcurrency=$maxConcurrency",
+  )
+
   def start(hubs: () => Seq[HubTarget]): BackgroundTask[Unit, Int] =
     BackgroundTask.start[Unit, Int] { ctx =>
       val worker = Thread.currentThread()
@@ -23,14 +30,38 @@ final class HubScrapeLoop(
   @tailrec
   private def pass(ctx: TaskContext[Int], hubs: () => Seq[HubTarget]): Unit =
     if ctx.isCancelled then ()
-    else
-      val outcomes = Fiber.parMap(hubs().toList, maxConcurrency)(one(ctx))
-      ctx.reportProgress(outcomes.size)
-      if waitPeriod(ctx, periodMillis) then pass(ctx, hubs) else ()
+    else if runPass(ctx, hubs) && waitPeriod(ctx, periodMillis) then pass(ctx, hubs)
+    else ()
+
+  private def runPass(ctx: TaskContext[Int], hubs: () => Seq[HubTarget]): Boolean =
+    loadTargets(hubs) match
+      case None => !ctx.isCancelled
+      case Some(targets) =>
+        try
+          val outcomes = Fiber.parMap(targets, maxConcurrency)(one(ctx))
+          if !ctx.isCancelled then
+            ctx.reportProgress(outcomes.size)
+            true
+          else false
+        catch
+          case _: InterruptedException =>
+            if !ctx.isCancelled then Thread.currentThread().interrupt()
+            false
+
+  private def loadTargets(hubs: () => Seq[HubTarget]): Option[List[HubTarget]] =
+    try Some(hubs().toList)
+    catch
+      case NonFatal(failure) =>
+        warn("Failed to list hubs for scrape pass.", failure)
+        None
 
   private def one(ctx: TaskContext[Int])(target: HubTarget): Unit =
-    if ctx.isCancelled then throw new InterruptedException("scrape cancelled")
-    else scrape(target)
+    if ctx.isCancelled then ()
+    else
+      try scrape(target)
+      catch
+        case NonFatal(failure) =>
+          warn(s"Scrape failed for hub ${target.hubId}.", failure)
 
   @tailrec
   private def waitPeriod(ctx: TaskContext[Int], left: Long): Boolean =

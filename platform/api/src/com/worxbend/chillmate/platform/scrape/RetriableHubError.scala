@@ -9,6 +9,7 @@ import wvlet.uni.http.HttpMaxRetryException
 import java.io.EOFException
 import java.io.IOException
 import java.util.concurrent.TimeoutException
+import scala.util.control.NonFatal
 
 /** 410 is not retried. EOF, timeout, and other non-status failures follow HttpExceptionClassifier.
   * https://wvlet.org/uni/http/retry#exception-classification
@@ -37,8 +38,8 @@ object RetriableHubError:
     HttpExceptionClassifier.classifyExecutionFailure(error).isRetryable
 
   def classify: PartialFunction[Throwable, ResultClass.Failed] =
-    case error if isRetriable(error) => ResultClass.retryableFailure(error)
-    case error                     => ResultClass.nonRetryableFailure(error)
+    case NonFatal(error) if isRetriable(error) => ResultClass.retryableFailure(error)
+    case NonFatal(error)                       => ResultClass.nonRetryableFailure(error)
 
   def policy(maxRetry: Int, initialMillis: Int, maxMillis: Int): Retry.RetryContext =
     Retry

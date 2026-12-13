@@ -10,32 +10,270 @@ import wvlet.uni.cli.TerminalIO
 import wvlet.uni.cli.TerminalSize
 import wvlet.uni.cli.term.TerminalConfig
 import wvlet.uni.cli.term.TerminalEmulator
+import wvlet.uni.rx.Cancelable
+import wvlet.uni.rx.Rx
 import wvlet.uni.test.UniTest
 
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import scala.jdk.CollectionConverters.*
 
 class DashSessionTest extends UniTest:
   test("a tty screen shows the gauge and r reloads") {
     val loads = new AtomicInteger
-    val io = TerminalIO.inMemory(Seq("r".getBytes, "q".getBytes), TerminalSize(80, 24), true)
-    DashSession.run(io, () => DashSessionTest.view(loads.incrementAndGet()), identity)
+    val io = TerminalIO.inMemory(
+      Seq("r".getBytes(StandardCharsets.UTF_8), "q".getBytes(StandardCharsets.UTF_8)),
+      TerminalSize(80, 24),
+      true
+    )
+    DashSession.run(io, () => DashSessionTest.view(loads.incrementAndGet()), DashSessionTest.boldTitle)
+    assert(io.output.contains("\u001b[1mchillmate\u001b[0m"))
     val term = TerminalEmulator(TerminalConfig().withSize(80, 24))
     term.write(io.output)
     val shown = term.screen.text
+    assert(shown.contains("chillmate"))
+    assert(shown.contains("hall-2"))
+    assert(!shown.contains("hall-1"))
     assert(shown.contains("living-room"))
     assert(shown.contains("23.4"))
-    assert(shown.contains("q quit"))
+    assert(shown.contains("q quit    r reload"))
     assert(loads.get() == 2)
   }
 
-  test("a pipe prints one plain frame") {
+  test("Ctrl-C and Ctrl-D quit a tty session") {
+    Seq(Array[Byte](3), Array[Byte](4)).foreach { keyByte =>
+      val loads = new AtomicInteger
+      val io = TerminalIO.inMemory(
+        Seq(keyByte, "r".getBytes(StandardCharsets.UTF_8)),
+        TerminalSize(80, 24),
+        true
+      )
+      DashSession.run(io, () => DashSessionTest.view(loads.incrementAndGet()), DashSessionTest.boldTitle)
+      assert(loads.get() == 1)
+      assert(io.output.contains("\u001b[?25l"))
+      assert(io.output.contains("\u001b[?25h"))
+    }
+  }
+
+  test("uppercase Q quits and uppercase R reloads") {
+    val quitLoads = new AtomicInteger
+    val quitIo = TerminalIO.inMemory(
+      Seq("Q".getBytes(StandardCharsets.UTF_8), "r".getBytes(StandardCharsets.UTF_8)),
+      TerminalSize(80, 24),
+      true
+    )
+    DashSession.run(quitIo, () => DashSessionTest.view(quitLoads.incrementAndGet()), DashSessionTest.boldTitle)
+    assert(quitLoads.get() == 1)
+
+    val reloadLoads = new AtomicInteger
+    val reloadIo = TerminalIO.inMemory(
+      Seq("R".getBytes(StandardCharsets.UTF_8), "Q".getBytes(StandardCharsets.UTF_8)),
+      TerminalSize(80, 24),
+      true
+    )
+    DashSession.run(reloadIo, () => DashSessionTest.view(reloadLoads.incrementAndGet()), DashSessionTest.boldTitle)
+    val term = TerminalEmulator(TerminalConfig().withSize(80, 24))
+    term.write(reloadIo.output)
+    val shown = term.screen.text
+    assert(reloadLoads.get() == 2)
+    assert(shown.contains("hall-2"))
+    assert(!shown.contains("hall-1"))
+  }
+
+  test("unknown keys do not reload or quit") {
+    val loads = new AtomicInteger
+    val io = TerminalIO.inMemory(
+      Seq(
+        "x".getBytes(StandardCharsets.UTF_8),
+        " ".getBytes(StandardCharsets.UTF_8),
+        "\u001b[A".getBytes(StandardCharsets.UTF_8),
+        "r".getBytes(StandardCharsets.UTF_8),
+        "q".getBytes(StandardCharsets.UTF_8)
+      ),
+      TerminalSize(80, 24),
+      true
+    )
+    DashSession.run(io, () => DashSessionTest.view(loads.incrementAndGet()), DashSessionTest.boldTitle)
+    val term = TerminalEmulator(TerminalConfig().withSize(80, 24))
+    term.write(io.output)
+    val shown = term.screen.text
+    assert(loads.get() == 2)
+    assert(shown.contains("hall-2"))
+    assert(!shown.contains("hall-1"))
+  }
+
+  test("EOF exits a tty session cleanly and restores the cursor") {
+    val emptyChunkLoads = new AtomicInteger
+    val emptyChunkIo = TerminalIO.inMemory(
+      Seq(Array.emptyByteArray, "r".getBytes(StandardCharsets.UTF_8)),
+      TerminalSize(80, 24),
+      true
+    )
+    DashSession.run(
+      emptyChunkIo,
+      () => DashSessionTest.view(emptyChunkLoads.incrementAndGet()),
+      DashSessionTest.boldTitle
+    )
+    assert(emptyChunkLoads.get() == 1)
+    assert(emptyChunkIo.output.contains("\u001b[?25h"))
+
+    val noInputLoads = new AtomicInteger
+    val noInputIo = TerminalIO.inMemory(Seq.empty, TerminalSize(80, 24), true)
+    DashSession.run(
+      noInputIo,
+      () => DashSessionTest.view(noInputLoads.incrementAndGet()),
+      DashSessionTest.boldTitle
+    )
+    assert(noInputLoads.get() == 1)
+    assert(noInputIo.output.contains("\u001b[?25h"))
+  }
+
+  test("ClearHome is emitted outside tintFirst") {
+    val tinted = new AtomicReference[String]("")
+    val io = TerminalIO.inMemory(Seq("q".getBytes(StandardCharsets.UTF_8)), TerminalSize(80, 24), true)
+    DashSession.run(
+      io,
+      () => DashSessionTest.view(1),
+      line =>
+        tinted.set(line)
+        s"<T>$line</T>"
+    )
+    assert(tinted.get() == "chillmate")
+    assert(io.output.contains("\u001b[2J\u001b[H<T>chillmate</T>\n"))
+  }
+
+  test("a pipe prints one plain frame ending with a newline") {
     val io = TerminalIO.inMemory(Seq.empty, TerminalSize(80, 24), false)
     DashSession.run(io, () => DashSessionTest.view(1), identity)
     assert(io.output.contains("living-room"))
     assert(!io.output.contains("\u001b[2J"))
+    assert(io.output.endsWith("\n"))
+  }
+
+  test("a defect in load renders as a defect view in tty and pipe modes and tty recovers on reload") {
+    val expected = "The dashboard failed with IllegalStateException."
+
+    val pipeIo = TerminalIO.inMemory(Seq.empty, TerminalSize(80, 24), false)
+    DashSession.run(pipeIo, () => throw IllegalStateException("boom"), identity)
+    assert(pipeIo.output.contains(expected))
+
+    val loads = new AtomicInteger
+    val ttyIo = TerminalIO.inMemory(
+      Seq("r".getBytes(StandardCharsets.UTF_8), "q".getBytes(StandardCharsets.UTF_8)),
+      TerminalSize(80, 24),
+      true
+    )
+    DashSession.run(
+      ttyIo,
+      () =>
+        if loads.incrementAndGet() == 1 then throw IllegalStateException("boom")
+        else DashSessionTest.view(2),
+      DashSessionTest.boldTitle
+    )
+    assert(ttyIo.output.contains(expected))
+    val term = TerminalEmulator(TerminalConfig().withSize(80, 24))
+    term.write(ttyIo.output)
+    val shown = term.screen.text
+    assert(shown.contains("hall-2"))
+    assert(!shown.contains(expected))
+  }
+
+  test("ShowCursor and exitRawMode are restored when load throws a NonFatal or fatal error") {
+    val nonFatalEvents = new CopyOnWriteArrayList[String]()
+    val nonFatalIo = DashSessionTest.recordingTty(
+      nonFatalEvents,
+      Seq("q".getBytes(StandardCharsets.UTF_8))
+    )
+    DashSession.run(nonFatalIo, () => throw IllegalStateException("non-fatal boom"), DashSessionTest.boldTitle)
+    val nfTrace = nonFatalEvents.asScala.toVector
+    assert(nfTrace.contains("enterRawMode"))
+    assert(nfTrace.contains("showCursor"))
+    assert(nfTrace.contains("exitRawMode"))
+    assert(nfTrace.indexOf("showCursor") < nfTrace.indexOf("exitRawMode"))
+
+    val fatalEvents = new CopyOnWriteArrayList[String]()
+    val fatalIo = DashSessionTest.recordingTty(fatalEvents, Seq.empty)
+    val fatal = new LinkageError("fatal load failure")
+    val thrown =
+      try
+        DashSession.run(fatalIo, () => throw fatal, DashSessionTest.boldTitle)
+        None
+      catch case e: Throwable => Some(e)
+    assert(thrown.contains(fatal))
+    val fatalTrace = fatalEvents.asScala.toVector
+    assert(fatalTrace.contains("enterRawMode"))
+    assert(fatalTrace.contains("showCursor"))
+    assert(fatalTrace.contains("exitRawMode"))
+    assert(fatalTrace.indexOf("showCursor") < fatalTrace.indexOf("exitRawMode"))
+  }
+
+  test("exitRawMode still runs when ShowCursor write fails and suppresses cleanup errors onto primary") {
+    val exitedRaw = new AtomicBoolean(false)
+    val flushedAfterExit = new AtomicBoolean(false)
+    val primary = new IllegalStateException("input boom")
+    val showCursorErr = new IOException("show cursor failed")
+    val exitErr = new IOException("exit raw failed")
+    val flushErr = new IOException("flush failed")
+
+    val io = new TerminalIO:
+      private var inCleanup = false
+      override def isTTY: Boolean = true
+      override def size: TerminalSize = TerminalSize(80, 24)
+      override def enterRawMode(): Unit = ()
+      override def exitRawMode(): Unit =
+        exitedRaw.set(true)
+        throw exitErr
+      override def write(text: String): Unit =
+        if text == "\u001b[?25h" then
+          inCleanup = true
+          throw showCursorErr
+      override def flush(): Unit =
+        if inCleanup then
+          flushedAfterExit.set(true)
+          throw flushErr
+      override def readInput(onBytes: Array[Byte] => Boolean): Rx[Unit] =
+        Rx.single {
+          throw primary
+        }
+      override def onInterrupt(handler: () => Unit): Cancelable = Cancelable.empty
+
+    val thrown =
+      try
+        DashSession.run(io, () => DashSessionTest.view(1), identity)
+        None
+      catch case e: Throwable => Some(e)
+
+    assert(thrown.contains(primary))
+    assert(exitedRaw.get())
+    assert(flushedAfterExit.get())
+    assert(primary.getSuppressed.toVector == Vector(showCursorErr, exitErr, flushErr))
   }
 
 object DashSessionTest:
+  def boldTitle(line: String): String = s"\u001b[1m$line\u001b[0m"
+
+  def recordingTty(events: CopyOnWriteArrayList[String], inputs: Seq[Array[Byte]]): TerminalIO =
+    new TerminalIO:
+      override def isTTY: Boolean = true
+      override def size: TerminalSize = TerminalSize(80, 24)
+      override def enterRawMode(): Unit = events.add("enterRawMode")
+      override def exitRawMode(): Unit = events.add("exitRawMode")
+      override def write(text: String): Unit =
+        if text == "\u001b[?25h" then events.add("showCursor")
+        else if text == "\u001b[?25l" then events.add("hideCursor")
+      override def flush(): Unit = events.add("flush")
+      override def readInput(onBytes: Array[Byte] => Boolean): Rx[Unit] =
+        Rx.single {
+          val iter = inputs.iterator
+          var keepGoing = true
+          while iter.hasNext && keepGoing do keepGoing = onBytes(iter.next())
+        }
+      override def onInterrupt(handler: () => Unit): Cancelable = Cancelable.empty
+
   def view(generation: Int): DashView =
     val gauge = GaugeReading("mijia_temperature_celsius", "23.4")
     val card = SensorCard("living-room", "A4:C1:38:02:83:F4", Vector(gauge))

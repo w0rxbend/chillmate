@@ -3,6 +3,8 @@ package com.worxbend.chillmate.platform.store
 object SqlText:
   val findHub: String = "SELECT hub_id, metrics_url, create_time, update_time FROM hub WHERE hub_id = ?"
 
+  val lockHub: String = "SELECT hub_id, metrics_url, create_time, update_time FROM hub WHERE hub_id = ? FOR UPDATE"
+
   val listHubs: String =
     """SELECT hub_id, metrics_url, create_time, update_time
       |FROM hub
@@ -12,7 +14,8 @@ object SqlText:
 
   val insertHub: String =
     """INSERT INTO hub (hub_id, metrics_url, create_time, update_time)
-      |VALUES (?, ?, ?, ?)""".stripMargin
+      |VALUES (?, ?, ?, ?)
+      |ON CONFLICT (hub_id) DO NOTHING""".stripMargin
 
   val updateMetricsUrl: String = "UPDATE hub SET metrics_url = ?, update_time = ? WHERE hub_id = ?"
 
@@ -67,6 +70,13 @@ object SqlText:
       |WHERE hub_id = ? AND sensor_id = ?
       |ORDER BY metric, observed_at DESC, sample_id DESC""".stripMargin
 
+  val latestSamplesForHub: String =
+    """SELECT DISTINCT ON (sensor_id, metric)
+      |       observed_at, sample_id, metric, value, scrape_id, sensor_id
+      |FROM sample
+      |WHERE hub_id = ? AND sensor_id = ANY(?)
+      |ORDER BY sensor_id, metric, observed_at DESC, sample_id DESC""".stripMargin
+
   val insertSample: String =
     """INSERT INTO sample (observed_at, hub_id, sensor_id, sample_id, metric, value, scrape_id)
       |VALUES (?, ?, ?, ?, ?, ?, ?)""".stripMargin
@@ -102,7 +112,8 @@ object SqlText:
   val insertKey: String =
     """INSERT INTO idempotency_key (
       |  key_value, method, path, raw_query, body_sha256, http_status, content_type, response_body, received_at
-      |) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?)""".stripMargin
+      |) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
+      |ON CONFLICT (key_value) DO NOTHING""".stripMargin
 
   val completeKey: String =
     "UPDATE idempotency_key SET http_status = ?, content_type = ?, response_body = ? WHERE key_value = ?"
