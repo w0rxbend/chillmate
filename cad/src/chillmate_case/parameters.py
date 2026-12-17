@@ -346,7 +346,7 @@ class BoardParameters:
             raise ValueError("module_overhang must be shorter than module_length")
         if self.usb_overhang.value >= self.usb_socket_depth.value:
             raise ValueError("usb_overhang must be smaller than usb_socket_depth")
-        if not (self._antenna_plug_is_on_pcb or self._antenna_plug_is_on_module):
+        if not (self._antenna_plug_is_on_pcb or self.antenna_plug_is_on_module):
             raise ValueError("the antenna plug centre must lie on the PCB or on the module")
 
     @property
@@ -361,7 +361,8 @@ class BoardParameters:
         )
 
     @property
-    def _antenna_plug_is_on_module(self) -> bool:
+    def antenna_plug_is_on_module(self) -> bool:
+        """The plug centre lies on the module: across its width and along its on-board length."""
         module_on_board = self.module_length.value - self.module_overhang.value
         return (
             self._antenna_plug_off_center <= self.module_width.value / 2

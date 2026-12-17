@@ -41,6 +41,7 @@ from chillmate_case.validation import (
 SAMPLED_MOVES = (
     ("board.pcb_length", -1),
     ("board.pcb_length", 1),
+    ("board.antenna_plug_from_end", 1),
     ("antenna.sleeve_diameter", 1),
 )
 
@@ -103,11 +104,8 @@ def test_report_lists_every_gate_and_admits_what_is_unmeasured(report):
     dimensions = hardware_dimensions(HubParameters())
     gates = {entry["gate"]: entry for entry in report["gates"]}
     assert list(gates) == list(range(1, 12))
-    assert all(gates[number]["passed"] for number in (*range(1, 9), 10, 11))
-    # Every board dimension at its high end at once: the board meets the antenna.
-    assert gates[9]["passed"] is False
-    assert "board_high" in gates[9]["error"]
-    assert report["valid"] is False
+    assert {number: gate.get("error") for number, gate in gates.items() if not gate["passed"]} == {}
+    assert report["valid"] is True
     assert report["unmeasured_hardware"] == list(dimensions)
     count = len(dimensions)
     assert f"{count} of {count} hardware dimensions are not measured" in report["scope"]
@@ -144,12 +142,10 @@ def test_gate_9_rebuilds_both_ends_of_every_hardware_group(report):
     variants = report["gates"][8]["measured"]["groups"]
     groups, limits = ("board", "antenna", "usb_plug"), ("low", "high")
     assert set(variants) == {f"{group}_{limit}" for group in groups for limit in limits}
-    board_high = variants["board_high"]
-    assert board_high["passed"] is False
-    assert "board/antenna: the solids intersect" in board_high["error"]
-    assert "antenna:" in board_high["error"] and "lies behind fitted parts" in board_high["error"]
-    others = (outcome for name, outcome in variants.items() if name != "board_high")
-    assert all(outcome["passed"] for outcome in others)
+    # board_high puts the plug 7.46 mm in from the PCB edge: its cable leaves over the module.
+    assert {name: outcome.get("error") for name, outcome in variants.items()} == {
+        name: None for name in variants
+    }
     assert "side_mm" in variants["antenna_low"] and "height_mm" in variants["antenna_low"]
 
 

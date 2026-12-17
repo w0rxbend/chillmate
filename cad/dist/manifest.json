@@ -50,10 +50,10 @@
   },
   "metadata": {
     "project_version": "0.1.0",
-    "source_sha256": "f021bc0ab63054d23ee1ae28aa93ab80cffa165fa79e444cc990937558aa64d1",
+    "source_sha256": "a10d7773203531af8a7c8d784980227ad21179e6f5d5860593d7417c612e776e",
     "python_version": "3.12.16",
     "build123d_version": "0.11.1",
-    "validation": "nominal gates 1-8, 10 and 11 passed; gate 9 fails at board_high, board.antenna_plug_from_end_high; 36 hardware dimensions are not measured",
+    "validation": "all gates passed; 36 hardware dimensions are not measured",
     "unmeasured_hardware": [
       "board.pcb_length",
       "board.pcb_width",
@@ -439,8 +439,8 @@
     },
     {
       "path": "step/chillmate-hub.step",
-      "bytes": 690066,
-      "sha256": "f3069f2baff14bce3fda4262d69d1723e766ea6a53a03143c64481b4f500668c"
+      "bytes": 702692,
+      "sha256": "95d7b38fc2c14582466c4b8199e56a30c7f51991951ef64132f5a57fa1366320"
     },
     {
       "path": "step/shell.step",

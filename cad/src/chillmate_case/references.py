@@ -24,7 +24,7 @@ from build123d import (
     sweep,
 )
 
-from ._shapes import box, centered, fuse
+from ._shapes import OVERCUT, box, centered, fuse
 from .layout import CableRoute
 from .parameters import AntennaParameters, BoardParameters, UsbPlugParameters
 
@@ -51,10 +51,15 @@ def build_board(board: BoardParameters) -> Part:
     the plastic strip and all pins. Everything else on the component face is one
     slab component_height tall over the whole PCB. The module is a block up to
     the PCB edge plus its thin overhanging end. The antenna plug is a box with
-    the cable leaving toward +Z.
+    the cable leaving toward +Z. A plug on the module sits on bare module PCB
+    outside the shield can, so across the module, from the back of the plug to
+    the PCB edge, the board is only that PCB: no can and no slab in the cable's way.
     """
-    solids = [*_pcb_with_headers(board), *_usb_sockets(board), *_module(board)]
-    return fuse("board", [*solids, _antenna_plug(board)])
+    envelope = fuse("board", [*_pcb_with_headers(board), *_usb_sockets(board), *_module(board)])
+    lane = _socket_lane(board)
+    if lane is not None:
+        envelope -= lane
+    return fuse("board", [envelope, _antenna_plug(board)])
 
 
 def build_antenna(antenna: AntennaParameters, route: CableRoute) -> Part:
@@ -145,6 +150,25 @@ def _module(board: BoardParameters) -> list[Part]:
         overhang_top = board.module_pcb_thickness.value
         blocks.append(box(across, (0, overhang_top), (pcb_end, board.overall_length)))
     return blocks
+
+
+def _socket_lane(board: BoardParameters) -> Part | None:
+    """What to cut above the module PCB, across the module, from the plug back to the PCB edge.
+
+    None if the plug is not on the module or starts past the PCB edge, where the
+    module is thin already. The cut starts no nearer the USB end than the module.
+    """
+    pcb_end = board.pcb_length.value
+    plug_back = pcb_end - board.antenna_plug_from_end.value - board.antenna_plug_width.value / 2
+    start = max(plug_back, board.overall_length - board.module_length.value)
+    if not board.antenna_plug_is_on_module or start >= pcb_end:
+        return None
+    top = max(board.component_height.value, board.module_height.value) + OVERCUT
+    return box(
+        centered(0, board.module_width.value),
+        (board.module_pcb_thickness.value, top),
+        (start, pcb_end + OVERCUT),
+    )
 
 
 def _antenna_plug(board: BoardParameters) -> Part:

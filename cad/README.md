@@ -42,10 +42,8 @@ and cradle 12.91, PCB 57.15, socket gap 0.4, back wall 3.0. `validate` prints
 this split as `size_mm`.
 
 Over the tolerance ends the side stays between 79.0 and 85.5 mm and the height
-between 18.11 and 20.21 mm. That range is layout only. The high end of every
-board dimension at once does not pass the gates: the board and the antenna
-intersect, and part of the antenna sits behind the board. `validate` fails
-on that corner. The other five group corners pass.
+between 18.11 and 20.21 mm. That range is layout only. All six group
+corners and all 64 single moves pass the gates.
 
 ## Commands
 
@@ -254,6 +252,12 @@ component face down, so its own X axis points to -X in the device: the native
 device. The drawn cable is in the COM socket. Each docstring in
 `references.py` lists what the solid leaves out.
 
+The antenna plug is assumed to sit on bare module PCB, outside the shield can.
+Across the module, from the back of the plug to the PCB edge, the board envelope
+is only the module PCB, so the cable leaves the plug over it. Before this, the
+plug 7.46 mm in from the PCB edge (the high end of
+`board.antenna_plug_from_end`) put the cable inside the can and failed gate 9.
+
 ## Development checks
 
 Run one at a time.
@@ -266,9 +270,9 @@ uv run --frozen pytest
 uv run --frozen chillmate-case validate
 ```
 
-`pytest` builds the nominal model and the six tolerance-group models. The
-nominal gates pass. The high board corner fails, as above. It runs three
-single moves of gate 9. `validate` runs every dimension that has a tolerance.
+`pytest` builds the nominal model and the six tolerance-group models. Every
+gate passes on each. It runs four single moves of gate 9. `validate` runs
+every dimension that has a tolerance.
 `uv.lock` fixes the dependency versions.
 
 ## See also

@@ -93,6 +93,29 @@ def test_antenna_plug_measured_from_the_left_edge_lands_at_positive_x():
     assert not solid.is_inside((-plug_x, above_other_parts, plug_z))
 
 
+def test_cable_leaves_a_plug_on_the_module_over_bare_module_pcb():
+    # The high end of antenna_plug_from_end: the crimp ends 3.46 mm before the PCB edge.
+    board = with_value(BoardParameters(), "antenna_plug_from_end", 7.46)
+    assert board.antenna_plug_is_on_module
+    solid = build_board(board)
+    plug_x = board.pcb_width.value / 2 - board.antenna_plug_from_left_edge.value
+    plug_z = board.pcb_length.value - board.antenna_plug_from_end.value
+    in_front_z = (plug_z + board.antenna_plug_length.value + board.pcb_length.value) / 2
+    behind_z = plug_z - board.antenna_plug_width.value
+    cable_y = (board.module_pcb_thickness.value + board.antenna_plug_height.value) / 2
+    assert not solid.is_inside((plug_x, cable_y, in_front_z))
+    assert solid.is_inside((plug_x, board.module_pcb_thickness.value / 2, in_front_z))
+    assert solid.is_inside((plug_x, cable_y, behind_z))
+
+
+def test_a_plug_beside_the_module_leaves_the_module_whole():
+    board = with_value(BoardParameters(), "antenna_plug_from_end", 7.46)
+    board = with_value(board, "antenna_plug_from_left_edge", 2.0)
+    assert not board.antenna_plug_is_on_module
+    solid = build_board(board)
+    assert solid.is_inside((0.0, board.module_height.value / 2, board.pcb_length.value - 1.0))
+
+
 def test_usb_sockets_sit_one_pitch_apart_at_the_usb_end():
     board = with_value(BoardParameters(), "usb_socket_height", 3.26)
     board = with_value(board, "usb_overhang", 1.0)

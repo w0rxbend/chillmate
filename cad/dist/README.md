@@ -2,7 +2,7 @@
 
 Published STEP and STL files for the case, plus `manifest.json`.
 
-These files are tracked. `uv run --frozen chillmate-case export` runs `validate` first. `validate` fails the high PCB and antenna corner, and a failed export writes nothing. A fresh export does not refresh this directory while that check fails.
+These files are tracked. `uv run --frozen chillmate-case export` runs `validate` first, and a failed export writes nothing. Every gate passes, so `export` refreshes this directory.
 
 The case is a design proposal. It is not printed. Hardware dimensions are not measured. Reference solids are not written as STL.
 
