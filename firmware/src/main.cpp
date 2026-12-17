@@ -48,6 +48,7 @@ struct Advert {
 
 struct Sensor {
   mibeacon::Device device;
+  std::string name;  // sanitized; state.reading.name points into it
   SensorState state;
 };
 
@@ -81,8 +82,18 @@ void loadSensors() {
     if (parsed.error != ConfigError::None) {
       haltOnBadConfig(SENSORS[i], parsed.error);
     }
+    for (size_t earlier = 0; earlier < i; ++earlier) {
+      if (sensors[earlier].name == parsed.name) {
+        haltOnBadConfig(SENSORS[i], ConfigError::DuplicateName);
+      }
+    }
+    if (parsed.name != SENSORS[i].name) {
+      log_w("config.h, sensor \"%s\": published as \"%s\"", SENSORS[i].name,
+            parsed.name.c_str());
+    }
     sensors[i].device = parsed.device;
-    sensors[i].state.reading.name = SENSORS[i].name;
+    sensors[i].name = parsed.name;
+    sensors[i].state.reading.name = sensors[i].name.c_str();
     sensors[i].state.reading.mac = SENSORS[i].mac;
   }
 }

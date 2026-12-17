@@ -133,7 +133,12 @@ The decoder is checked against frames from the
   each reading it drops. `/metrics` still serves the latest values.
 - `/metrics` has no authentication. Keep the hub on a trusted network.
 - An `https://` `POST_URL` works, but the server certificate is not verified.
-- A bad `SENSORS` line stops the hub at boot and repeats the reason on serial.
+- A sensor name keeps A-Z a-z 0-9 - _. Any other character becomes `_`, and
+  a name is cut to 32 characters: `T&H-1` is published as `T_H-1`. Serial
+  logs each name it changes at boot.
+- A bad `SENSORS` line stops the hub at boot and repeats the reason on serial:
+  an empty name, a bad MAC or bindkey, or two names that are the same once
+  cleaned.
 
 ## See also
 
