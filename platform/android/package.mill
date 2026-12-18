@@ -1,0 +1,100 @@
+package build.android
+
+import mill.*, scalalib.*, androidlib.*
+import mill.api.ModuleRef
+
+// Android code keeps the PlatformScala warnings, so a warning still fails the build.
+// -release:17 keeps bytecode and JDK API at Java 17: D8 reads it, and Android 13+ offers that API.
+trait AndroidPlatformScala extends build.PlatformScala:
+  override def scalacOptions = super.scalacOptions() ++ Seq("-release:17")
+  override def javacOptions = super.javacOptions() ++ Seq("--release", "17")
+
+// What the debug and release APKs share. Both build the files in android/: src/, res/, the manifest.
+trait ChillmateApk extends AndroidAppScalaModule, AndroidPlatformScala:
+  /** android/, where the app's files live. */
+  def appDir: os.Path
+
+  def moduleDeps = Seq(build.android.core)
+  def androidSdkModule = ModuleRef(build.android.sdk)
+  def androidApplicationNamespace = "com.worxbend.chillmate.platform.android"
+  def androidApplicationId = "com.worxbend.chillmate"
+  def androidVersionName = "0.1.0"
+  // Raise it with every release: Android will not replace an app with a lower code.
+  def androidVersionCode = 1
+
+  // Android 13. The Scala 3 library compiles lazy vals to VarHandle, which ART has from API 33.
+  def androidMinSdk = 33
+  def androidCompileSdk = 37
+  def androidTargetSdk = 37
+
+  // No BuildConfig field is read, so no Java source is generated. R comes from aapt2.
+  override def enableBuildConfig = false
+
+  // Same folder shape as the other modules: src/, plus res/ and the manifest at the top.
+  override def sources = Task.Sources(appDir / "src")
+  override def androidResources = Task.Sources(appDir / "res")
+  override def androidManifestLocation = Task.Source(appDir / "AndroidManifest.xml")
+
+// The release key: a keystore, its alias, and a file holding its password, all outside git.
+// Only paths reach out/, so no password is cached there.
+case class ReleaseKey(keystore: PathRef, alias: String, passwordFile: String) derives upickle.default.ReadWriter
+
+// The Android screen, as a debug APK. See android/README.md.
+object `package` extends ChillmateApk:
+  def appDir = moduleDir
+
+  object sdk extends AndroidSdkModule:
+    def buildToolsVersion = "36.0.0"
+    override def platformsVersion = "android-37.0"
+    override def installPlatformSources = false
+
+  // The release APK: shrunk by R8, not debuggable, signed with the key in CHILLMATE_ANDROID_*.
+  object release extends ChillmateApk, AndroidR8AppModule:
+    def appDir = moduleDir / os.up
+
+    override def androidIsDebug = Task { false }
+
+    // A Scala 3 lazy val's <clinit> finds its field by name with findVarHandle, which R8 cannot see.
+    // The rule keeps those fields and their names. R8's full mode still strips them from module
+    // classes it thinks are never built, so R8 runs in ProGuard-compatible mode.
+    override def androidR8Args = Task { super.androidR8Args() ++ Seq("--pg-compat") }
+    override def androidR8ExtraRules = Task {
+      super.androidR8ExtraRules() ++ Seq("-keepclassmembers class ** { *** *$lzy*; }")
+    }
+
+    // TASTy files and scala-library's metadata are for the compiler; nothing reads them on the phone.
+    override def androidExcludePackageFiles = Task {
+      Seq(raw".*\.tasty".r, raw"rootdoc\.txt".r, raw"library\.properties".r)
+    }
+
+    def releaseKey = Task.Input {
+      def need(name: String): String =
+        Task.env.get(name).filter(_.nonEmpty).getOrElse(
+          Task.fail(s"Set $name to build the release APK. See android/README.md, Release.")
+        )
+      def file(name: String): os.Path =
+        val raw = need(name)
+        val path = scala.util.Try(os.Path(raw)).getOrElse(Task.fail(s"$name must be an absolute path, not $raw."))
+        if os.isFile(path) then path else Task.fail(s"$name points at $path, which is not a file.")
+      ReleaseKey(
+        PathRef(file("CHILLMATE_ANDROID_KEYSTORE")),
+        need("CHILLMATE_ANDROID_KEY_ALIAS"),
+        file("CHILLMATE_ANDROID_KEY_PASSWORD_FILE").toString,
+      )
+    }
+
+    override def androidReleaseKeyPath = Task { Seq(releaseKey().keystore) }
+    override def androidReleaseKeyAlias = Task { Some(releaseKey().alias) }
+
+    // apksigner reads the password from the person's own file. With no --key-pass it uses the same
+    // password for the key, as a PKCS12 keystore from keytool has. Naming the file twice would make
+    // apksigner read a second line for the key.
+    override def androidSignKeyPasswordParams = Task.Anon {
+      Seq("--ks-pass", s"file:${releaseKey().passwordFile}")
+    }
+
+  // Pure logic: wire decoding, paging, freshness, windows, chart maths, words. No Android API.
+  object core extends AndroidPlatformScala:
+    object test extends ScalaTests, build.WvletRepository:
+      def mvnDeps = Seq(mvn"org.wvlet.uni::uni-test:${build.UniVersion}")
+      def testFramework = "wvlet.uni.test.Framework"

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The web panel's night theme. The Scala side keeps the same values in core/Palette. -->
+    <color name="page">#0E0F13</color>
+    <color name="ink">#F1F0F4</color>
+    <!-- Lighter than the web's faint, so small text passes 4.5:1. -->
+    <color name="faint">#9592A0</color>
+    <color name="accent">#338CED</color>
+    <color name="icon_background">#17181E</color>
+</resources>

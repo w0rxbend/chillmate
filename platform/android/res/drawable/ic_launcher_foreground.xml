@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A thermometer in the safe zone of a 108 dp adaptive icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#F1F0F4"
+        android:pathData="M47,32 A7,7 0 0 1 61,32 L61,58 A13,13 0 1 1 47,58 Z" />
+    <path
+        android:fillColor="#338CED"
+        android:pathData="M51,42 L57,42 L57,61 A8,8 0 1 1 51,61 Z" />
+</vector>

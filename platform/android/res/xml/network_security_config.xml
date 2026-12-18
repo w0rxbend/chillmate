@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The dashboard is plain HTTP on the person's own network, at an address they type in
+     (10.0.2.2 on the emulator, a LAN IP on a phone). A network security config can name hosts
+     but not a private IP range, so cleartext is allowed for every host. The app sends GET only,
+     with no credentials. Certificates still come from the system store for https addresses. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
